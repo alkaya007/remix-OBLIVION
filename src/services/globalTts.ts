@@ -132,6 +132,48 @@ function playSoftWakeCheckChime(): void {
   }
 }
 
+function playSoftWakeConfirmChime(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+
+    const ctx = new AudioCtx();
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
+
+    const now = ctx.currentTime;
+    const playTone = (freq: number, startOffset: number, duration: number, peakGain: number) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + startOffset);
+
+      gain.gain.setValueAtTime(0.0001, now + startOffset);
+      gain.gain.exponentialRampToValueAtTime(peakGain, now + startOffset + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + startOffset + duration);
+
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + startOffset);
+      osc.stop(now + startOffset + duration + 0.02);
+    };
+
+    // Gentle soft confirmation chime (E5 -> G5)
+    playTone(659.25, 0.0, 0.16, 0.075);
+    playTone(783.99, 0.1, 0.28, 0.085);
+
+    window.setTimeout(() => {
+      void ctx.close().catch(() => {});
+    }, 650);
+  } catch {
+    // Ignore audio context errors in restricted environments
+  }
+}
+
 type ChapterAdvanceListener = (event: {
   bookId: string;
   chapterIndex: number;
@@ -807,9 +849,11 @@ class GlobalTtsController {
     if (!this.wakeCheckActive || this.wakeCheckNextChapterIndex === null) return;
     const nextIdx = this.wakeCheckNextChapterIndex;
     this.clearWakeCheckState();
+    playSoftWakeConfirmChime();
     FenrirTTS.primePlayback();
     FenrirMediaSession.beginChapterTransition();
     this.uiHooks.onShowToast?.('Devam ediliyor, sonraki bölüme geçildi.');
+    this.emit();
     void this.loadChapterIntoActiveSession(nextIdx, true, true);
   }
 

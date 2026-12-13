@@ -217,6 +217,7 @@ export function ReaderScreen({
   const suppressNextClickRef = useRef(false);
   const initializedRef = useRef(false);
   const unmountedRef = useRef(false);
+  const warnedBrowserBgRef = useRef(false);
 
   useEffect(() => {
     currentChapterIndexRef.current = currentChapterIndex;
@@ -868,6 +869,27 @@ export function ReaderScreen({
     const onVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
         flushImmediateSave();
+        const snap = GlobalTts.getSnapshot();
+        if (
+          snap.session?.status === 'playing' &&
+          !snap.voiceURI.startsWith('ai:') &&
+          !warnedBrowserBgRef.current
+        ) {
+          warnedBrowserBgRef.current = true;
+          onShowToast('Arka planda okuma için Gemini sesini seçin', true);
+        }
+        return;
+      }
+
+      const snap = GlobalTts.getSnapshot();
+      if (
+        snap.session &&
+        snap.session.bookId === book.id &&
+        snap.session.chapterIndex === currentChapterIndexRef.current &&
+        (snap.session.status === 'playing' || snap.session.status === 'paused') &&
+        snap.session.currentParagraphIndex >= 0
+      ) {
+        highlightParagraph(snap.session.currentParagraphIndex, true);
       }
     };
 
@@ -884,7 +906,7 @@ export function ReaderScreen({
       if (shortChapterTimerRef.current) window.clearTimeout(shortChapterTimerRef.current);
       if (longPressTimerRef.current) window.clearTimeout(longPressTimerRef.current);
     };
-  }, [getCurrentScrollRatio, markChapterAsRead, saveCurrentProgress]);
+  }, [book.id, getCurrentScrollRatio, highlightParagraph, markChapterAsRead, onShowToast, saveCurrentProgress]);
 
   const handleBack = useCallback(async () => {
     if (scrollSaveTimerRef.current) {

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
-  AlertTriangle,
   AudioLines,
   Bell,
   BookOpen,
@@ -154,7 +154,6 @@ export function TtsPlayerSheet({
   onChangeSleepTimer,
   onToggleChapterEndSleepCheck,
   onConfirmWakeCheck,
-  onCancelWakeCheck,
   onOpenActiveBook,
   onSwitchToViewingBook,
   onOpenPronunciationRules
@@ -167,6 +166,7 @@ export function TtsPlayerSheet({
   const trackRef = useRef<HTMLDivElement>(null);
   const sheetDragStartYRef = useRef<number | null>(null);
   const isSeekingRef = useRef(false);
+  const wakeConfirmFiredRef = useRef(false);
 
   // Close sub-menus cleanly if sheet collapses or hides
   useEffect(() => {
@@ -176,6 +176,12 @@ export function TtsPlayerSheet({
       setDragOffsetY(0);
     }
   }, [visible, expanded]);
+
+  useEffect(() => {
+    if (!wakeCheckActive) {
+      wakeConfirmFiredRef.current = false;
+    }
+  }, [wakeCheckActive]);
 
   // Register History Back entries for sub-menus & expanded sheet
   useBackHistory('tts-speed-picker', Boolean(visible && expanded && speedPickerOpen), () => {
@@ -189,9 +195,6 @@ export function TtsPlayerSheet({
   useBackHistory('tts-player-sheet', Boolean(visible && expanded), () => {
     onCollapse();
   });
-
-  const isBrowserVoice = !ttsVoiceURI.startsWith('ai:');
-  const defaultAiVoiceId = AI_TURKISH_VOICES[0]?.id || 'ai:Fenrir';
 
   const safeTotal = Math.max(1, totalSentences);
   const activeIdx =
@@ -283,67 +286,70 @@ export function TtsPlayerSheet({
     setDragOffsetY(0);
   };
 
-  if (!visible) return null;
+  const handleWakeCheckTouch = (e: React.SyntheticEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (wakeConfirmFiredRef.current) return;
+    wakeConfirmFiredRef.current = true;
+    onConfirmWakeCheck();
+  };
+
+  const wakeCheckOverlay =
+    wakeCheckActive && typeof document !== 'undefined'
+      ? createPortal(
+          <div
+            role="alertdialog"
+            aria-modal="true"
+            aria-live="assertive"
+            aria-label="Bölüm sonu uyku kontrolü"
+            data-wake-confirm="true"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={handleWakeCheckTouch}
+            className="fixed inset-0 w-screen h-screen z-[9999] bg-[#06050A] text-[#E2E8F0] flex flex-col items-center justify-center px-6 py-10 text-center select-none touch-none cursor-pointer"
+          >
+            <div className="max-w-md w-full flex flex-col items-center gap-6 pointer-events-none">
+              <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-[#12101B] border border-[#241F36] text-[#948CA8] text-xs font-medium tracking-wide">
+                <Moon className="w-3.5 h-3.5 text-[#8B7AB8]" aria-hidden="true" />
+                <span>Bölüm Sonu Uyku Kontrolü</span>
+              </div>
+
+              <div className="w-44 h-44 sm:w-52 sm:h-52 rounded-full bg-[#0D0B14] border-2 border-[#252038] flex flex-col items-center justify-center shadow-[0_0_40px_rgba(0,0,0,0.65)]">
+                <span className="text-7xl sm:text-8xl font-bold leading-none tabular-nums text-[#D8D0EC]">
+                  {wakeCheckRemainingSec}
+                </span>
+                <span className="mt-2 text-xs font-medium uppercase tracking-widest text-[#7E7696]">
+                  saniye
+                </span>
+              </div>
+
+              <div className="space-y-2.5">
+                <p className="text-lg sm:text-xl font-semibold text-[#E2DCF2] leading-snug">
+                  Devam etmek için ekranın herhangi bir yerine dokunun
+                </p>
+                <p className="text-xs sm:text-sm text-[#867E9E] leading-relaxed">
+                  Sonraki bölüm: {wakeCheckNextChapterTitle || 'Sonraki Bölüm'}
+                </p>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )
+      : null;
+
+  if (!visible) return wakeCheckOverlay;
 
   // Mini-player mode (docked slim bar floating cleanly above active bottom navigation/footer)
   if (!expanded) {
     const hideForReaderBars = barsHidden && !wakeCheckActive;
     return (
-      <div
-        className={`fixed left-0 right-0 ${bottomOffsetClass} z-35 px-3 sm:px-4 pointer-events-none transition-transform duration-250 ${
-          hideForReaderBars ? 'translate-y-[220%]' : 'translate-y-0'
-        }`}
-      >
-        <div className="pointer-events-auto w-full max-w-[720px] mx-auto space-y-2">
-          {/* Wakefulness Check Prompt Card above Mini Player */}
-          {wakeCheckActive && (
-            <div
-              role="alertdialog"
-              aria-live="assertive"
-              aria-label="Bölüm sonu uyanıklık kontrolü"
-              className="rounded-2xl border border-[#A855F7]/70 bg-[#141026]/96 backdrop-blur-xl px-3.5 py-2.5 shadow-[0_10px_32px_rgba(139,92,246,0.38)] flex flex-wrap items-center justify-between gap-2.5"
-            >
-              <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                <div className="w-8 h-8 rounded-full bg-[#8B5CF6]/25 border border-[#A855F7]/70 text-[#DDD6FE] flex items-center justify-center shrink-0 animate-pulse">
-                  <Moon className="w-4 h-4" />
-                </div>
-                <div className="min-w-0">
-                  <div className="text-xs font-bold text-[#F8FAFC] flex items-center gap-1.5">
-                    <span className="truncate">Uyanık mısınız?</span>
-                    <span className="px-1.5 py-0.5 rounded-md bg-[#8B5CF6]/30 text-[#DDD6FE] text-[11px] tabular-nums shrink-0">
-                      {wakeCheckRemainingSec} sn
-                    </span>
-                  </div>
-                  <div className="text-[11px] text-[#CBD5E1] truncate">
-                    Sonraki: {wakeCheckNextChapterTitle || 'Sonraki Bölüm'} · Ekrana dokunun
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  data-wake-confirm="true"
-                  onClick={onConfirmWakeCheck}
-                  className="min-h-[34px] px-3 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] text-white text-xs font-semibold inline-flex items-center gap-1 shadow-[0_0_14px_rgba(139,92,246,0.45)]"
-                >
-                  <Play className="w-3 h-3 fill-current" />
-                  <span>Devam Et</span>
-                </button>
-                <button
-                  type="button"
-                  data-wake-stop="true"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onCancelWakeCheck();
-                  }}
-                  className="min-h-[34px] px-2.5 rounded-xl bg-[#1A172B] hover:bg-red-500/20 border border-[#2A2442] hover:border-red-500/40 text-xs font-medium text-[#CBD5E1] hover:text-red-200 transition-colors"
-                >
-                  Durdur
-                </button>
-              </div>
-            </div>
-          )}
+      <>
+        {wakeCheckOverlay}
+        <div
+          className={`fixed left-0 right-0 ${bottomOffsetClass} z-35 px-3 sm:px-4 pointer-events-none transition-transform duration-250 ${
+            hideForReaderBars ? 'translate-y-[220%]' : 'translate-y-0'
+          }`}
+        >
+          <div className="pointer-events-auto w-full max-w-[720px] mx-auto space-y-2">
 
           <div
             className={`w-full rounded-2xl border overflow-hidden backdrop-blur-xl transition-all ${
@@ -393,15 +399,6 @@ export function TtsPlayerSheet({
                     </span>
                     <span aria-hidden="true">·</span>
                     <span className="shrink-0">{ttsRate}x</span>
-                    {isBrowserVoice && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span className="inline-flex items-center gap-1 text-amber-300 shrink-0">
-                          <AlertTriangle className="w-3 h-3" aria-hidden="true" />
-                          <span>Cihaz sesi</span>
-                        </span>
-                      </>
-                    )}
                     {sleepTimerMode !== 'off' && (
                       <>
                         <span aria-hidden="true">·</span>
@@ -472,14 +469,16 @@ export function TtsPlayerSheet({
               </div>
             </div>
           </div>
+          </div>
         </div>
-      </div>
+      </>
     );
   }
 
   // Full Expanded Bottom Sheet Player
   return (
     <>
+      {wakeCheckOverlay}
       <div
         className="fixed inset-0 z-40 bg-black/65 backdrop-blur-sm flex items-end justify-center"
         onClick={onCollapse}
@@ -582,74 +581,6 @@ export function TtsPlayerSheet({
             </div>
           </div>
 
-          {/* Local Browser Voice Warning */}
-          {isBrowserVoice && (
-            <div
-              role="status"
-              className="mb-4 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 flex items-center justify-between gap-2.5"
-            >
-              <div className="flex items-start gap-2 min-w-0">
-                <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" aria-hidden="true" />
-                <p className="text-[11px] leading-snug text-amber-100">
-                  Cihaz sesi kilit ekranında Android tarafından durdurulabilir; kesintisiz arka plan dinlemesi için AI Sesini seçin
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => onChangeVoice(defaultAiVoiceId)}
-                className="min-h-[32px] px-2.5 py-1 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/45 text-[11px] font-semibold text-amber-100 whitespace-nowrap shrink-0 transition-colors"
-              >
-                AI Sesini Seç
-              </button>
-            </div>
-          )}
-
-          {/* Wakefulness Check Card inside Expanded Player */}
-          {wakeCheckActive && (
-            <div
-              role="alertdialog"
-              aria-live="assertive"
-              className="mb-4 rounded-2xl border border-[#A855F7]/65 bg-[#16112B] p-3.5 space-y-2.5 shadow-[0_0_24px_rgba(139,92,246,0.28)]"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Moon className="w-4 h-4 text-[#C4B5FD] animate-pulse" />
-                  <span className="text-xs sm:text-sm font-bold text-[#F8FAFC]">
-                    Bölüm Bitti — Uyanık mısınız?
-                  </span>
-                </div>
-                <span className="px-2 py-0.5 rounded-full bg-[#8B5CF6]/25 border border-[#A855F7]/50 text-xs font-bold text-[#DDD6FE] tabular-nums">
-                  {wakeCheckRemainingSec} sn
-                </span>
-              </div>
-              <p className="text-xs text-[#CBD5E1]">
-                Sonraki bölüm: <strong>{wakeCheckNextChapterTitle || 'Sonraki Bölüm'}</strong>. Ekrana dokunmazsanız uyku modu etkinleşir ve kaldığınız yer kaydedilir.
-              </p>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  data-wake-confirm="true"
-                  onClick={onConfirmWakeCheck}
-                  className="flex-1 min-h-[38px] px-3 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"
-                >
-                  <Play className="w-3.5 h-3.5 fill-current" />
-                  <span>Evet, Devam Et</span>
-                </button>
-                <button
-                  type="button"
-                  data-wake-stop="true"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onCancelWakeCheck();
-                  }}
-                  className="min-h-[38px] px-3.5 rounded-xl bg-[#09080E] hover:bg-red-500/15 border border-[#2A2442] hover:border-red-500/40 text-xs font-medium text-[#CBD5E1] hover:text-red-200 transition-colors"
-                >
-                  Durdur
-                </button>
-              </div>
-            </div>
-          )}
-
           {/* Seek Bar */}
           <div className="mb-5 space-y-1.5">
             <div
@@ -701,16 +632,16 @@ export function TtsPlayerSheet({
           </div>
 
           {/* Main Transport Controls */}
-          <div className="mb-5 flex items-center justify-center gap-3 sm:gap-5">
+          <div className="mb-5 flex items-center justify-center gap-2 sm:gap-4">
             <button
               type="button"
               disabled={!canPrevChapter}
               onClick={onPrevChapter}
               aria-label="Önceki bölüm"
               title="Önceki Bölüm"
-              className="w-10 h-10 rounded-full bg-[#12101E] hover:bg-[#1B172E] border border-[#2A2442] disabled:opacity-35 disabled:cursor-not-allowed text-[#CBD5E1] flex items-center justify-center transition-colors"
+              className="w-[52px] h-[52px] sm:w-14 sm:h-14 shrink-0 rounded-full bg-[#1C1733] hover:bg-[#272047] active:bg-[#312859] border-2 border-[#3E326B] hover:border-[#8B5CF6]/70 disabled:bg-[#131020] disabled:border-[#241E3B] disabled:opacity-40 disabled:cursor-not-allowed text-[#E2E8F0] flex items-center justify-center shadow-[0_4px_14px_rgba(0,0,0,0.45)] active:scale-95 transition-all"
             >
-              <SkipBack className="w-4 h-4" />
+              <SkipBack className="w-5 h-5" strokeWidth={2.5} />
             </button>
 
             <button
@@ -718,10 +649,10 @@ export function TtsPlayerSheet({
               onClick={() => onSeekByWords(-12)}
               aria-label="Geri Sar (~12 kelime)"
               title="Geri Sar (~12 kelime / 1 cümlecik)"
-              className="relative w-12 h-12 rounded-full bg-[#12101E] hover:bg-[#1B172E] border border-[#2A2442] hover:border-[#8B5CF6]/55 text-[#E2E8F0] flex flex-col items-center justify-center active:scale-95 transition-all"
+              className="relative w-[54px] h-[54px] sm:w-14 sm:h-14 shrink-0 rounded-full bg-[#1C1733] hover:bg-[#272047] active:bg-[#312859] border-2 border-[#3E326B] hover:border-[#8B5CF6]/75 text-[#F1F5F9] flex flex-col items-center justify-center shadow-[0_4px_14px_rgba(0,0,0,0.45)] active:scale-95 transition-all"
             >
-              <RotateCcw className="w-4 h-4" />
-              <span className="text-[9px] font-bold leading-none mt-0.5 text-[#C4B5FD] tabular-nums">
+              <RotateCcw className="w-[19px] h-[19px]" strokeWidth={2.5} />
+              <span className="text-[10px] font-extrabold leading-none mt-0.5 text-[#DDD6FE] tabular-nums">
                 12k
               </span>
             </button>
@@ -730,16 +661,16 @@ export function TtsPlayerSheet({
               type="button"
               onClick={onTogglePlay}
               aria-label={ttsStatus === 'playing' ? 'Duraklat' : 'Oynat'}
-              className={`w-16 h-16 rounded-full text-white flex items-center justify-center active:scale-95 transition-all ${
+              className={`w-[74px] h-[74px] sm:w-20 sm:h-20 shrink-0 rounded-full text-white flex items-center justify-center active:scale-95 transition-all ${
                 ttsStatus === 'playing'
-                  ? 'bg-gradient-to-br from-[#7C3AED] to-[#A855F7] ring-2 ring-[#C4B5FD]/60 shadow-[0_0_28px_rgba(168,85,247,0.65)]'
-                  : 'bg-gradient-to-br from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] shadow-[0_0_24px_rgba(139,92,246,0.5)]'
+                  ? 'bg-gradient-to-br from-[#7C3AED] to-[#A855F7] ring-2 ring-[#DDD6FE]/70 shadow-[0_0_30px_rgba(168,85,247,0.65)]'
+                  : 'bg-gradient-to-br from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] ring-2 ring-[#A855F7]/40 shadow-[0_0_26px_rgba(139,92,246,0.55)]'
               }`}
             >
               {ttsStatus === 'playing' ? (
-                <Pause className="w-7 h-7 fill-current" />
+                <Pause className="w-8 h-8 fill-current" />
               ) : (
-                <Play className="w-7 h-7 fill-current ml-0.5" />
+                <Play className="w-8 h-8 fill-current ml-1" />
               )}
             </button>
 
@@ -748,10 +679,10 @@ export function TtsPlayerSheet({
               onClick={() => onSeekByWords(12)}
               aria-label="İleri Sar (~12 kelime)"
               title="İleri Sar (~12 kelime / 1 cümlecik)"
-              className="relative w-12 h-12 rounded-full bg-[#12101E] hover:bg-[#1B172E] border border-[#2A2442] hover:border-[#8B5CF6]/55 text-[#E2E8F0] flex flex-col items-center justify-center active:scale-95 transition-all"
+              className="relative w-[54px] h-[54px] sm:w-14 sm:h-14 shrink-0 rounded-full bg-[#1C1733] hover:bg-[#272047] active:bg-[#312859] border-2 border-[#3E326B] hover:border-[#8B5CF6]/75 text-[#F1F5F9] flex flex-col items-center justify-center shadow-[0_4px_14px_rgba(0,0,0,0.45)] active:scale-95 transition-all"
             >
-              <RotateCw className="w-4 h-4" />
-              <span className="text-[9px] font-bold leading-none mt-0.5 text-[#C4B5FD] tabular-nums">
+              <RotateCw className="w-[19px] h-[19px]" strokeWidth={2.5} />
+              <span className="text-[10px] font-extrabold leading-none mt-0.5 text-[#DDD6FE] tabular-nums">
                 12k
               </span>
             </button>
@@ -762,9 +693,9 @@ export function TtsPlayerSheet({
               onClick={onNextChapter}
               aria-label="Sonraki bölüm"
               title="Sonraki Bölüm"
-              className="w-10 h-10 rounded-full bg-[#12101E] hover:bg-[#1B172E] border border-[#2A2442] disabled:opacity-35 disabled:cursor-not-allowed text-[#CBD5E1] flex items-center justify-center transition-colors"
+              className="w-[52px] h-[52px] sm:w-14 sm:h-14 shrink-0 rounded-full bg-[#1C1733] hover:bg-[#272047] active:bg-[#312859] border-2 border-[#3E326B] hover:border-[#8B5CF6]/70 disabled:bg-[#131020] disabled:border-[#241E3B] disabled:opacity-40 disabled:cursor-not-allowed text-[#E2E8F0] flex items-center justify-center shadow-[0_4px_14px_rgba(0,0,0,0.45)] active:scale-95 transition-all"
             >
-              <SkipForward className="w-4 h-4" />
+              <SkipForward className="w-5 h-5" strokeWidth={2.5} />
             </button>
           </div>
 
@@ -936,15 +867,6 @@ export function TtsPlayerSheet({
                   ))}
                 </optgroup>
               </select>
-
-              {isBrowserVoice && (
-                <div className="mt-1.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 flex items-start gap-2">
-                  <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0 mt-0.5" aria-hidden="true" />
-                  <p className="text-[11px] leading-snug text-amber-100">
-                    Cihaz sesi kilit ekranında Android tarafından durdurulabilir; kesintisiz arka plan dinlemesi için AI Sesini seçin
-                  </p>
-                </div>
-              )}
             </div>
 
             {/* Pitch Profile */}
