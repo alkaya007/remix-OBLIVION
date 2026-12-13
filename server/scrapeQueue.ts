@@ -1,0 +1,388 @@
+import crypto from 'node:crypto';
+import { assertSafeExternalUrl, fetchChapterContent, ScraperError } from './scraper.ts';
+
+export interface ServerScrapeTarget {
+  index: number;
+  url: string;
+  title: string;
+  isGeneratedPlaceholder?: boolean;
+}
+
+export interface ServerScrapeUpdate {
+  seq: number;
+  index: number;
+  status: 'saved' | 'failed';
+  title?: string;
+  contentHtml?: string;
+  sourceUrl?: string;
+  error?: string;
+}
+
+export type ServerScrapeJobStatus = 'queued' | 'running' | 'completed' | 'stopped' | 'error';
+
+export interface ServerScrapeJob {
+  id: string;
+  host: string;
+  bookTitle: string;
+  status: ServerScrapeJobStatus;
+  targets: ServerScrapeTarget[];
+  done: number;
+  savedCount: number;
+  failedCount: number;
+  usedRelay: boolean;
+  currentTitle: string;
+  nextSeq: number;
+  updates: ServerScrapeUpdate[];
+  ackedSeq: number;
+  aborted: boolean;
+  createdAt: number;
+  updatedAt: number;
+  lastPolledAt: number;
+  finishedAt: number | null;
+  errorMessage: string | null;
+}
+
+const MAX_PARALLEL_DISTINCT_HOSTS = 3;
+const MAX_TARGETS_PER_JOB = 4000;
+const JOB_TTL_AFTER_FINISH_MS = 2 * 60 * 60_000;
+const JOB_TTL_STALE_MS = 6 * 60 * 60_000;
+
+const jobs = new Map<string, ServerScrapeJob>();
+const pendingQueue: string[] = [];
+const runningByHost = new Map<string, string>(); // host -> jobId
+
+function normalizeHost(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname.replace(/^www\./i, '').toLowerCase() || 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+function sleep(ms: number, job: ServerScrapeJob): Promise<void> {
+  return new Promise((resolve) => {
+    if (job.aborted) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(resolve, ms);
+    const check = setInterval(() => {
+      if (job.aborted) {
+        clearTimeout(timer);
+        clearInterval(check);
+        resolve();
+      }
+    }, 150);
+    setTimeout(() => clearInterval(check), ms + 20);
+  });
+}
+
+function scheduleQueue(): void {
+  while (runningByHost.size < MAX_PARALLEL_DISTINCT_HOSTS) {
+    let pickedQueueIdx = -1;
+    for (let i = 0; i < pendingQueue.length; i++) {
+      const candidateId = pendingQueue[i];
+      const job = jobs.get(candidateId);
+      if (!job || job.aborted || job.status !== 'queued') {
+        continue;
+      }
+      if (!runningByHost.has(job.host)) {
+        pickedQueueIdx = i;
+        break;
+      }
+    }
+
+    if (pickedQueueIdx === -1) break;
+
+    const [jobId] = pendingQueue.splice(pickedQueueIdx, 1);
+    const job = jobs.get(jobId);
+    if (!job || job.aborted) continue;
+
+    runningByHost.set(job.host, job.id);
+    job.status = 'running';
+    job.updatedAt = Date.now();
+    void executeServerJob(job);
+  }
+}
+
+async function fetchOneTargetWithRetry(
+  targetUrl: string,
+  job: ServerScrapeJob
+): Promise<{
+  title: string;
+  contentHtml: string;
+  usedRelay?: boolean;
+}> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (job.aborted) {
+      throw new Error('İndirme durduruldu.');
+    }
+    try {
+      const result = await fetchChapterContent(targetUrl);
+      if (result.usedRelay && !job.usedRelay) {
+        job.usedRelay = true;
+      }
+      return result;
+    } catch (err) {
+      const status = err instanceof ScraperError ? err.statusCode : 500;
+      if ((status === 429 || status === 503) && attempt < 2 && !job.aborted) {
+        job.usedRelay = true;
+        await sleep(5500 * (attempt + 1), job);
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error('Bölüm içeriği alınamadı.');
+}
+
+async function executeServerJob(job: ServerScrapeJob): Promise<void> {
+  let cursor = 0;
+
+  const worker = async () => {
+    while (!job.aborted) {
+      const idx = cursor++;
+      if (idx >= job.targets.length) break;
+
+      if (job.usedRelay && idx > 0) {
+        await sleep(3100, job);
+        if (job.aborted) break;
+      }
+
+      const target = job.targets[idx];
+      job.currentTitle = target.title || `Bölüm ${target.index + 1}`;
+      job.updatedAt = Date.now();
+
+      try {
+        const data = await fetchOneTargetWithRetry(target.url, job);
+        if (job.aborted) break;
+
+        const resolvedTitle = target.isGeneratedPlaceholder
+          ? data.title || target.title || `Bölüm ${target.index + 1}`
+          : target.title || data.title || `Bölüm ${target.index + 1}`;
+
+        job.done += 1;
+        job.savedCount += 1;
+        job.updatedAt = Date.now();
+        job.updates.push({
+          seq: ++job.nextSeq,
+          index: target.index,
+          status: 'saved',
+          title: resolvedTitle,
+          contentHtml: data.contentHtml,
+          sourceUrl: target.url
+        });
+      } catch (err) {
+        if (job.aborted) break;
+        const safeMsg =
+          err instanceof ScraperError
+            ? err.message
+            : 'Bölüm indirilemedi.';
+
+        job.done += 1;
+        job.failedCount += 1;
+        job.updatedAt = Date.now();
+        job.updates.push({
+          seq: ++job.nextSeq,
+          index: target.index,
+          status: 'failed',
+          error: safeMsg
+        });
+      }
+    }
+  };
+
+  try {
+    // Run 1 worker at a time when polite/relay pacing applies; otherwise 2 gentle workers
+    const workerCount = job.usedRelay ? 1 : Math.min(2, job.targets.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+    if (job.aborted) {
+      job.status = 'stopped';
+    } else if (job.savedCount === 0 && job.failedCount > 0) {
+      job.status = 'error';
+      job.errorMessage = 'Seçilen bağlantılardan bölüm içeriği indirilemedi.';
+    } else {
+      job.status = 'completed';
+    }
+  } catch {
+    job.status = job.aborted ? 'stopped' : 'error';
+    job.errorMessage = job.aborted
+      ? 'İndirme durduruldu.'
+      : 'Sunucu indirme kuyruğunda beklenmeyen bir hata oluştu.';
+  } finally {
+    job.finishedAt = Date.now();
+    job.updatedAt = job.finishedAt;
+    if (runningByHost.get(job.host) === job.id) {
+      runningByHost.delete(job.host);
+    }
+    scheduleQueue();
+  }
+}
+
+export async function createServerScrapeJob(params: {
+  bookTitle: string;
+  initialUsedRelay?: boolean;
+  targets: ServerScrapeTarget[];
+}): Promise<ServerScrapeJob> {
+  if (!Array.isArray(params.targets) || params.targets.length === 0) {
+    throw new ScraperError('İndirilecek bölüm bağlantısı bulunamadı.', 400);
+  }
+  if (params.targets.length > MAX_TARGETS_PER_JOB) {
+    throw new ScraperError(`Tek seferde en fazla ${MAX_TARGETS_PER_JOB} bölüm kuyruğa alınabilir.`, 400);
+  }
+
+  const sanitizedTargets: ServerScrapeTarget[] = [];
+  const verifiedHosts = new Map<string, boolean>();
+
+  for (let i = 0; i < params.targets.length; i++) {
+    const raw = params.targets[i];
+    if (!raw || typeof raw.url !== 'string') {
+      throw new ScraperError('Geçersiz bölüm bağlantısı.', 400);
+    }
+    const cleanUrl = raw.url.trim();
+    const parsedHost = normalizeHost(cleanUrl);
+    if (!verifiedHosts.has(parsedHost)) {
+      await assertSafeExternalUrl(cleanUrl);
+      verifiedHosts.set(parsedHost, true);
+    } else {
+      let parsed: URL;
+      try {
+        parsed = new URL(cleanUrl);
+      } catch {
+        throw new ScraperError('Geçersiz URL biçimi.', 400);
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new ScraperError('Yalnızca http:// ve https:// bağlantıları desteklenir.', 400);
+      }
+    }
+
+    sanitizedTargets.push({
+      index: Number.isInteger(raw.index) && raw.index >= 0 ? raw.index : i,
+      url: cleanUrl,
+      title:
+        typeof raw.title === 'string' && raw.title.trim()
+          ? raw.title.trim().slice(0, 220)
+          : `Bölüm ${i + 1}`,
+      isGeneratedPlaceholder: Boolean(raw.isGeneratedPlaceholder)
+    });
+  }
+
+  const host = normalizeHost(sanitizedTargets[0].url);
+  const now = Date.now();
+  const id = `sjob_${crypto.randomUUID().replace(/-/g, '')}`;
+
+  const job: ServerScrapeJob = {
+    id,
+    host,
+    bookTitle: (params.bookTitle || 'Web Romanı').trim().slice(0, 220),
+    status: 'queued',
+    targets: sanitizedTargets,
+    done: 0,
+    savedCount: 0,
+    failedCount: 0,
+    usedRelay: Boolean(params.initialUsedRelay),
+    currentTitle: sanitizedTargets[0].title,
+    nextSeq: 0,
+    updates: [],
+    ackedSeq: 0,
+    aborted: false,
+    createdAt: now,
+    updatedAt: now,
+    lastPolledAt: now,
+    finishedAt: null,
+    errorMessage: null
+  };
+
+  jobs.set(id, job);
+  pendingQueue.push(id);
+  scheduleQueue();
+
+  return job;
+}
+
+export function pollServerScrapeJob(
+  jobId: string,
+  sinceSeq = 0,
+  limit = 20
+): {
+  id: string;
+  host: string;
+  status: ServerScrapeJobStatus;
+  total: number;
+  done: number;
+  savedCount: number;
+  failedCount: number;
+  usedRelay: boolean;
+  currentTitle: string;
+  latestSeq: number;
+  hasMore: boolean;
+  updates: ServerScrapeUpdate[];
+  errorMessage: string | null;
+} | null {
+  const job = jobs.get(jobId);
+  if (!job) return null;
+  job.lastPolledAt = Date.now();
+
+  const safeSince = Number.isFinite(sinceSeq) && sinceSeq >= 0 ? sinceSeq : 0;
+  const safeLimit = Math.max(1, Math.min(40, Number.isFinite(limit) ? limit : 20));
+  const pending = job.updates.filter((u) => u.seq > safeSince);
+  const slice = pending.slice(0, safeLimit);
+
+  return {
+    id: job.id,
+    host: job.host,
+    status: job.status,
+    total: job.targets.length,
+    done: job.done,
+    savedCount: job.savedCount,
+    failedCount: job.failedCount,
+    usedRelay: job.usedRelay,
+    currentTitle: job.currentTitle,
+    latestSeq: job.nextSeq,
+    hasMore: pending.length > slice.length,
+    updates: slice,
+    errorMessage: job.errorMessage
+  };
+}
+
+export function acknowledgeServerScrapeJob(jobId: string, upToSeq: number): boolean {
+  const job = jobs.get(jobId);
+  if (!job) return false;
+  job.lastPolledAt = Date.now();
+  if (Number.isFinite(upToSeq) && upToSeq > job.ackedSeq) {
+    job.ackedSeq = upToSeq;
+    job.updates = job.updates.filter((u) => u.seq > job.ackedSeq);
+  }
+  return true;
+}
+
+export function stopServerScrapeJob(jobId: string): boolean {
+  const job = jobs.get(jobId);
+  if (!job) return false;
+  job.aborted = true;
+  if (job.status === 'queued') {
+    job.status = 'stopped';
+    job.finishedAt = Date.now();
+    job.updatedAt = job.finishedAt;
+    const idx = pendingQueue.indexOf(jobId);
+    if (idx >= 0) pendingQueue.splice(idx, 1);
+  }
+  return true;
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, job] of jobs.entries()) {
+    const finishedExpired =
+      job.finishedAt !== null && now - job.lastPolledAt > JOB_TTL_AFTER_FINISH_MS;
+    const staleExpired = now - job.updatedAt > JOB_TTL_STALE_MS;
+    if (finishedExpired || staleExpired) {
+      job.aborted = true;
+      jobs.delete(id);
+      if (runningByHost.get(job.host) === id) {
+        runningByHost.delete(job.host);
+      }
+    }
+  }
+}, 10 * 60_000).unref();

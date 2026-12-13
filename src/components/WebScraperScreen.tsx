@@ -1,0 +1,1490 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowDownUp,
+  BookOpen,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  Code2,
+  Copy,
+  Download,
+  FileCode2,
+  FolderUp,
+  Globe,
+  Link2,
+  Loader2,
+  Play,
+  Search,
+  SlidersHorizontal,
+  Terminal,
+  X
+} from 'lucide-react';
+import {
+  buildAndDownloadBookEpub,
+  getInspectorDraft,
+  startBackgroundNovelDownload,
+  updateInspectorDraft,
+  type BackgroundDownloadJob
+} from '../services/backgroundScraper';
+import type { TranslationJob } from '../services/bookTranslator';
+import {
+  generateNovelBookmarklet,
+  openOblivionDownloaderOverlay
+} from '../services/bookmarkletGenerator';
+import { importBookOrPackageFile, type ImportedPackageResult } from '../services/packageImporter';
+import {
+  InspectApiError,
+  inspectNovelHtml,
+  inspectNovelUrl,
+  type DiscoveredLink,
+  type InspectResult
+} from '../services/webScraper';
+import {
+  getTranslationStyleProfile,
+  TRANSLATION_STYLE_PROFILES
+} from '../services/translationStyles';
+import type { DownloadJobRecord, TranslationStyleId } from '../types';
+import { useBackHistory } from '../utils/backHistory';
+import { BackgroundDownloadBanner } from './BackgroundDownloadBanner';
+import { DesktopTopTabs, type MainTab } from './MainTabBar';
+import { TranslationBanner } from './TranslationBanner';
+
+interface WebScraperScreenProps {
+  activeTab: MainTab;
+  onChangeTab: (tab: MainTab) => void;
+  backgroundJob: BackgroundDownloadJob | null;
+  backgroundJobs?: BackgroundDownloadJob[];
+  interruptedJobs?: DownloadJobRecord[];
+  translationJob: TranslationJob | null;
+  onStopBackgroundDownload: () => void;
+  onDismissBackgroundJob: () => void;
+  onStopDownloadJob?: (jobId: string) => void;
+  onDismissDownloadJob?: (jobId: string) => void;
+  onResumeInterruptedJob?: (jobId: string) => void;
+  onDismissInterruptedJob?: (jobId: string) => void;
+  onStartBookTranslation: (
+    bookId: string,
+    translationStyle?: TranslationStyleId,
+    options?: { autoDownloadTranslatedEpub?: boolean }
+  ) => void;
+  onPauseTranslation: () => void;
+  onResumeTranslation: (bookId: string) => void;
+  onDismissTranslation: () => void;
+  onOpenBookInLibrary: (bookId: string) => void;
+  onOpenBookEditor: (bookId: string) => void;
+  onLibraryRefresh: () => void;
+  onShowToast: (message: string, isError?: boolean) => void;
+  sharedTarget?: { url: string; nonce: number } | null;
+}
+
+export function WebScraperScreen({
+  activeTab,
+  onChangeTab,
+  backgroundJob,
+  backgroundJobs,
+  interruptedJobs = [],
+  translationJob,
+  onStopBackgroundDownload,
+  onDismissBackgroundJob,
+  onStopDownloadJob,
+  onDismissDownloadJob,
+  onResumeInterruptedJob,
+  onDismissInterruptedJob,
+  onStartBookTranslation,
+  onPauseTranslation,
+  onResumeTranslation,
+  onDismissTranslation,
+  onOpenBookInLibrary,
+  onOpenBookEditor,
+  onLibraryRefresh,
+  onShowToast,
+  sharedTarget
+}: WebScraperScreenProps) {
+  const initialDraft = useMemo(() => getInspectorDraft(), []);
+
+  const [inputMode, setInputMode] = useState<'url' | 'html'>(initialDraft.inputMode);
+  const [urlInput, setUrlInput] = useState(initialDraft.urlInput);
+  const [htmlInput, setHtmlInput] = useState(initialDraft.htmlInput);
+  const [inspecting, setInspecting] = useState(false);
+  const [blockedPromptError, setBlockedPromptError] = useState<string | null>(null);
+  const [inspectResult, setInspectResult] = useState<InspectResult | null>(
+    initialDraft.inspectResult
+  );
+
+  const [bookTitle, setBookTitle] = useState(initialDraft.bookTitle);
+  const [bookAuthor, setBookAuthor] = useState(initialDraft.bookAuthor);
+  const [linksList, setLinksList] = useState<DiscoveredLink[]>(initialDraft.linksList);
+  const [selectedUrls, setSelectedUrls] = useState<Set<string>>(initialDraft.selectedUrls);
+  const [linkScope, setLinkScope] = useState<'chapters' | 'all'>(initialDraft.linkScope);
+  const [linkSearch, setLinkSearch] = useState(initialDraft.linkSearch);
+  const [rangeStart, setRangeStart] = useState(initialDraft.rangeStart);
+  const [rangeEnd, setRangeEnd] = useState(initialDraft.rangeEnd);
+  const [displayLimit, setDisplayLimit] = useState(initialDraft.displayLimit);
+  const [alsoDownloadEpub, setAlsoDownloadEpub] = useState(initialDraft.alsoDownloadEpub);
+  const [autoTranslate, setAutoTranslate] = useState(initialDraft.autoTranslate);
+  const [autoDownloadTranslatedEpub, setAutoDownloadTranslatedEpub] = useState(
+    initialDraft.autoDownloadTranslatedEpub
+  );
+  const [translationStyle, setTranslationStyle] = useState<TranslationStyleId>(
+    initialDraft.translationStyle
+  );
+  const [exportingEpub, setExportingEpub] = useState(false);
+
+  // Bookmarklet & Package Importer state
+  const [bookmarkletOpen, setBookmarkletOpen] = useState(false);
+  const [bmRangeStart, setBmRangeStart] = useState('1');
+  const [bmRangeEnd, setBmRangeEnd] = useState('');
+  const [bmDelayMs, setBmDelayMs] = useState('450');
+  const [copiedBm, setCopiedBm] = useState(false);
+  const [importingPackage, setImportingPackage] = useState(false);
+  const [importedPackageResult, setImportedPackageResult] = useState<ImportedPackageResult | null>(
+    null
+  );
+
+  const htmlTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const packageInputRef = useRef<HTMLInputElement>(null);
+  const bookmarkletSectionRef = useRef<HTMLDivElement>(null);
+  const desktopBookmarkletLinkRef = useRef<HTMLAnchorElement>(null);
+  const bmTextareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useBackHistory('scraper-bookmarklet', bookmarkletOpen, () => setBookmarkletOpen(false));
+
+  const bookmarkletOptions = useMemo(() => {
+    const startNum = parseInt(bmRangeStart, 10);
+    const endNum = parseInt(bmRangeEnd, 10);
+    const delayNum = parseInt(bmDelayMs, 10);
+    return {
+      startChapter: Number.isFinite(startNum) && startNum >= 1 ? startNum : 1,
+      endChapter: Number.isFinite(endNum) && endNum >= 1 ? endNum : null,
+      delayMs: Number.isFinite(delayNum) && delayNum >= 100 ? delayNum : 450
+    };
+  }, [bmDelayMs, bmRangeEnd, bmRangeStart]);
+
+  const bookmarkletCode = useMemo(
+    () => generateNovelBookmarklet(bookmarkletOptions),
+    [bookmarkletOptions]
+  );
+
+  const lastHandledShareNonceRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (desktopBookmarkletLinkRef.current) {
+      desktopBookmarkletLinkRef.current.setAttribute('href', bookmarkletCode);
+    }
+  }, [bookmarkletCode, bookmarkletOpen]);
+
+  useEffect(() => {
+    if (!sharedTarget?.url) return;
+    if (lastHandledShareNonceRef.current === sharedTarget.nonce) return;
+    lastHandledShareNonceRef.current = sharedTarget.nonce;
+
+    setInputMode('url');
+    setUrlInput(sharedTarget.url);
+    setBlockedPromptError(null);
+    setInspectResult(null);
+    setLinksList([]);
+    setSelectedUrls(new Set());
+    onShowToast('Paylaşılan bağlantı açıldı, bölümler taranıyor...');
+
+    setInspecting(true);
+    void inspectNovelUrl(sharedTarget.url)
+      .then((data) => {
+        applyInspectResult(data);
+      })
+      .catch((err) => {
+        const message =
+          err instanceof Error ? err.message : 'Sayfa taranırken hata oluştu.';
+        if (err instanceof InspectApiError && err.isBlocked) {
+          setBlockedPromptError(message);
+        }
+        onShowToast(message, true);
+      })
+      .finally(() => {
+        setInspecting(false);
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sharedTarget]);
+
+  // Persist draft across tab/screen navigation so scanned links never disappear
+  useEffect(() => {
+    updateInspectorDraft({
+      inputMode,
+      urlInput,
+      htmlInput,
+      inspectResult,
+      bookTitle,
+      bookAuthor,
+      linksList,
+      selectedUrls,
+      linkScope,
+      linkSearch,
+      rangeStart,
+      rangeEnd,
+      displayLimit,
+      alsoDownloadEpub,
+      autoTranslate,
+      autoDownloadTranslatedEpub,
+      translationStyle
+    });
+  }, [
+    alsoDownloadEpub,
+    autoDownloadTranslatedEpub,
+    autoTranslate,
+    bookAuthor,
+    bookTitle,
+    displayLimit,
+    htmlInput,
+    inputMode,
+    inspectResult,
+    linkScope,
+    linkSearch,
+    linksList,
+    rangeEnd,
+    rangeStart,
+    selectedUrls,
+    translationStyle,
+    urlInput
+  ]);
+
+  const visibleLinks = useMemo(() => {
+    const base =
+      linkScope === 'chapters'
+        ? linksList.filter((l) => l.isLikelyChapter)
+        : linksList;
+    const q = linkSearch.trim().toLowerCase();
+    if (!q) return base;
+    return base.filter(
+      (l) => l.title.toLowerCase().includes(q) || l.url.toLowerCase().includes(q)
+    );
+  }, [linkScope, linkSearch, linksList]);
+
+  const likelyCount = useMemo(
+    () => linksList.filter((l) => l.isLikelyChapter).length,
+    [linksList]
+  );
+
+  const allJobs = backgroundJobs && backgroundJobs.length > 0 ? backgroundJobs : backgroundJob ? [backgroundJob] : [];
+  const activeParallelJobs = allJobs.filter(
+    (j) => j.status === 'running' || j.status === 'queued'
+  );
+  const runningJobs = activeParallelJobs.filter((j) => j.status === 'running');
+  const completedNewJobs = allJobs.filter(
+    (j) =>
+      j.mode === 'new' &&
+      Boolean(j.bookId) &&
+      j.savedCount > 0 &&
+      (j.status === 'completed' || j.status === 'stopped')
+  );
+
+  const applyInspectResult = (data: InspectResult) => {
+    const orderedLinks = data.suggestedReverse
+      ? [...data.links].reverse()
+      : data.links;
+
+    const likely = orderedLinks.filter((l) => l.isLikelyChapter);
+    const initialScope = likely.length > 0 ? 'chapters' : 'all';
+    const initialSelected = new Set(
+      (likely.length > 0 ? likely : orderedLinks).map((l) => l.url)
+    );
+
+    setInspectResult(data);
+    setBookTitle(data.title || 'Web Romanı');
+    setBookAuthor(data.author || 'Web Kaynağı');
+    setLinksList(orderedLinks);
+    setLinkScope(initialScope);
+    setSelectedUrls(initialSelected);
+    setLinkSearch('');
+    setDisplayLimit(150);
+    setRangeStart('1');
+    setRangeEnd(String((likely.length > 0 ? likely : orderedLinks).length));
+
+    onShowToast(
+      likely.length > 0
+        ? `${likely.length} bölüm bağlantısı bulundu.`
+        : `${orderedLinks.length} bağlantı bulundu.`
+    );
+  };
+
+  const handleInspect = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const trimmed = urlInput.trim();
+    if (!trimmed) {
+      onShowToast('Lütfen bir roman sayfası adresi (URL) girin.', true);
+      return;
+    }
+
+    setInspecting(true);
+    setBlockedPromptError(null);
+    try {
+      const data = await inspectNovelUrl(trimmed);
+      applyInspectResult(data);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Sayfa taranırken hata oluştu.';
+      if (err instanceof InspectApiError && err.isBlocked) {
+        setBlockedPromptError(message);
+      }
+      onShowToast(message, true);
+    } finally {
+      setInspecting(false);
+    }
+  };
+
+  const handleInspectHtml = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!htmlInput.trim()) {
+      onShowToast('Lütfen sayfanın HTML kaynağını yapıştırın.', true);
+      return;
+    }
+
+    setInspecting(true);
+    setBlockedPromptError(null);
+    try {
+      const data = await inspectNovelHtml(htmlInput, urlInput);
+      applyInspectResult(data);
+    } catch (err) {
+      onShowToast(
+        err instanceof Error ? err.message : 'HTML kaynağı ayrıştırılırken hata oluştu.',
+        true
+      );
+    } finally {
+      setInspecting(false);
+    }
+  };
+
+  const switchToHtmlPasteFallback = () => {
+    setInputMode('html');
+    setBlockedPromptError(null);
+    window.setTimeout(() => {
+      htmlTextareaRef.current?.focus();
+    }, 60);
+  };
+
+  const openBookmarkletPanel = () => {
+    setBookmarkletOpen(true);
+    window.setTimeout(() => {
+      bookmarkletSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 80);
+  };
+
+  const handleCopyBookmarklet = async () => {
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(bookmarkletCode);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+
+    if (!copied && bmTextareaRef.current) {
+      try {
+        const el = bmTextareaRef.current;
+        el.focus();
+        el.select();
+        el.setSelectionRange(0, bookmarkletCode.length);
+        copied = document.execCommand('copy');
+      } catch {
+        copied = false;
+      }
+    }
+
+    if (copied) {
+      setCopiedBm(true);
+      onShowToast('Yer imi indirici kodu panoya kopyalandı.');
+      window.setTimeout(() => setCopiedBm(false), 2400);
+    } else {
+      onShowToast('Otomatik kopyalanamadı. Kutudaki kodu manuel seçip kopyalayın.', true);
+    }
+  };
+
+  const handleImportPackageFile = async (files: FileList | null) => {
+    const file = files?.[0];
+    if (!file) return;
+
+    setImportingPackage(true);
+    try {
+      const result = await importBookOrPackageFile(file);
+      setImportedPackageResult(result);
+      onLibraryRefresh();
+      onShowToast(`"${result.title}" (${result.chapterCount} bölüm) kütüphaneye aktarıldı.`);
+      if (autoTranslate) {
+        onStartBookTranslation(result.bookId, translationStyle, {
+          autoDownloadTranslatedEpub
+        });
+      }
+    } catch (err) {
+      onShowToast(
+        err instanceof Error ? err.message : 'Paket dosyası içe aktarılamadı.',
+        true
+      );
+    } finally {
+      setImportingPackage(false);
+    }
+  };
+
+  const toggleSelectUrl = (url: string) => {
+    setSelectedUrls((prev) => {
+      const next = new Set(prev);
+      if (next.has(url)) next.delete(url);
+      else next.add(url);
+      return next;
+    });
+  };
+
+  const selectAllVisible = () => {
+    setSelectedUrls((prev) => {
+      const next = new Set(prev);
+      visibleLinks.forEach((l) => next.add(l.url));
+      return next;
+    });
+  };
+
+  const clearAllVisible = () => {
+    setSelectedUrls((prev) => {
+      const next = new Set(prev);
+      visibleLinks.forEach((l) => next.delete(l.url));
+      return next;
+    });
+  };
+
+  const reverseOrder = () => {
+    setLinksList((prev) => [...prev].reverse());
+  };
+
+  const sortByChapterNumber = () => {
+    setLinksList((prev) =>
+      [...prev].sort((a, b) => {
+        if (a.chapterNumber !== null && b.chapterNumber !== null) {
+          return a.chapterNumber - b.chapterNumber;
+        }
+        if (a.chapterNumber !== null) return -1;
+        if (b.chapterNumber !== null) return 1;
+        return 0;
+      })
+    );
+  };
+
+  const applyRangeSelection = () => {
+    const startNum = Math.max(1, parseInt(rangeStart, 10) || 1);
+    const endNum = Math.max(startNum, parseInt(rangeEnd, 10) || visibleLinks.length);
+    const next = new Set<string>();
+    visibleLinks.forEach((link, idx) => {
+      const oneBased = idx + 1;
+      if (oneBased >= startNum && oneBased <= endNum) {
+        next.add(link.url);
+      }
+    });
+    setSelectedUrls(next);
+  };
+
+  const handleStartScrape = () => {
+    const targets = linksList.filter((l) => selectedUrls.has(l.url));
+    if (targets.length === 0) {
+      onShowToast('Lütfen en az bir bölüm bağlantısı seçin.', true);
+      return;
+    }
+
+    onShowToast(
+      runningJobs.length > 0
+        ? 'İndirme kuyruğa eklendi. Farklı sitelerden aynı anda en fazla 3 kitap paralel indirilir.'
+        : 'Arka planda indirme başlatıldı. Her bölüm indikçe otomatik olarak kütüphaneye eklenecek.'
+    );
+
+    void startBackgroundNovelDownload({
+      targets,
+      bookTitle,
+      bookAuthor,
+      sourceUrl: inspectResult?.sourceUrl || null,
+      coverDataUrl: inspectResult?.coverDataUrl || null,
+      initialUsedRelay: Boolean(inspectResult?.usedRelay),
+      alsoDownloadEpub,
+      autoTranslate,
+      autoDownloadTranslatedEpub: autoTranslate && autoDownloadTranslatedEpub,
+      translationStyle
+    }).catch((err) => {
+      onShowToast(
+        err instanceof Error ? err.message : 'İndirme başlatılamadı.',
+        true
+      );
+    });
+  };
+
+  const handleDownloadSavedEpub = async (bookId: string) => {
+    if (exportingEpub) return;
+    setExportingEpub(true);
+    try {
+      await buildAndDownloadBookEpub(bookId);
+      onShowToast('EPUB dosyası cihazınıza indirildi.');
+    } catch (err) {
+      onShowToast(
+        err instanceof Error ? err.message : 'EPUB oluşturulamadı.',
+        true
+      );
+    } finally {
+      setExportingEpub(false);
+    }
+  };
+
+  return (
+    <section
+      className="min-h-dvh w-full max-w-full overflow-x-clip flex flex-col oblivion-backdrop pb-[calc(82px+var(--safe-bottom))] md:pb-10"
+      aria-label="Web'den Ekle"
+    >
+      <header className="sticky top-0 z-20 w-full h-[calc(56px+var(--safe-top))] pt-[var(--safe-top)] bg-[#09080E]/88 backdrop-blur-xl border-b border-[#2A2442] px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4">
+        <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 whitespace-nowrap shrink-0">
+          <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-xl overflow-hidden border border-[#2A2442] shadow-[0_0_14px_rgba(139,92,246,0.4)] bg-[#12101E] shrink-0">
+            <img
+              src="/icon-192.png"
+              alt="OBLIVION"
+              className="w-full h-full object-cover"
+            />
+          </div>
+          <span className="font-brand-gothic text-base sm:text-lg font-bold tracking-[0.1em] sm:tracking-[0.12em] text-[#E2E8F0]">
+            OBLIVION
+          </span>
+        </div>
+
+        <DesktopTopTabs
+          activeTab={activeTab}
+          onChangeTab={onChangeTab}
+          isDownloading={activeParallelJobs.length > 0}
+          downloadLabel={
+            runningJobs.length > 1
+              ? `${runningJobs.length} kitap`
+              : runningJobs[0]
+              ? `${runningJobs[0].done}/${runningJobs[0].total}`
+              : activeParallelJobs.length > 0
+              ? 'Sırada'
+              : undefined
+          }
+        />
+
+        <button
+          type="button"
+          onClick={() => onChangeTab('library')}
+          className="min-h-[40px] px-2.5 sm:px-3.5 py-2 rounded-xl bg-[#12101E]/85 hover:bg-[#1A172B] border border-[#2A2442] text-xs sm:text-sm font-medium text-[#E2E8F0] transition-colors whitespace-nowrap shrink-0"
+        >
+          Kütüphaneye Geç
+        </button>
+      </header>
+
+      <main className="flex-1 w-full max-w-4xl mx-auto px-3 sm:px-6 py-5 sm:py-6 space-y-5 sm:space-y-6">
+        <div className="space-y-1.5">
+          <h1 className="font-brand-gothic text-lg sm:text-xl font-bold tracking-wide text-[#E2E8F0]">
+            Web Sayfasından EPUB Oluştur
+          </h1>
+          <p className="text-sm text-[#94A3B8] leading-relaxed">
+            Bir romanın bölüm listesi adresini (URL) girin veya korumalı siteler için sayfa HTML
+            kaynağını / tarayıcı içi indiriciyi kullanın.
+          </p>
+        </div>
+
+        <TranslationBanner
+          job={translationJob}
+          onOpenBook={onOpenBookInLibrary}
+          onPause={onPauseTranslation}
+          onResume={onResumeTranslation}
+          onDismiss={onDismissTranslation}
+        />
+
+        {/* Source Input Card with Mode Tabs */}
+        <div className="bg-[#12101E]/80 backdrop-blur-md border border-[#2A2442] rounded-2xl p-4 space-y-4 shadow-[0_8px_32px_rgba(0,0,0,0.35)]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="grid grid-cols-2 sm:inline-flex w-full sm:w-auto items-center gap-1 p-1 bg-[#09080E] rounded-xl border border-[#2A2442]">
+              <button
+                type="button"
+                onClick={() => setInputMode('url')}
+                className={`min-h-[38px] px-2 sm:px-3.5 py-1.5 rounded-lg text-[11px] sm:text-sm font-medium inline-flex items-center justify-center gap-1.5 transition-all ${
+                  inputMode === 'url'
+                    ? 'bg-gradient-to-r from-[#8B5CF6]/30 to-[#A855F7]/25 border border-[#8B5CF6]/50 text-[#E2E8F0] shadow-[0_0_12px_rgba(139,92,246,0.2)]'
+                    : 'border border-transparent text-[#94A3B8] hover:text-[#E2E8F0]'
+                }`}
+              >
+                <Globe className={`w-3.5 h-3.5 shrink-0 ${inputMode === 'url' ? 'text-[#A855F7]' : ''}`} aria-hidden="true" />
+                <span className="truncate">URL ile Tara</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setInputMode('html')}
+                className={`min-h-[38px] px-2 sm:px-3.5 py-1.5 rounded-lg text-[11px] sm:text-sm font-medium inline-flex items-center justify-center gap-1.5 transition-all ${
+                  inputMode === 'html'
+                    ? 'bg-gradient-to-r from-[#8B5CF6]/30 to-[#A855F7]/25 border border-[#8B5CF6]/50 text-[#E2E8F0] shadow-[0_0_12px_rgba(139,92,246,0.2)]'
+                    : 'border border-transparent text-[#94A3B8] hover:text-[#E2E8F0]'
+                }`}
+              >
+                <Code2 className={`w-3.5 h-3.5 shrink-0 ${inputMode === 'html' ? 'text-[#A855F7]' : ''}`} aria-hidden="true" />
+                <span className="truncate">HTML Kaynağından Çek</span>
+              </button>
+            </div>
+          </div>
+
+          {inputMode === 'url' ? (
+            <form onSubmit={(e) => void handleInspect(e)} className="space-y-3">
+              <label htmlFor="novel-url-input" className="block text-xs font-semibold text-[#94A3B8]">
+                Roman / İçindekiler Sayfası URL'si
+              </label>
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <div className="relative flex-1">
+                  <Globe
+                    className="w-4 h-4 text-[#94A3B8] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    aria-hidden="true"
+                  />
+                  <input
+                    id="novel-url-input"
+                    type="url"
+                    inputMode="url"
+                    value={urlInput}
+                    onChange={(e) => {
+                      setUrlInput(e.target.value);
+                      if (blockedPromptError) setBlockedPromptError(null);
+                    }}
+                    placeholder="https://ornek-site.com/roman/bolumler"
+                    disabled={inspecting}
+                    className="w-full min-h-[44px] bg-[#09080E] text-[#E2E8F0] placeholder:text-[#64748B] border border-[#2A2442] focus:border-[#8B5CF6] rounded-xl pl-10 pr-3.5 py-2.5 text-sm outline-none transition-colors"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={inspecting}
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] disabled:opacity-50 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-[0_0_18px_rgba(139,92,246,0.35)] transition-all whitespace-nowrap shrink-0"
+                >
+                  {inspecting ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Taranıyor...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Link2 className="w-4 h-4" />
+                      <span>Linkleri Tara</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </form>
+          ) : (
+            <form onSubmit={(e) => void handleInspectHtml(e)} className="space-y-3">
+              <div className="rounded-xl bg-[#09080E]/80 border border-[#2A2442] p-3 text-xs text-[#94A3B8] leading-relaxed space-y-1">
+                <p className="font-semibold text-[#E2E8F0]">
+                  Chrome'dan HTML Kaynağı Nasıl Alınır?
+                </p>
+                <p>
+                  Telefonunuzda veya bilgisayarda romanın içindekiler sayfasını açın. Adres
+                  çubuğunun en başına <code className="text-[#C4B5FD]">view-source:</code>{' '}
+                  ekleyip açın (veya bilgisayarda Ctrl+U), tüm kodu kopyalayıp aşağıya yapıştırın.
+                </p>
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="html-base-url-input"
+                  className="block text-xs font-semibold text-[#94A3B8]"
+                >
+                  Sayfa Adresi (İsteğe Bağlı — Göreceli Linkleri Tamamlamak İçin)
+                </label>
+                <input
+                  id="html-base-url-input"
+                  type="url"
+                  inputMode="url"
+                  value={urlInput}
+                  onChange={(e) => setUrlInput(e.target.value)}
+                  placeholder="https://ornek-site.com/roman/bolumler"
+                  disabled={inspecting}
+                  className="w-full min-h-[42px] bg-[#09080E] text-[#E2E8F0] placeholder:text-[#64748B] border border-[#2A2442] focus:border-[#8B5CF6] rounded-xl px-3.5 py-2 text-sm outline-none transition-colors"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="novel-html-textarea"
+                    className="block text-xs font-semibold text-[#94A3B8]"
+                  >
+                    Sayfa HTML Kaynağı
+                  </label>
+                  {htmlInput && (
+                    <button
+                      type="button"
+                      onClick={() => setHtmlInput('')}
+                      className="text-xs text-[#94A3B8] hover:text-[#E2E8F0]"
+                    >
+                      Temizle
+                    </button>
+                  )}
+                </div>
+                <textarea
+                  ref={htmlTextareaRef}
+                  id="novel-html-textarea"
+                  rows={7}
+                  value={htmlInput}
+                  onChange={(e) => setHtmlInput(e.target.value)}
+                  placeholder="<!DOCTYPE html><html>...</html>"
+                  disabled={inspecting}
+                  className="w-full bg-[#09080E] text-[#E2E8F0] placeholder:text-[#64748B] border border-[#2A2442] focus:border-[#8B5CF6] rounded-xl p-3 text-xs font-mono outline-none transition-colors resize-y"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="submit"
+                  disabled={inspecting || !htmlInput.trim()}
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] disabled:opacity-50 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-[0_0_18px_rgba(139,92,246,0.35)] transition-all whitespace-nowrap"
+                >
+                  {inspecting ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Ayrıştırılıyor...</span>
+                    </>
+                  ) : (
+                    <>
+                      <FileCode2 className="w-4 h-4" />
+                      <span>HTML'den Linkleri Ayrıştır</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+
+        {/* CAPTCHA / 403 Blocked Fallback Prompt */}
+        {blockedPromptError && (
+          <div className="bg-amber-500/10 backdrop-blur-md border border-amber-500/35 rounded-2xl p-4 space-y-3">
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
+              <div className="space-y-1">
+                <h2 className="text-sm font-semibold text-amber-200">
+                  Site CAPTCHA veya Koruma Engeli (403) Uyguluyor
+                </h2>
+                <p className="text-xs text-amber-100/80 leading-relaxed">
+                  {blockedPromptError} Engeli aşmak için tarayıcınızdan kopyaladığınız sayfa
+                  HTML'ini yapıştırabilir veya doğrudan Chrome oturumunuzla çeken Tarayıcı İçi
+                  İndiriciyi kullanabilirsiniz.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 pl-8">
+              <button
+                type="button"
+                onClick={switchToHtmlPasteFallback}
+                className="min-h-[42px] px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#09080E] text-xs sm:text-sm font-semibold inline-flex items-center gap-2 transition-colors whitespace-nowrap"
+              >
+                <Code2 className="w-4 h-4" />
+                <span>Sayfa HTML'ini Yapıştır</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={openBookmarkletPanel}
+                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] border border-[#2A2442] text-[#E2E8F0] text-xs sm:text-sm font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap"
+              >
+                <Terminal className="w-4 h-4 text-[#A855F7]" />
+                <span>Tarayıcı İçi İndiriciyi Aç</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Collapsible In-Browser Bookmarklet Generator & Package Importer */}
+        <div
+          ref={bookmarkletSectionRef}
+          className="bg-[#12101E]/80 backdrop-blur-md border border-[#2A2442] rounded-2xl overflow-hidden"
+        >
+          <button
+            type="button"
+            aria-expanded={bookmarkletOpen}
+            onClick={() => setBookmarkletOpen((prev) => !prev)}
+            className="w-full min-h-[54px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#1A172B]/70 transition-colors"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <Terminal className="w-4 h-4 text-[#A855F7] shrink-0" aria-hidden="true" />
+              <div className="min-w-0">
+                <div className="text-sm font-semibold text-[#E2E8F0]">
+                  Tarayıcı İçi İndirici Kodu (CAPTCHA Aşma)
+                </div>
+                <div className="text-xs text-[#94A3B8] truncate">
+                  Chrome oturumunuz ve çerezlerinizle doğrudan bölüm paketi indirin ve tek tuşla
+                  aktarın
+                </div>
+              </div>
+            </div>
+            <ChevronDown
+              className={`w-4 h-4 text-[#94A3B8] shrink-0 transition-transform duration-200 ${
+                bookmarkletOpen ? 'rotate-180' : ''
+              }`}
+              aria-hidden="true"
+            />
+          </button>
+
+          {bookmarkletOpen && (
+            <div className="p-4 pt-3 border-t border-[#2A2442] space-y-4">
+              <p className="text-xs text-[#94A3B8] leading-relaxed">
+                Cloudflare veya CAPTCHA korumasını aşmak için romanın içindekiler sayfasını
+                telefonunuzda Chrome ile açın ve aşağıdaki tek satırlık yer imi kodunu çalıştırın.
+                Kod kendi Chrome çerezleriniz üzerinden seçtiğiniz bölüm aralığını sırayla çekip
+                tek bir <code className="text-[#E2E8F0]">.fenrir.json</code> paketi olarak
+                cihazınıza indirir.
+              </p>
+
+              {/* Preset Range & Delay Controls */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="space-y-1">
+                  <label htmlFor="bm-start" className="block text-xs font-medium text-[#94A3B8]">
+                    Varsayılan Başlangıç
+                  </label>
+                  <input
+                    id="bm-start"
+                    type="number"
+                    min={1}
+                    value={bmRangeStart}
+                    onChange={(e) => setBmRangeStart(e.target.value)}
+                    className="w-full min-h-[40px] bg-[#09080E] text-[#E2E8F0] border border-[#2A2442] focus:border-[#8B5CF6] rounded-xl px-3 py-1.5 text-sm tabular-nums outline-none"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="bm-end" className="block text-xs font-medium text-[#94A3B8]">
+                    Varsayılan Bitiş (Boş = Tümü)
+                  </label>
+                  <input
+                    id="bm-end"
+                    type="number"
+                    min={1}
+                    value={bmRangeEnd}
+                    placeholder="Tümü"
+                    onChange={(e) => setBmRangeEnd(e.target.value)}
+                    className="w-full min-h-[40px] bg-[#09080E] text-[#E2E8F0] border border-[#2A2442] focus:border-[#8B5CF6] rounded-xl px-3 py-1.5 text-sm tabular-nums outline-none"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="bm-delay" className="block text-xs font-medium text-[#94A3B8]">
+                    Bölüm Arası Bekleme (ms)
+                  </label>
+                  <input
+                    id="bm-delay"
+                    type="number"
+                    min={100}
+                    max={5000}
+                    step={50}
+                    value={bmDelayMs}
+                    onChange={(e) => setBmDelayMs(e.target.value)}
+                    className="w-full min-h-[40px] bg-[#09080E] text-[#E2E8F0] border border-[#2A2442] focus:border-[#8B5CF6] rounded-xl px-3 py-1.5 text-sm tabular-nums outline-none"
+                  />
+                </div>
+              </div>
+
+              {/* Generated Single-Line Bookmarklet Box */}
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-semibold text-[#CBD5E1]">
+                      Tek Satırlık Chrome Yer İmi (Bookmarklet) Kodu
+                    </span>
+                    <span className="text-[11px] font-mono text-[#64748B]">
+                      ({(bookmarkletCode.length / 1024).toFixed(1)} KB)
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <a
+                      ref={desktopBookmarkletLinkRef}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        void handleCopyBookmarklet();
+                      }}
+                      className="hidden sm:inline-flex min-h-[36px] px-3 py-1.5 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] border border-[#2A2442] text-xs font-medium text-[#C4B5FD] items-center gap-1.5 cursor-grab"
+                      title="Masaüstü Chrome yer imleri çubuğuna sürükleyin"
+                    >
+                      <span>OBLIVION İndirici (Sürükle)</span>
+                    </a>
+
+                    <button
+                      type="button"
+                      onClick={() => openOblivionDownloaderOverlay(bookmarkletOptions)}
+                      className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] border border-[#2A2442] text-xs font-medium text-[#C4B5FD] inline-flex items-center gap-1.5 transition-colors"
+                      title="OBLIVION İndirici penceresini test edin"
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      <span>Test Et</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyBookmarklet()}
+                      className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-[0_0_14px_rgba(139,92,246,0.35)] transition-all"
+                    >
+                      {copiedBm ? (
+                        <>
+                          <Check className="w-3.5 h-3.5" />
+                          <span>Kopyalandı</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>Kodu Kopyala</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                <textarea
+                  ref={bmTextareaRef}
+                  readOnly
+                  rows={3}
+                  aria-label="Chrome yer imi kodu"
+                  value={bookmarkletCode}
+                  onFocus={(e) => e.currentTarget.select()}
+                  className="w-full bg-[#09080E] text-[#94A3B8] border border-[#2A2442] rounded-xl p-3 text-[11px] font-mono outline-none select-all"
+                />
+
+                <ol className="text-xs text-[#94A3B8] space-y-1.5 pl-4 list-decimal leading-relaxed">
+                  <li>
+                    <span className="text-[#E2E8F0]">Kodu Kopyala</span> butonuna dokunun ve
+                    kopyalanan metnin <code className="text-[#C4B5FD]">javascript:</code> ile
+                    başladığından emin olun.
+                  </li>
+                  <li>
+                    Chrome&apos;da herhangi bir sayfayı yıldız (★) ile yer imine ekleyin,{' '}
+                    <strong className="text-[#E2E8F0]">Düzenle</strong> deyip adını{' '}
+                    <strong className="text-[#E2E8F0]">OBLIVION</strong> yapın, URL kutusunu
+                    tamamen temizleyip kodu yapıştırın.
+                  </li>
+                  <li>
+                    Romanın içindekiler sayfasındayken{' '}
+                    <strong className="text-[#E2E8F0]">adres çubuğuna dokunun</strong>,{' '}
+                    <strong className="text-[#E2E8F0]">OBLIVION</strong> yazın ve çıkan ★ yer imi
+                    önerisine dokunun (Yer İşaretleri klasör menüsünden değil).
+                  </li>
+                  <li>
+                    Açılan <strong className="text-[#E2E8F0]">OBLIVION İndirici</strong>{' '}
+                    penceresinden bölümleri indirip aşağıdan tek tuşla kütüphaneye aktarın.
+                  </li>
+                </ol>
+
+                <div className="pt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#94A3B8]">
+                  <span>
+                    Not: Bazı siteler güvenlik politikası gereği yer imi kodlarını engelleyebilir.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBookmarkletOpen(false);
+                      switchToHtmlPasteFallback();
+                    }}
+                    className="text-[#C4B5FD] hover:text-white underline underline-offset-2 font-medium"
+                  >
+                    Alternatif: HTML Kaynağından Çek
+                  </button>
+                </div>
+              </div>
+
+              {/* Single-Tap Import Section */}
+              <div className="pt-3 border-t border-[#2A2442] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-1.5">
+                  <div className="text-sm font-semibold text-[#E2E8F0]">
+                    İndirilen Paketi Uygulamaya Aktar
+                  </div>
+                  <div className="text-xs text-[#94A3B8]">
+                    Tarayıcıdan indirdiğiniz <code className="text-[#CBD5E1]">.fenrir.json</code>{' '}
+                    veya <code className="text-[#CBD5E1]">.epub</code> dosyasını seçin.
+                  </div>
+                  <div className="flex flex-col gap-2 pt-0.5">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <label className="inline-flex items-center gap-2 text-xs text-[#CBD5E1] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={autoTranslate}
+                          onChange={(e) => setAutoTranslate(e.target.checked)}
+                          className="w-4 h-4 rounded accent-[#8B5CF6]"
+                        />
+                        <span>Yükleme bitince paketli çeviriyi otomatik başlat</span>
+                      </label>
+
+                      {autoTranslate && (
+                        <select
+                          value={translationStyle}
+                          onChange={(e) => setTranslationStyle(e.target.value as TranslationStyleId)}
+                          aria-label="Çeviri üslubu"
+                          className="min-h-[34px] bg-[#09080E] text-[#E2E8F0] border border-[#2A2442] focus:border-[#8B5CF6] rounded-lg px-2.5 py-1 text-xs outline-none"
+                        >
+                          {TRANSLATION_STYLE_PROFILES.map((profile) => (
+                            <option key={profile.id} value={profile.id}>
+                              Üslup: {profile.shortLabel}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+
+                    {autoTranslate && (
+                      <label className="pl-6 inline-flex items-center gap-2 text-xs text-[#CBD5E1] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={autoDownloadTranslatedEpub}
+                          onChange={(e) => setAutoDownloadTranslatedEpub(e.target.checked)}
+                          className="w-4 h-4 rounded accent-[#8B5CF6]"
+                        />
+                        <span>Çeviri tamamen bitince Türkçe EPUB indir</span>
+                      </label>
+                    )}
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={importingPackage}
+                  onClick={() => packageInputRef.current?.click()}
+                  className="min-h-[44px] px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0"
+                >
+                  {importingPackage ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Aktarılıyor...</span>
+                    </>
+                  ) : (
+                    <>
+                      <FolderUp className="w-4 h-4" />
+                      <span>Paketi İçe Aktar (.json / .epub)</span>
+                    </>
+                  )}
+                </button>
+
+                <input
+                  ref={packageInputRef}
+                  type="file"
+                  accept=".json,.epub,.txt"
+                  hidden
+                  onChange={(e) => {
+                    void handleImportPackageFile(e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+              </div>
+
+              {importedPackageResult && (
+                <div className="bg-emerald-500/10 border border-emerald-500/30 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <span className="text-xs sm:text-sm font-medium text-emerald-200 truncate">
+                      {importedPackageResult.title} ({importedPackageResult.chapterCount} bölüm)
+                      kütüphaneye eklendi
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => onOpenBookInLibrary(importedPackageResult.bookId)}
+                      className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <BookOpen className="w-3.5 h-3.5" />
+                      <span>Hemen Oku</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Live Host-Aware Parallel & Persistent Download Queue */}
+        <BackgroundDownloadBanner
+          job={backgroundJob}
+          jobs={allJobs.filter(
+            (j) =>
+              j.status === 'running' ||
+              j.status === 'queued' ||
+              j.status === 'error' ||
+              j.mode !== 'new'
+          )}
+          interruptedJobs={interruptedJobs}
+          onOpenBook={onOpenBookInLibrary}
+          onStop={onStopBackgroundDownload}
+          onDismiss={onDismissBackgroundJob}
+          onStopJob={onStopDownloadJob}
+          onDismissJob={onDismissDownloadJob}
+          onResumeInterrupted={onResumeInterruptedJob}
+          onDismissInterrupted={onDismissInterruptedJob}
+          onShowToast={onShowToast}
+        />
+
+        {/* Completion Cards for New Scraped Books */}
+        {completedNewJobs.map((finishedJob) => (
+          <div
+            key={`completed_${finishedJob.id}`}
+            className="bg-emerald-500/10 backdrop-blur-md border border-emerald-500/30 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+          >
+            <div className="flex items-start gap-3">
+              <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <div className="text-sm font-semibold text-emerald-200">
+                  {finishedJob.bookTitle}{' '}
+                  {finishedJob.status === 'stopped'
+                    ? 'kısmen kütüphaneye kaydedildi'
+                    : 'kütüphaneye eklendi'}
+                </div>
+                <div className="text-xs text-emerald-300/80 tabular-nums">
+                  {finishedJob.savedCount} bölüm kütüphanede hazır
+                  {finishedJob.failedCount > 0
+                    ? ` · ${finishedJob.failedCount} eksik bölüm (kitap detayından yeniden denenebilir)`
+                    : ''}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={exportingEpub}
+                onClick={() => void handleDownloadSavedEpub(finishedJob.bookId!)}
+                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] disabled:opacity-50 border border-[#2A2442] text-xs font-semibold text-[#E2E8F0] inline-flex items-center gap-1.5"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{exportingEpub ? 'Hazırlanıyor...' : '.epub İndir'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onOpenBookEditor(finishedJob.bookId!)}
+                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] border border-[#2A2442] text-xs font-semibold text-[#E2E8F0] inline-flex items-center gap-1.5"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-[#A855F7]" />
+                <span>Bölüm & Terim Editörü</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onOpenBookInLibrary(finishedJob.bookId!)}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white inline-flex items-center gap-1.5"
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                <span>Okumaya Başla</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  onDismissDownloadJob
+                    ? onDismissDownloadJob(finishedJob.id)
+                    : onDismissBackgroundJob()
+                }
+                aria-label="Bildirimi kapat"
+                className="min-h-[40px] min-w-[40px] rounded-xl bg-[#1A172B] hover:bg-[#231F3A] border border-[#2A2442] text-[#94A3B8] hover:text-[#E2E8F0] inline-flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        ))}
+
+        {/* Discovered Novel & Links Editor */}
+        {inspectResult && (
+          <div className="space-y-5">
+            {/* Metadata Preview & Edit */}
+            <div className="bg-[#12101E]/80 backdrop-blur-md border border-[#2A2442] rounded-2xl p-4 flex flex-col sm:flex-row gap-4">
+              {inspectResult.coverDataUrl && (
+                <div className="w-24 aspect-[2/3] rounded-xl overflow-hidden bg-[#0D0B16] border border-[#2A2442] shrink-0 self-center sm:self-start">
+                  <img
+                    src={inspectResult.coverDataUrl}
+                    alt={bookTitle}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                </div>
+              )}
+
+              <div className="flex-1 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <label htmlFor="scrape-book-title" className="text-xs font-semibold text-[#94A3B8]">
+                    Kitap Adı
+                  </label>
+                  <input
+                    id="scrape-book-title"
+                    type="text"
+                    value={bookTitle}
+                    onChange={(e) => setBookTitle(e.target.value)}
+                    className="w-full min-h-[42px] bg-[#09080E] text-[#E2E8F0] border border-[#2A2442] focus:border-[#8B5CF6] rounded-xl px-3 py-2 text-sm outline-none"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="scrape-book-author" className="text-xs font-semibold text-[#94A3B8]">
+                    Yazar / Kaynak
+                  </label>
+                  <input
+                    id="scrape-book-author"
+                    type="text"
+                    value={bookAuthor}
+                    onChange={(e) => setBookAuthor(e.target.value)}
+                    className="w-full min-h-[42px] bg-[#09080E] text-[#E2E8F0] border border-[#2A2442] focus:border-[#8B5CF6] rounded-xl px-3 py-2 text-sm outline-none"
+                  />
+                </div>
+
+                <div className="sm:col-span-2 flex flex-col gap-2 pt-1">
+                  <label className="flex items-center gap-2.5 text-xs sm:text-sm text-[#CBD5E1] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={alsoDownloadEpub}
+                      onChange={(e) => setAlsoDownloadEpub(e.target.checked)}
+                      className="w-4 h-4 rounded accent-[#8B5CF6]"
+                    />
+                    <span>Tüm bölümler tamamlandığında .epub dosyasını cihaza da indir</span>
+                  </label>
+
+                  <label className="flex items-center gap-2.5 text-xs sm:text-sm text-[#CBD5E1] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={autoTranslate}
+                      onChange={(e) => setAutoTranslate(e.target.checked)}
+                      className="w-4 h-4 rounded accent-[#8B5CF6]"
+                    />
+                    <span>İndirme bitince paketli çeviriyi otomatik başlat</span>
+                  </label>
+
+                  {autoTranslate && (
+                    <div className="pl-6 space-y-2">
+                      <label className="flex items-center gap-2 text-xs text-[#CBD5E1] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={autoDownloadTranslatedEpub}
+                          onChange={(e) => setAutoDownloadTranslatedEpub(e.target.checked)}
+                          className="w-4 h-4 rounded accent-[#8B5CF6]"
+                        />
+                        <span>Çeviri tamamen bitince Türkçe EPUB indir</span>
+                      </label>
+
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label
+                            htmlFor="scrape-translation-style"
+                            className="text-xs font-semibold text-[#94A3B8]"
+                          >
+                            Çeviri Üslubu:
+                          </label>
+                          <select
+                            id="scrape-translation-style"
+                            value={translationStyle}
+                            onChange={(e) =>
+                              setTranslationStyle(e.target.value as TranslationStyleId)
+                            }
+                            className="min-h-[36px] bg-[#09080E] text-[#E2E8F0] border border-[#2A2442] focus:border-[#8B5CF6] rounded-xl px-3 py-1 text-xs outline-none"
+                          >
+                            {TRANSLATION_STYLE_PROFILES.map((profile) => (
+                              <option key={profile.id} value={profile.id}>
+                                {profile.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <p className="text-[11px] text-[#94A3B8] leading-snug">
+                          {getTranslationStyleProfile(translationStyle).description}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Links Selection Panel */}
+            <div className="bg-[#12101E]/80 backdrop-blur-md border border-[#2A2442] rounded-2xl overflow-hidden">
+              <div className="p-4 border-b border-[#2A2442] space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1 p-1 bg-[#09080E] border border-[#2A2442]/70 rounded-xl">
+                    <button
+                      type="button"
+                      onClick={() => setLinkScope('chapters')}
+                      className={`min-h-[34px] px-3 py-1 rounded-lg text-xs font-medium transition-colors ${
+                        linkScope === 'chapters'
+                          ? 'bg-[#8B5CF6]/25 text-[#E2E8F0] border border-[#8B5CF6]/40'
+                          : 'text-[#94A3B8] hover:text-[#E2E8F0] border border-transparent'
+                      }`}
+                    >
+                      Bölüm Linkleri ({likelyCount})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLinkScope('all')}
+                      className={`min-h-[34px] px-3 py-1 rounded-lg text-xs font-medium transition-colors ${
+                        linkScope === 'all'
+                          ? 'bg-[#8B5CF6]/25 text-[#E2E8F0] border border-[#8B5CF6]/40'
+                          : 'text-[#94A3B8] hover:text-[#E2E8F0] border border-transparent'
+                      }`}
+                    >
+                      Sayfadaki Tüm Linkler ({linksList.length})
+                    </button>
+                  </div>
+
+                  <span className="text-xs text-[#94A3B8] tabular-nums">
+                    {selectedUrls.size} link seçili
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative flex-1 min-w-[180px]">
+                    <Search
+                      className="w-3.5 h-3.5 text-[#94A3B8] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                      aria-hidden="true"
+                    />
+                    <input
+                      type="text"
+                      value={linkSearch}
+                      onChange={(e) => setLinkSearch(e.target.value)}
+                      placeholder="Link veya bölüm adı ara..."
+                      className="w-full min-h-[38px] bg-[#09080E] text-[#E2E8F0] placeholder:text-[#64748B] border border-[#2A2442] focus:border-[#8B5CF6] rounded-xl pl-8 pr-3 py-1.5 text-xs outline-none"
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={selectAllVisible}
+                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] border border-[#2A2442] text-xs font-medium text-[#E2E8F0]"
+                  >
+                    Tümünü Seç
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={clearAllVisible}
+                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] border border-[#2A2442] text-xs font-medium text-[#94A3B8]"
+                  >
+                    Temizle
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={reverseOrder}
+                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] border border-[#2A2442] text-xs font-medium text-[#E2E8F0] inline-flex items-center gap-1.5"
+                  >
+                    <ArrowDownUp className="w-3.5 h-3.5 text-[#A855F7]" />
+                    <span>Ters Çevir</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={sortByChapterNumber}
+                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] border border-[#2A2442] text-xs font-medium text-[#E2E8F0]"
+                  >
+                    1→N Sırala
+                  </button>
+                </div>
+
+                {/* Quick range selection */}
+                <div className="flex flex-wrap items-center gap-2 text-xs text-[#94A3B8]">
+                  <span>Aralık seç:</span>
+                  <input
+                    type="number"
+                    min={1}
+                    value={rangeStart}
+                    onChange={(e) => setRangeStart(e.target.value)}
+                    aria-label="Başlangıç sırası"
+                    className="w-20 min-h-[34px] bg-[#09080E] text-[#E2E8F0] border border-[#2A2442] focus:border-[#8B5CF6] rounded-lg px-2 py-1 text-xs tabular-nums outline-none"
+                  />
+                  <span>-</span>
+                  <input
+                    type="number"
+                    min={1}
+                    value={rangeEnd}
+                    onChange={(e) => setRangeEnd(e.target.value)}
+                    aria-label="Bitiş sırası"
+                    className="w-20 min-h-[34px] bg-[#09080E] text-[#E2E8F0] border border-[#2A2442] focus:border-[#8B5CF6] rounded-lg px-2 py-1 text-xs tabular-nums outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={applyRangeSelection}
+                    className="min-h-[34px] px-3 py-1 rounded-lg bg-[#1A172B] hover:bg-[#231F3A] border border-[#2A2442] text-xs font-medium text-[#E2E8F0]"
+                  >
+                    Uygula
+                  </button>
+                </div>
+              </div>
+
+              <ul className="max-h-[360px] overflow-y-auto divide-y divide-[#2A2442]/60">
+                {visibleLinks.length === 0 ? (
+                  <li className="py-10 text-center text-sm text-[#94A3B8]">
+                    Bu filtreyle eşleşen bağlantı bulunamadı.
+                  </li>
+                ) : (
+                  <>
+                    {visibleLinks.slice(0, displayLimit).map((link, idx) => {
+                      const checked = selectedUrls.has(link.url);
+                      return (
+                        <li key={link.url}>
+                          <label className="min-h-[48px] px-4 py-2.5 flex items-center gap-3 cursor-pointer hover:bg-[#1A172B]/70 transition-colors">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleSelectUrl(link.url)}
+                              className="w-4 h-4 rounded accent-[#8B5CF6] shrink-0"
+                            />
+                            <span className="text-xs text-[#94A3B8] min-w-[34px] tabular-nums">
+                              {idx + 1}
+                            </span>
+                            <div className="flex-1 min-w-0">
+                              <div className="text-sm text-[#E2E8F0] truncate">{link.title}</div>
+                              <div className="text-[11px] text-[#64748B] truncate">{link.url}</div>
+                            </div>
+                          </label>
+                        </li>
+                      );
+                    })}
+                    {visibleLinks.length > displayLimit && (
+                      <li className="p-3 bg-[#09080E]/60 flex flex-wrap items-center justify-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setDisplayLimit((prev) => prev + 250)}
+                          className="min-h-[36px] px-3.5 py-1.5 rounded-lg bg-[#1A172B] hover:bg-[#231F3A] border border-[#2A2442] text-xs font-medium text-[#E2E8F0]"
+                        >
+                          Daha Fazla Göster ({visibleLinks.length - displayLimit} kalan)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDisplayLimit(visibleLinks.length)}
+                          className="min-h-[36px] px-3.5 py-1.5 rounded-lg bg-[#1A172B] hover:bg-[#231F3A] border border-[#2A2442] text-xs font-medium text-[#94A3B8]"
+                        >
+                          Tümünü Listele
+                        </button>
+                      </li>
+                    )}
+                  </>
+                )}
+              </ul>
+
+              <div className="p-4 border-t border-[#2A2442] bg-[#0D0B16]/90 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <span className="block text-xs text-[#94A3B8] tabular-nums">
+                    Seçilen {selectedUrls.size} bağlantı arka planda indirilecek ve her bölüm
+                    indikçe kütüphaneye eklenecek.
+                  </span>
+                  {inspectResult.usedRelay && selectedUrls.size > 40 && (
+                    <span className="block text-[11px] text-[#94A3B8]">
+                      Korumalı sitede dakikada ~19 bölüm hızında indirilir; siz kütüphaneden
+                      inenleri okurken kalanlar arka planda yüklenmeye devam eder.
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  disabled={selectedUrls.size === 0}
+                  onClick={handleStartScrape}
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] disabled:opacity-45 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-[0_0_18px_rgba(139,92,246,0.38)] transition-all whitespace-nowrap"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>
+                    {runningJobs.length > 0
+                      ? 'Sıraya / Paralel İndirmeye Ekle'
+                      : 'İndirmeyi Başlat ve Kütüphaneye Ekle'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </main>
+    </section>
+  );
+}

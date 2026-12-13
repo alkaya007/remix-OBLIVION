@@ -1,0 +1,1179 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  Bell,
+  CheckCircle2,
+  Database,
+  HardDrive,
+  Headphones,
+  KeyRound,
+  Languages,
+  Moon,
+  Play,
+  Plus,
+  Radar,
+  RefreshCw,
+  Settings,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  Type,
+  Volume2,
+  X
+} from 'lucide-react';
+import type { TranslationJob } from '../services/bookTranslator';
+import * as FenrirDB from '../services/db';
+import {
+  addLocalGeminiKeys,
+  clearAllLocalGeminiKeys,
+  getLocalKeyPoolSnapshot,
+  MAX_LOCAL_GEMINI_KEYS,
+  removeLocalGeminiKey,
+  resetLocalGeminiKeyStatuses,
+  subscribeLocalKeyPool,
+  type LocalKeyPoolSnapshot
+} from '../services/localKeyPool';
+import {
+  loadRecapIntroEnabled,
+  loadRecapSettingEnabled,
+  saveRecapIntroEnabled,
+  saveRecapSettingEnabled
+} from '../services/recapService';
+import { FenrirTTS } from '../services/tts';
+import {
+  getDownloadNotificationPermission,
+  isDownloadNotificationsEnabled,
+  isDownloadNotificationSupported,
+  requestDownloadNotificationsEnable,
+  setDownloadNotificationsEnabled
+} from '../services/downloadNotifications';
+import {
+  loadAutoRadarOnStartupEnabled,
+  saveAutoRadarOnStartupEnabled
+} from '../services/updateRadar';
+import { apiFetch, buildApiHeaders } from '../utils/apiAuth';
+import { PWAInstallButton } from './PWAInstallButton';
+import type { StorageOverview } from '../types';
+
+const FONT_FAMILY_KEY = 'fenrir_reader_font_family';
+const READER_THEME_KEY = 'oblivion_reader_theme';
+
+function formatBytes(bytes: number | null | undefined): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(1)} KB`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb.toFixed(1)} MB`;
+  const gb = mb / 1024;
+  return `${gb.toFixed(2)} GB`;
+}
+
+interface PoolKeyStatusItem {
+  id: string;
+  label: string;
+  status: 'active' | 'standby' | 'rate_limited';
+  cooldownRemainingSec: number;
+}
+
+interface PoolSnapshot {
+  totalKeys: number;
+  availableKeys: number;
+  activeKeyId: string | null;
+  keys: PoolKeyStatusItem[];
+}
+
+type SettingsTab = 'general' | 'api';
+
+interface SettingsModalProps {
+  open: boolean;
+  fontSize: number;
+  recapServerAvailable: boolean;
+  translationJob?: TranslationJob | null;
+  onResumeTranslation?: (bookId: string) => void;
+  onChangeFontSize: (delta: number) => void;
+  onRecapSettingChange: (enabled: boolean) => void;
+  onRecapIntroSettingChange?: (enabled: boolean) => void;
+  onClose: () => void;
+}
+
+export function SettingsModal({
+  open,
+  fontSize,
+  recapServerAvailable,
+  translationJob = null,
+  onResumeTranslation,
+  onChangeFontSize,
+  onRecapSettingChange,
+  onRecapIntroSettingChange,
+  onClose
+}: SettingsModalProps) {
+  const [activeTab, setActiveTab] = useState<SettingsTab>('general');
+  const [readerTheme, setReaderTheme] = useState<'oblivion' | 'oled'>(() => {
+    try {
+      return localStorage.getItem(READER_THEME_KEY) === 'oled' ? 'oled' : 'oblivion';
+    } catch {
+      return 'oblivion';
+    }
+  });
+
+  const [useSerif, setUseSerif] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(FONT_FAMILY_KEY) !== 'sans';
+    } catch {
+      return true;
+    }
+  });
+
+  const [recapEnabled, setRecapEnabled] = useState<boolean>(() => loadRecapSettingEnabled());
+  const [recapIntroEnabled, setRecapIntroEnabled] = useState<boolean>(() =>
+    loadRecapIntroEnabled()
+  );
+  const [autoRadarOnStartup, setAutoRadarOnStartup] = useState<boolean>(() =>
+    loadAutoRadarOnStartupEnabled()
+  );
+  const [headphoneProtect, setHeadphoneProtect] = useState<boolean>(() =>
+    FenrirTTS.getHeadphoneProtectEnabled()
+  );
+  const [volumeNormalize, setVolumeNormalize] = useState<boolean>(() =>
+    FenrirTTS.getVolumeNormalizeEnabled()
+  );
+  const [downloadNotifsEnabled, setDownloadNotifsEnabled] = useState<boolean>(() =>
+    isDownloadNotificationsEnabled()
+  );
+  const [downloadNotifHint, setDownloadNotifHint] = useState<string | null>(null);
+  const [poolSnapshot, setPoolSnapshot] = useState<PoolSnapshot | null>(null);
+  const [resettingPool, setResettingPool] = useState(false);
+  const [storageOverview, setStorageOverview] = useState<StorageOverview | null>(null);
+  const [loadingStorage, setLoadingStorage] = useState(false);
+  const [requestingPersist, setRequestingPersist] = useState(false);
+
+  // Local Gemini API Key Management State
+  const [localKeyPool, setLocalKeyPool] = useState<LocalKeyPoolSnapshot>(() =>
+    getLocalKeyPoolSnapshot()
+  );
+  const [keysInput, setKeysInput] = useState('');
+  const [keyFeedback, setKeyFeedback] = useState<{
+    message: string;
+    isError: boolean;
+  } | null>(null);
+  const [confirmClearKeys, setConfirmClearKeys] = useState(false);
+
+  const fetchPoolStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/pool/status', {
+        headers: buildApiHeaders()
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as PoolSnapshot;
+      setPoolSnapshot(data);
+    } catch {
+      // Ignore network errors
+    }
+  }, []);
+
+  const fetchStorageOverview = useCallback(async () => {
+    setLoadingStorage(true);
+    try {
+      const overview = await FenrirDB.getStorageOverview();
+      setStorageOverview(overview);
+    } catch {
+      // Ignore storage inspection error
+    } finally {
+      setLoadingStorage(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    try {
+      setReaderTheme(localStorage.getItem(READER_THEME_KEY) === 'oled' ? 'oled' : 'oblivion');
+      setUseSerif(localStorage.getItem(FONT_FAMILY_KEY) !== 'sans');
+      setRecapEnabled(loadRecapSettingEnabled());
+      setRecapIntroEnabled(loadRecapIntroEnabled());
+      setAutoRadarOnStartup(loadAutoRadarOnStartupEnabled());
+      setHeadphoneProtect(FenrirTTS.getHeadphoneProtectEnabled());
+      setVolumeNormalize(FenrirTTS.getVolumeNormalizeEnabled());
+      setDownloadNotifsEnabled(isDownloadNotificationsEnabled());
+      setDownloadNotifHint(null);
+    } catch {
+      // Ignore
+    }
+    setLocalKeyPool(getLocalKeyPoolSnapshot());
+    setKeyFeedback(null);
+    setConfirmClearKeys(false);
+    void fetchPoolStatus();
+    void fetchStorageOverview();
+
+    const unsub = subscribeLocalKeyPool(() => {
+      setLocalKeyPool(getLocalKeyPoolSnapshot());
+    });
+    return () => unsub();
+  }, [fetchPoolStatus, fetchStorageOverview, open]);
+
+  // Live 1s countdown ticker while any key is in temporary RPM cooldown or when API tab is open
+  useEffect(() => {
+    if (!open || activeTab !== 'api' || localKeyPool.cooldownCount === 0) return;
+    const timer = window.setInterval(() => {
+      setLocalKeyPool(getLocalKeyPoolSnapshot());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [activeTab, localKeyPool.cooldownCount, open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose, open]);
+
+  if (!open) return null;
+
+  const handleSelectTheme = (next: 'oblivion' | 'oled') => {
+    setReaderTheme(next);
+    try {
+      localStorage.setItem(READER_THEME_KEY, next);
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleSelectFontFamily = (serif: boolean) => {
+    setUseSerif(serif);
+    try {
+      localStorage.setItem(FONT_FAMILY_KEY, serif ? 'serif' : 'sans');
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleToggleRecap = () => {
+    const next = !recapEnabled;
+    setRecapEnabled(next);
+    saveRecapSettingEnabled(next);
+    onRecapSettingChange(next);
+  };
+
+  const handleToggleRecapIntro = () => {
+    const next = !recapIntroEnabled;
+    setRecapIntroEnabled(next);
+    saveRecapIntroEnabled(next);
+    onRecapIntroSettingChange?.(next);
+  };
+
+  const handleToggleAutoRadarOnStartup = () => {
+    const next = !autoRadarOnStartup;
+    setAutoRadarOnStartup(next);
+    saveAutoRadarOnStartupEnabled(next);
+  };
+
+  const handleToggleHeadphoneProtect = () => {
+    const next = FenrirTTS.setHeadphoneProtectEnabled(!headphoneProtect);
+    setHeadphoneProtect(next);
+  };
+
+  const handleToggleVolumeNormalize = () => {
+    const next = FenrirTTS.setVolumeNormalizeEnabled(!volumeNormalize);
+    setVolumeNormalize(next);
+  };
+
+  const handleToggleDownloadNotifs = async () => {
+    setDownloadNotifHint(null);
+    if (downloadNotifsEnabled) {
+      setDownloadNotificationsEnabled(false);
+      setDownloadNotifsEnabled(false);
+      return;
+    }
+    const res = await requestDownloadNotificationsEnable();
+    setDownloadNotifsEnabled(res.enabled);
+    if (!res.enabled) {
+      setDownloadNotifHint(
+        res.permission === 'denied'
+          ? 'Bildirim izni tarayıcı ayarlarından engellenmiş.'
+          : res.permission === 'unsupported'
+          ? 'Bu tarayıcı bildirim panelini desteklemiyor.'
+          : 'Bildirim izni verilmedi.'
+      );
+    }
+  };
+
+  const handleResetPoolLimits = async () => {
+    setResettingPool(true);
+    try {
+      const res = await apiFetch('/api/pool/reset', { method: 'POST' });
+      if (res.ok) {
+        const data = (await res.json()) as PoolSnapshot;
+        setPoolSnapshot(data);
+      }
+    } catch {
+      // Ignore
+    } finally {
+      setResettingPool(false);
+    }
+  };
+
+  const handleAddLocalKeys = () => {
+    const trimmed = keysInput.trim();
+    if (!trimmed) {
+      setKeyFeedback({
+        message: 'Lütfen en az bir Gemini API anahtarı yapıştırın.',
+        isError: true
+      });
+      return;
+    }
+
+    const res = addLocalGeminiKeys(trimmed);
+    setLocalKeyPool(getLocalKeyPoolSnapshot());
+    setConfirmClearKeys(false);
+
+    if (res.addedCount > 0) {
+      setKeysInput('');
+      const notes: string[] = [`${res.addedCount} anahtar eklendi`];
+      if (res.duplicateCount > 0) notes.push(`${res.duplicateCount} tekrar atlandı`);
+      if (res.skippedLimitCount > 0) {
+        notes.push(`${res.skippedLimitCount} anahtar 15 sınırından dolayı alınmadı`);
+      }
+      if (res.invalidCount > 0) notes.push(`${res.invalidCount} geçersiz giriş yoksayıldı`);
+      setKeyFeedback({ message: notes.join(' · '), isError: false });
+    } else if (res.skippedLimitCount > 0) {
+      setKeyFeedback({
+        message: `En fazla ${MAX_LOCAL_GEMINI_KEYS} yerel API anahtarı kaydedilebilir.`,
+        isError: true
+      });
+    } else if (res.duplicateCount > 0 && res.invalidCount === 0) {
+      setKeyFeedback({
+        message: 'Girilen anahtarların tamamı zaten listede kayıtlı.',
+        isError: true
+      });
+    } else {
+      setKeyFeedback({
+        message: 'Geçerli formatta Gemini API anahtarı bulunamadı.',
+        isError: true
+      });
+    }
+  };
+
+  const hasNonActiveLocalKeys = localKeyPool.keys.some((k) => k.status !== 'active');
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center sm:p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="settings-modal-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="w-full sm:max-w-md max-h-[90dvh] flex flex-col rounded-t-3xl sm:rounded-2xl bg-[#12101E]/98 border border-[#2A2442] shadow-[0_16px_48px_rgba(0,0,0,0.75)] overflow-hidden pb-[var(--safe-bottom)]">
+        <div className="px-4 sm:px-5 pt-3.5 pb-3 border-b border-[#2A2442] bg-[#0D0B16]/85 space-y-3 shrink-0">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-[#8B5CF6]/20 border border-[#8B5CF6]/45 flex items-center justify-center">
+                <Settings className="w-4 h-4 text-[#C4B5FD]" aria-hidden="true" />
+              </div>
+              <div>
+                <h2
+                  id="settings-modal-title"
+                  className="font-brand-gothic text-base font-bold text-[#E2E8F0]"
+                >
+                  Okuyucu Ayarları
+                </h2>
+                <p className="text-[11px] text-[#94A3B8]">
+                  Görünüm, depolama ve yerel API yönetimi
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Ayarları kapat"
+              className="min-h-[42px] min-w-[42px] rounded-full flex items-center justify-center text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#1A172B] transition-colors"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          <div
+            role="tablist"
+            aria-label="Ayar sekmeleri"
+            className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#09080E] border border-[#2A2442]"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'general'}
+              onClick={() => setActiveTab('general')}
+              className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-all ${
+                activeTab === 'general'
+                  ? 'bg-gradient-to-r from-[#8B5CF6]/30 to-[#A855F7]/25 border border-[#8B5CF6]/55 text-[#E2E8F0] shadow-[0_0_12px_rgba(139,92,246,0.2)]'
+                  : 'border border-transparent text-[#94A3B8] hover:text-[#E2E8F0]'
+              }`}
+            >
+              <Settings className="w-3.5 h-3.5 text-[#A855F7]" aria-hidden="true" />
+              <span>Genel Ayarlar</span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'api'}
+              onClick={() => setActiveTab('api')}
+              className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-all ${
+                activeTab === 'api'
+                  ? 'bg-gradient-to-r from-[#8B5CF6]/30 to-[#A855F7]/25 border border-[#8B5CF6]/55 text-[#E2E8F0] shadow-[0_0_12px_rgba(139,92,246,0.2)]'
+                  : 'border border-transparent text-[#94A3B8] hover:text-[#E2E8F0]'
+              }`}
+            >
+              <KeyRound className="w-3.5 h-3.5 text-[#A855F7]" aria-hidden="true" />
+              <span>API Yönetimi</span>
+              {localKeyPool.totalKeys > 0 && (
+                <span className="px-1.5 py-0.5 rounded bg-[#8B5CF6]/20 border border-[#8B5CF6]/40 text-[10px] font-bold text-[#C4B5FD] tabular-nums">
+                  {localKeyPool.readyCount}/{localKeyPool.totalKeys}
+                </span>
+              )}
+            </button>
+          </div>
+        </div>
+
+        <div className="p-4 sm:p-5 space-y-4 overflow-y-auto">
+          {activeTab === 'general' ? (
+            <>
+              {/* Default Reader Theme */}
+              <div className="space-y-2">
+                <div className="text-xs font-semibold text-[#94A3B8]">Varsayılan Okuma Teması</div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleSelectTheme('oblivion')}
+                    className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-medium flex items-center gap-2 transition-colors ${
+                      readerTheme === 'oblivion'
+                        ? 'bg-[#8B5CF6]/20 border-[#8B5CF6]/55 text-[#E2E8F0]'
+                        : 'bg-[#0D0B16]/80 border-[#2A2442] text-[#CBD5E1] hover:bg-[#1A172B]'
+                    }`}
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-[#A855F7] shrink-0" aria-hidden="true" />
+                    <span>Oblivion Mor</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleSelectTheme('oled')}
+                    className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-medium flex items-center gap-2 transition-colors ${
+                      readerTheme === 'oled'
+                        ? 'bg-[#8B5CF6]/20 border-[#8B5CF6]/55 text-[#E2E8F0]'
+                        : 'bg-[#0D0B16]/80 border-[#2A2442] text-[#CBD5E1] hover:bg-[#1A172B]'
+                    }`}
+                  >
+                    <Moon className="w-3.5 h-3.5 text-[#C4B5FD] shrink-0" aria-hidden="true" />
+                    <span>Tam Siyah (OLED)</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Font Size & Family */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-[#94A3B8]">Yazı Boyutu ve Tipi</span>
+                  <span className="text-xs text-[#C4B5FD] font-semibold tabular-nums">
+                    {fontSize} px
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onChangeFontSize(-1)}
+                    className="min-h-[42px] px-4 rounded-xl bg-[#0D0B16]/80 hover:bg-[#1A172B] border border-[#2A2442] text-xs font-bold text-[#E2E8F0]"
+                  >
+                    A-
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onChangeFontSize(1)}
+                    className="min-h-[42px] px-4 rounded-xl bg-[#0D0B16]/80 hover:bg-[#1A172B] border border-[#2A2442] text-xs font-bold text-[#E2E8F0]"
+                  >
+                    A+
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectFontFamily(true)}
+                    className={`min-h-[42px] flex-1 px-3 rounded-xl border text-xs font-medium inline-flex items-center justify-center gap-1.5 ${
+                      useSerif
+                        ? 'bg-[#8B5CF6]/20 border-[#8B5CF6]/55 text-[#E2E8F0]'
+                        : 'bg-[#0D0B16]/80 border-[#2A2442] text-[#94A3B8]'
+                    }`}
+                  >
+                    <Type className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Kitap</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectFontFamily(false)}
+                    className={`min-h-[42px] flex-1 px-3 rounded-xl border text-xs font-medium inline-flex items-center justify-center gap-1.5 ${
+                      !useSerif
+                        ? 'bg-[#8B5CF6]/20 border-[#8B5CF6]/55 text-[#E2E8F0]'
+                        : 'bg-[#0D0B16]/80 border-[#2A2442] text-[#94A3B8]'
+                    }`}
+                  >
+                    <span>Düz</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Quick API Management Shortcut */}
+              <button
+                type="button"
+                onClick={() => setActiveTab('api')}
+                className="w-full rounded-xl bg-[#0D0B16]/85 hover:bg-[#1A172B]/90 border border-[#2A2442] hover:border-[#8B5CF6]/50 p-3.5 flex items-center justify-between gap-3 text-left transition-colors"
+              >
+                <div className="space-y-0.5 min-w-0">
+                  <div className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-[#E2E8F0]">
+                    <KeyRound className="w-3.5 h-3.5 text-[#A855F7] shrink-0" aria-hidden="true" />
+                    <span>Gemini API Yönetimi (15 Anahtara Kadar)</span>
+                  </div>
+                  <p className="text-[11px] text-[#94A3B8] leading-snug">
+                    {localKeyPool.totalKeys > 0
+                      ? `${localKeyPool.readyCount}/${localKeyPool.totalKeys} yerel anahtar aktif — yönetmek için dokunun.`
+                      : 'Kendi Gemini API anahtarlarınızı ekleyip kotadan kesintisiz çeviri yapın.'}
+                  </p>
+                </div>
+                <span className="px-2.5 py-1 rounded-lg bg-[#8B5CF6]/20 border border-[#8B5CF6]/45 text-[11px] font-semibold text-[#C4B5FD] shrink-0">
+                  Aç
+                </span>
+              </button>
+
+              {/* Series-Style Recap Intro Toggle */}
+              <div className="rounded-xl bg-[#0D0B16]/85 border border-[#2A2442] p-3.5 flex items-center justify-between gap-3">
+                <div className="space-y-0.5 min-w-0">
+                  <div className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-[#E2E8F0]">
+                    <Headphones className="w-3.5 h-3.5 text-[#A855F7] shrink-0" aria-hidden="true" />
+                    <span>&quot;Önceki Bölümde...&quot; Sesli Özeti</span>
+                  </div>
+                  <p className="text-[11px] text-[#94A3B8] leading-snug">
+                    24 saatten uzun ara verilen kitaplar açıldığında 3 cümlelik sesli özet kartı
+                    gösterir.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={recapIntroEnabled}
+                  onClick={handleToggleRecapIntro}
+                  className={`w-11 h-6 rounded-full p-0.5 transition-colors shrink-0 ${
+                    recapIntroEnabled ? 'bg-[#8B5CF6]' : 'bg-[#2A2442]'
+                  }`}
+                >
+                  <span
+                    className={`block w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                      recapIntroEnabled ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {/* Startup Update Radar Toggle */}
+              <div className="rounded-xl bg-[#0D0B16]/85 border border-[#2A2442] p-3.5 flex items-center justify-between gap-3">
+                <div className="space-y-0.5 min-w-0">
+                  <div className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-[#E2E8F0]">
+                    <Radar className="w-3.5 h-3.5 text-[#A855F7] shrink-0" aria-hidden="true" />
+                    <span>Açılışta Güncel Serileri Denetle</span>
+                  </div>
+                  <p className="text-[11px] text-[#94A3B8] leading-snug">
+                    Uygulama açıldığında güncel serileri arka planda kontrol et ve yeni bölüm
+                    rozeti göster.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={autoRadarOnStartup}
+                  aria-label="Uygulama açıldığında güncel serileri arka planda kontrol et"
+                  onClick={handleToggleAutoRadarOnStartup}
+                  className={`w-11 h-6 rounded-full p-0.5 transition-colors shrink-0 ${
+                    autoRadarOnStartup ? 'bg-[#8B5CF6]' : 'bg-[#2A2442]'
+                  }`}
+                >
+                  <span
+                    className={`block w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                      autoRadarOnStartup ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {/* Notification Bar Live Download Tracking Toggle */}
+              {isDownloadNotificationSupported() && (
+                <div className="rounded-xl bg-[#0D0B16]/85 border border-[#2A2442] p-3.5 space-y-1.5">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-[#E2E8F0]">
+                        <Bell className="w-3.5 h-3.5 text-[#A855F7] shrink-0" aria-hidden="true" />
+                        <span>Bildirim Çubuğunda İndirme Takibi</span>
+                      </div>
+                      <p className="text-[11px] text-[#94A3B8] leading-snug">
+                        Aktif kitap indirmelerinin yüzdesini ve tamamlanma durumunu tek bildirim
+                        kartında canlı gösterir.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={downloadNotifsEnabled}
+                      aria-label="Bildirim çubuğunda indirme takibini aç veya kapat"
+                      onClick={() => void handleToggleDownloadNotifs()}
+                      className={`w-11 h-6 rounded-full p-0.5 transition-colors shrink-0 ${
+                        downloadNotifsEnabled ? 'bg-[#8B5CF6]' : 'bg-[#2A2442]'
+                      }`}
+                    >
+                      <span
+                        className={`block w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                          downloadNotifsEnabled ? 'translate-x-5' : 'translate-x-0'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                  {(downloadNotifHint || getDownloadNotificationPermission() === 'denied') && (
+                    <p className="text-[11px] text-amber-300">
+                      {downloadNotifHint || 'Bildirim izni tarayıcı ayarlarından engellenmiş.'}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {/* Audio Protection & Volume Leveling */}
+              <div className="rounded-xl bg-[#0D0B16]/85 border border-[#2A2442] p-3.5 space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-[#E2E8F0]">
+                      <Headphones className="w-3.5 h-3.5 text-[#A855F7] shrink-0" aria-hidden="true" />
+                      <span>Kulaklık Bağlantısı Kesilince Duraklat</span>
+                    </div>
+                    <p className="text-[11px] text-[#94A3B8] leading-snug">
+                      Kulaklık çıkarıldığında sesi hoparlöre vermeden okumayı anında durdurur.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={headphoneProtect}
+                    onClick={handleToggleHeadphoneProtect}
+                    className={`w-11 h-6 rounded-full p-0.5 transition-colors shrink-0 ${
+                      headphoneProtect ? 'bg-[#8B5CF6]' : 'bg-[#2A2442]'
+                    }`}
+                  >
+                    <span
+                      className={`block w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                        headphoneProtect ? 'translate-x-5' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="pt-2.5 border-t border-[#2A2442]/70 flex items-center justify-between gap-3">
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-[#E2E8F0]">
+                      <Volume2 className="w-3.5 h-3.5 text-[#A855F7] shrink-0" aria-hidden="true" />
+                      <span>Otomatik Ses Dengeleme</span>
+                    </div>
+                    <p className="text-[11px] text-[#94A3B8] leading-snug">
+                      Ses profilleri ve ani ton çıkışları arasında dengeli ses şiddeti sağlar.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={volumeNormalize}
+                    onClick={handleToggleVolumeNormalize}
+                    className={`w-11 h-6 rounded-full p-0.5 transition-colors shrink-0 ${
+                      volumeNormalize ? 'bg-[#8B5CF6]' : 'bg-[#2A2442]'
+                    }`}
+                  >
+                    <span
+                      className={`block w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                        volumeNormalize ? 'translate-x-5' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
+              </div>
+
+              {/* Recap Feature Toggle (Shown when AI recap is configured) */}
+              {recapServerAvailable && (
+                <div className="rounded-xl bg-[#0D0B16]/85 border border-[#2A2442] p-3.5 flex items-center justify-between gap-3">
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="text-xs sm:text-sm font-semibold text-[#E2E8F0]">
+                      &quot;Nerede Kalmıştım?&quot; Özetleyici
+                    </div>
+                    <p className="text-[11px] text-[#94A3B8] leading-snug">
+                      Kitap detayında son 5 bölümü özetleyen hızlı hatırlatıcı butonunu gösterir.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={recapEnabled}
+                    onClick={handleToggleRecap}
+                    className={`w-11 h-6 rounded-full p-0.5 transition-colors shrink-0 ${
+                      recapEnabled ? 'bg-[#8B5CF6]' : 'bg-[#2A2442]'
+                    }`}
+                  >
+                    <span
+                      className={`block w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                        recapEnabled ? 'translate-x-5' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
+              )}
+
+              {/* Storage & Persistence Overview Card */}
+              <div className="rounded-xl bg-[#0D0B16]/85 border border-[#2A2442] p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#E2E8F0]">
+                    <HardDrive className="w-3.5 h-3.5 text-[#A855F7]" aria-hidden="true" />
+                    <span>Depolama ve Kalıcılık</span>
+                  </div>
+
+                  {storageOverview && (
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-semibold whitespace-nowrap ${
+                        storageOverview.persisted
+                          ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                          : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                      }`}
+                    >
+                      <ShieldCheck className="w-3 h-3" aria-hidden="true" />
+                      <span>
+                        {storageOverview.persisted === true
+                          ? 'Kalıcı Depolama Aktif'
+                          : 'Kalıcı Depolama Pasif'}
+                      </span>
+                    </span>
+                  )}
+                </div>
+
+                {loadingStorage && !storageOverview ? (
+                  <p className="text-[11px] text-[#94A3B8]">Depolama bilgisi hesaplanıyor...</p>
+                ) : storageOverview ? (
+                  <div className="space-y-2.5">
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] text-[#94A3B8] tabular-nums">
+                        <span>
+                          Toplam Kullanım:{' '}
+                          <strong className="text-[#E2E8F0]">
+                            {formatBytes(
+                              storageOverview.usageBytes ?? storageOverview.appCalculatedBytes
+                            )}
+                          </strong>
+                        </span>
+                        {typeof storageOverview.quotaBytes === 'number' &&
+                          storageOverview.quotaBytes > 0 && (
+                            <span>Kota: {formatBytes(storageOverview.quotaBytes)}</span>
+                          )}
+                      </div>
+
+                      {typeof storageOverview.quotaBytes === 'number' &&
+                        storageOverview.quotaBytes > 0 && (
+                          <div className="w-full h-1.5 rounded-full bg-[#12101E] border border-[#2A2442]/70 overflow-hidden">
+                            <div
+                              className="h-full rounded-full bg-gradient-to-r from-[#8B5CF6] to-[#A855F7]"
+                              style={{
+                                width: `${Math.min(
+                                  100,
+                                  Math.max(
+                                    1,
+                                    Math.round(
+                                      ((storageOverview.usageBytes ??
+                                        storageOverview.appCalculatedBytes) /
+                                        storageOverview.quotaBytes) *
+                                        100
+                                    )
+                                  )
+                                )}%`
+                              }}
+                            />
+                          </div>
+                        )}
+                    </div>
+
+                    {storageOverview.perBook.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="text-[11px] font-medium text-[#94A3B8] flex items-center gap-1">
+                          <Database className="w-3 h-3 text-[#8B5CF6]" aria-hidden="true" />
+                          <span>Kitap Başına Boyut ({storageOverview.perBook.length} kitap)</span>
+                        </div>
+                        <ul className="max-h-32 overflow-y-auto divide-y divide-[#2A2442]/60 rounded-lg bg-[#12101E] border border-[#2A2442]/80">
+                          {storageOverview.perBook.map((item) => (
+                            <li
+                              key={item.bookId}
+                              className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="text-[#E2E8F0] font-medium truncate">{item.title}</div>
+                                <div className="text-[10px] text-[#94A3B8] tabular-nums">
+                                  {item.chapterCount} bölüm
+                                  {item.imageBytes > 0
+                                    ? ` · Görsel: ${formatBytes(item.imageBytes)}`
+                                    : ''}
+                                  {item.originalBytes > 0
+                                    ? ` · Orijinal yedek: ${formatBytes(item.originalBytes)}`
+                                    : ''}
+                                </div>
+                              </div>
+                              <span className="text-[#C4B5FD] font-semibold tabular-nums shrink-0">
+                                {formatBytes(item.totalBytes)}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {storageOverview.persisted !== true && (
+                      <button
+                        type="button"
+                        disabled={requestingPersist}
+                        onClick={() => {
+                          setRequestingPersist(true);
+                          void FenrirDB.requestPersistentStorage()
+                            .then(() => fetchStorageOverview())
+                            .finally(() => setRequestingPersist(false));
+                        }}
+                        className="min-h-[34px] w-full px-3 py-1.5 rounded-xl bg-[#8B5CF6]/15 hover:bg-[#8B5CF6]/25 border border-[#8B5CF6]/45 text-xs font-medium text-[#E2E8F0] inline-flex items-center justify-center gap-1.5 transition-colors"
+                      >
+                        <ShieldCheck className="w-3.5 h-3.5 text-[#A855F7]" />
+                        <span>
+                          {requestingPersist ? 'İsteniyor...' : 'Kalıcı Depolamayı Etkinleştir'}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-[#94A3B8]">Depolama bilgisi alınamadı.</p>
+                )}
+              </div>
+
+              {/* Active/Paused Translation Status */}
+              {translationJob &&
+                (translationJob.status === 'paused' || translationJob.status === 'translating') && (
+                  <div className="rounded-xl bg-[#0D0B16]/85 border border-[#2A2442] p-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#E2E8F0]">
+                        <Languages className="w-3.5 h-3.5 text-[#A855F7]" aria-hidden="true" />
+                        <span>Kitap Çevirisi</span>
+                      </div>
+                      <span className="text-[11px] text-[#C4B5FD] tabular-nums">
+                        {translationJob.done}/{translationJob.total} bölüm
+                      </span>
+                    </div>
+                    <div className="text-xs text-[#94A3B8] truncate">{translationJob.bookTitle}</div>
+                    {translationJob.status === 'paused' && onResumeTranslation && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onResumeTranslation(translationJob.bookId);
+                          onClose();
+                        }}
+                        className="min-h-[38px] w-full px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                      >
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                        <span>Çeviriye Kaldığı Yerden Devam Et</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
+              <PWAInstallButton variant="card" />
+            </>
+          ) : (
+            <>
+              {/* Local Gemini API Keys Manager */}
+              <div className="rounded-xl bg-[#0D0B16]/85 border border-[#2A2442] p-3.5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#E2E8F0]">
+                    <KeyRound className="w-3.5 h-3.5 text-[#A855F7]" aria-hidden="true" />
+                    <span>Yerel Gemini API Anahtarları</span>
+                  </div>
+                  <span className="text-[11px] text-[#C4B5FD] font-semibold tabular-nums">
+                    {localKeyPool.totalKeys}/{MAX_LOCAL_GEMINI_KEYS} anahtar
+                  </span>
+                </div>
+
+                <p className="text-[11px] text-[#94A3B8] leading-snug">
+                  Buraya 15 adede kadar Gemini API anahtarı ekleyebilir veya satır satır toplu
+                  yapıştırabilirsiniz. Anahtarlar cihazınızda yerel olarak saklanır ve yalnızca
+                  çeviri/özet/ses isteklerinde güvenli başlık üzerinden sunucuya iletilir.
+                </p>
+
+                <div className="space-y-2">
+                  <textarea
+                    rows={3}
+                    value={keysInput}
+                    onChange={(e) => {
+                      setKeysInput(e.target.value);
+                      if (keyFeedback) setKeyFeedback(null);
+                    }}
+                    disabled={localKeyPool.totalKeys >= MAX_LOCAL_GEMINI_KEYS}
+                    placeholder={
+                      localKeyPool.totalKeys >= MAX_LOCAL_GEMINI_KEYS
+                        ? 'Maksimum 15 anahtar sınırına ulaşıldı.'
+                        : 'AIzaSy... (Tek anahtar girin veya her satıra 1 anahtar yapıştırın)'
+                    }
+                    aria-label="Gemini API anahtarı giriş alanı"
+                    className="w-full bg-[#09080E] text-[#E2E8F0] placeholder:text-[#64748B] border border-[#2A2442] focus:border-[#8B5CF6] rounded-xl p-2.5 text-xs font-mono outline-none transition-colors resize-y disabled:opacity-55"
+                  />
+
+                  <button
+                    type="button"
+                    disabled={
+                      !keysInput.trim() || localKeyPool.totalKeys >= MAX_LOCAL_GEMINI_KEYS
+                    }
+                    onClick={handleAddLocalKeys}
+                    className="min-h-[40px] w-full px-3.5 py-2 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] disabled:opacity-45 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shadow-[0_0_16px_rgba(139,92,246,0.3)] transition-all"
+                  >
+                    <Plus className="w-4 h-4" aria-hidden="true" />
+                    <span>Anahtarları Ekle</span>
+                  </button>
+                </div>
+
+                {keyFeedback && (
+                  <div
+                    className={`rounded-lg px-2.5 py-2 text-[11px] border flex items-center gap-1.5 ${
+                      keyFeedback.isError
+                        ? 'bg-red-500/12 border-red-500/35 text-red-200'
+                        : 'bg-emerald-500/12 border-emerald-500/35 text-emerald-200'
+                    }`}
+                  >
+                    {!keyFeedback.isError && (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    )}
+                    <span>{keyFeedback.message}</span>
+                  </div>
+                )}
+
+                {localKeyPool.keys.length > 0 ? (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-[11px] text-[#94A3B8] tabular-nums">
+                      <span>Hazır: {localKeyPool.readyCount}</span>
+                      <span>
+                        {localKeyPool.cooldownCount > 0
+                          ? `Soğumada: ${localKeyPool.cooldownCount}`
+                          : ''}
+                        {localKeyPool.cooldownCount > 0 && localKeyPool.dailyExhaustedCount > 0
+                          ? ' · '
+                          : ''}
+                        {localKeyPool.dailyExhaustedCount > 0
+                          ? `Günlük 429: ${localKeyPool.dailyExhaustedCount}`
+                          : ''}
+                      </span>
+                    </div>
+
+                    <ul className="max-h-52 overflow-y-auto space-y-1.5 pr-0.5">
+                      {localKeyPool.keys.map((entry, idx) => {
+                        let statusLabel = 'Aktif';
+                        let badgeClass =
+                          'bg-emerald-500/15 border-emerald-500/40 text-emerald-300';
+
+                        if (entry.status === 'cooldown') {
+                          statusLabel = `Soğumada (${entry.cooldownRemainingSec}s)`;
+                          badgeClass = 'bg-amber-500/15 border-amber-500/40 text-amber-300';
+                        } else if (entry.status === 'daily_exhausted') {
+                          statusLabel = `Günlük Kota Dolu (429) · ${entry.dailyResetLabel}`;
+                          badgeClass = 'bg-rose-500/15 border-rose-500/40 text-rose-300';
+                        } else if (entry.status === 'invalid') {
+                          statusLabel = 'Geçersiz';
+                          badgeClass = 'bg-red-500/15 border-red-500/40 text-red-300';
+                        }
+
+                        return (
+                          <li
+                            key={entry.id}
+                            className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-[#12101E] border border-[#2A2442]/80 text-xs"
+                          >
+                            <div className="min-w-0 flex-1 flex items-center gap-2">
+                              <span className="text-[10px] text-[#64748B] tabular-nums shrink-0">
+                                #{idx + 1}
+                              </span>
+                              <span className="text-[#E2E8F0] font-mono text-[11px] truncate">
+                                {entry.masked}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <span
+                                title={entry.invalidReason || statusLabel}
+                                className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold whitespace-nowrap ${badgeClass}`}
+                              >
+                                {statusLabel}
+                              </span>
+
+                              <button
+                                type="button"
+                                aria-label={`Anahtar #${idx + 1} sil`}
+                                title="Anahtarı sil"
+                                onClick={() => removeLocalGeminiKey(entry.id)}
+                                className="min-h-[28px] min-w-[28px] rounded-lg bg-[#1A172B] hover:bg-red-500/20 text-[#94A3B8] hover:text-red-300 inline-flex items-center justify-center transition-colors"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                              </button>
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      {hasNonActiveLocalKeys && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            resetLocalGeminiKeyStatuses();
+                            setKeyFeedback({
+                              message: 'Tüm yerel anahtarların kota durumları sıfırlandı.',
+                              isError: false
+                            });
+                          }}
+                          className="min-h-[36px] flex-1 px-3 py-1.5 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] border border-[#2A2442] text-xs font-medium text-[#E2E8F0] inline-flex items-center justify-center gap-1.5"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5 text-[#A855F7]" />
+                          <span>Kota Durumlarını Sıfırla</span>
+                        </button>
+                      )}
+
+                      {!confirmClearKeys ? (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmClearKeys(true)}
+                          className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[#1A172B] hover:bg-red-500/15 border border-[#2A2442] hover:border-red-500/40 text-xs font-medium text-red-300 inline-flex items-center justify-center gap-1.5"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Tümünü Temizle</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            clearAllLocalGeminiKeys();
+                            setConfirmClearKeys(false);
+                            setKeyFeedback({
+                              message: 'Tüm yerel anahtarlar temizlendi.',
+                              isError: false
+                            });
+                          }}
+                          className="min-h-[36px] px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-500 text-xs font-semibold text-white inline-flex items-center justify-center gap-1.5"
+                        >
+                          <span>Silmeyi Onayla</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-[#94A3B8] leading-snug bg-[#12101E] border border-[#2A2442]/70 rounded-lg px-3 py-2">
+                    Henüz yerel Gemini API anahtarı eklenmedi. Günlük kotası dolan anahtarlar saat
+                    11:00 (TRT) sıfırlanmasına kadar otomatik olarak atlanır.
+                  </p>
+                )}
+              </div>
+
+              {/* Server Gemini API Key Pool Status (Fallback / Shared) */}
+              <div className="rounded-xl bg-[#0D0B16]/85 border border-[#2A2442] p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#E2E8F0]">
+                    <Database className="w-3.5 h-3.5 text-[#A855F7]" aria-hidden="true" />
+                    <span>Sunucu Havuzu (Varsayılan Yedek)</span>
+                  </div>
+                  {poolSnapshot && (
+                    <span className="text-[11px] text-[#C4B5FD] tabular-nums">
+                      {poolSnapshot.availableKeys}/{poolSnapshot.totalKeys} hazır
+                    </span>
+                  )}
+                </div>
+
+                {poolSnapshot && poolSnapshot.keys.length > 0 ? (
+                  <ul className="space-y-1.5">
+                    {poolSnapshot.keys.map((entry) => {
+                      const statusLabel =
+                        entry.status === 'active'
+                          ? 'Aktif'
+                          : entry.status === 'rate_limited'
+                          ? `Kota Doldu (${entry.cooldownRemainingSec}s)`
+                          : 'Beklemede';
+                      const badgeClass =
+                        entry.status === 'active'
+                          ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                          : entry.status === 'rate_limited'
+                          ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                          : 'bg-[#8B5CF6]/15 border-[#8B5CF6]/35 text-[#C4B5FD]';
+                      return (
+                        <li
+                          key={entry.id}
+                          className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#12101E] border border-[#2A2442]/80 text-xs"
+                        >
+                          <span className="text-[#E2E8F0] font-medium truncate">{entry.label}</span>
+                          <span
+                            className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold whitespace-nowrap ${badgeClass}`}
+                          >
+                            {statusLabel}
+                          </span>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : (
+                  <p className="text-[11px] text-[#94A3B8] leading-snug">
+                    Sunucu tarafında tanımlı yedek anahtar yok. Yerel anahtarlarınız kullanılır.
+                  </p>
+                )}
+
+                {poolSnapshot && poolSnapshot.keys.some((k) => k.status === 'rate_limited') && (
+                  <button
+                    type="button"
+                    disabled={resettingPool}
+                    onClick={() => void handleResetPoolLimits()}
+                    className="min-h-[36px] w-full px-3 py-1.5 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] border border-[#2A2442] text-xs font-medium text-[#E2E8F0] inline-flex items-center justify-center gap-1.5"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${resettingPool ? 'animate-spin' : ''}`} />
+                    <span>Sunucu Havuzunu Sıfırla</span>
+                  </button>
+                )}
+              </div>
+
+              {/* Active/Paused Translation Status Shortcut inside API Tab */}
+              {translationJob &&
+                (translationJob.status === 'paused' || translationJob.status === 'translating') && (
+                  <div className="rounded-xl bg-[#0D0B16]/85 border border-[#2A2442] p-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#E2E8F0]">
+                        <Languages className="w-3.5 h-3.5 text-[#A855F7]" aria-hidden="true" />
+                        <span>Bekleyen Çeviri İşi</span>
+                      </div>
+                      <span className="text-[11px] text-[#C4B5FD] tabular-nums">
+                        {translationJob.done}/{translationJob.total} bölüm
+                      </span>
+                    </div>
+                    <div className="text-xs text-[#94A3B8] truncate">{translationJob.bookTitle}</div>
+                    {translationJob.status === 'paused' && onResumeTranslation && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onResumeTranslation(translationJob.bookId);
+                          onClose();
+                        }}
+                        className="min-h-[38px] w-full px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                      >
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                        <span>Çeviriye Kaldığı Yerden Devam Et</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,225 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --reader-font-size: 18px;
+  --reader-line-height: 1.82;
+  --reader-paragraph-gap: 1.35rem;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --oblivion-bg: #09080e;
+  --oblivion-surface: #12101e;
+  --oblivion-border: #2a2442;
+  --oblivion-accent: #8b5cf6;
+  --oblivion-accent-bright: #a855f7;
+}
+
+@layer base {
+  * {
+    box-sizing: border-box;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  html {
+    background-color: #09080e;
+    color: #e2e8f0;
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    overflow-x: clip;
+    width: 100%;
+    box-sizing: border-box;
+  }
+
+  body {
+    background-color: #09080e;
+    color: #e2e8f0;
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    overscroll-behavior-y: contain;
+    width: 100%;
+    min-height: 100dvh;
+    box-sizing: border-box;
+    touch-action: pan-y;
+  }
+
+  #root {
+    width: 100%;
+    min-height: 100dvh;
+    box-sizing: border-box;
+  }
+
+  ::selection {
+    background-color: rgba(139, 92, 246, 0.35);
+    color: #f8fafc;
+  }
+}
+
+.font-brand-gothic {
+  font-family: 'Cinzel', 'Lora', Georgia, serif;
+}
+
+.font-reader-serif {
+  font-family: 'Lora', Georgia, Cambria, 'Times New Roman', serif;
+}
+
+.font-reader-sans {
+  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+}
+
+.oblivion-backdrop {
+  background-color: #09080e;
+  background-image:
+    radial-gradient(ellipse 80% 45% at 50% -10%, rgba(139, 92, 246, 0.16), transparent 65%),
+    radial-gradient(ellipse 60% 40% at 85% 15%, rgba(168, 85, 247, 0.08), transparent 60%);
+}
+
+.oblivion-glass {
+  background-color: rgba(18, 16, 30, 0.78);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-color: #2a2442;
+}
+
+.oblivion-glow {
+  box-shadow: 0 0 20px rgba(139, 92, 246, 0.32);
+}
+
+.reader-content {
+  font-size: var(--reader-font-size);
+  line-height: var(--reader-line-height);
+  color: #cbd5e1;
+  word-break: break-word;
+}
+
+.reader-content p {
+  margin-bottom: var(--reader-paragraph-gap);
+  text-indent: 1.25rem;
+}
+
+.reader-content img,
+.reader-content svg {
+  max-width: 100%;
+  height: auto;
+  border-radius: 10px;
+  margin: 1.25rem auto;
+  display: block;
+}
+
+.reader-content h1,
+.reader-content h2,
+.reader-content h3,
+.reader-content h4 {
+  color: #e2e8f0;
+  font-family: 'Cinzel', 'Lora', Georgia, serif;
+  line-height: 1.35;
+  margin-top: 1.8rem;
+  margin-bottom: 0.9rem;
+  font-weight: 700;
+}
+
+.reader-content blockquote {
+  margin: 1.25rem 0;
+  padding: 0.75rem 1rem;
+  border: 1px solid #2a2442;
+  border-radius: 10px;
+  background-color: rgba(18, 16, 30, 0.8);
+  color: #cbd5e1;
+  font-style: italic;
+}
+
+.reader-content ul,
+.reader-content ol {
+  margin: 1rem 0 1.4rem 1.5rem;
+}
+
+.reader-content li {
+  margin-bottom: 0.45rem;
+}
+
+.reader-content a {
+  color: #a855f7;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.reader-content hr {
+  border: none;
+  border-top: 1px solid #2a2442;
+  margin: 2rem auto;
+  width: 60%;
+}
+
+.reader-content figure {
+  margin: 1.4rem 0;
+  text-align: center;
+}
+
+.reader-content figcaption {
+  font-size: 0.85rem;
+  color: #94a3b8;
+  margin-top: 0.5rem;
+}
+
+.reader-content .tts-active-paragraph {
+  background-color: rgba(139, 92, 246, 0.16);
+  outline: 1px solid rgba(168, 85, 247, 0.45);
+  box-shadow: 0 0 18px rgba(139, 92, 246, 0.14);
+  border-radius: 10px;
+  padding: 8px 12px;
+  margin-left: -12px;
+  margin-right: -12px;
+  transition: background-color 0.2s ease, outline-color 0.2s ease;
+}
+
+.reader-content .oblivion-hl-purple,
+.reader-content .oblivion-hl-amber,
+.reader-content .oblivion-hl-crimson,
+.reader-content .oblivion-hl-emerald {
+  border-radius: 0 10px 10px 0;
+  padding: 8px 12px;
+  margin-left: -12px;
+  margin-right: -12px;
+  transition: background-color 0.2s ease, border-color 0.2s ease;
+}
+
+.reader-content .oblivion-hl-purple {
+  border-left: 3px solid #8b5cf6;
+  background-color: rgba(139, 92, 246, 0.14);
+}
+
+.reader-content .oblivion-hl-amber {
+  border-left: 3px solid #f59e0b;
+  background-color: rgba(245, 158, 11, 0.13);
+}
+
+.reader-content .oblivion-hl-crimson {
+  border-left: 3px solid #ef4444;
+  background-color: rgba(239, 68, 68, 0.13);
+}
+
+.reader-content .oblivion-hl-emerald {
+  border-left: 3px solid #10b981;
+  background-color: rgba(16, 185, 129, 0.13);
+}
+
+@keyframes oblivionJumpFlash {
+  0% {
+    box-shadow: 0 0 0 2px rgba(168, 85, 247, 0.85), 0 0 26px rgba(139, 92, 246, 0.45);
+    background-color: rgba(139, 92, 246, 0.24);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(168, 85, 247, 0);
+  }
+}
+
+.reader-content .oblivion-jump-flash {
+  border-radius: 10px;
+  animation: oblivionJumpFlash 1.7s ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

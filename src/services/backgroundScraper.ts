@@ -1,0 +1,1219 @@
+import * as FenrirDB from './db';
+import { syncDownloadNotifications } from './downloadNotifications';
+import {
+  buildEpubBlob,
+  sanitizeEpubFilename,
+  triggerEpubDownload,
+  type EpubInputChapter
+} from './epubBuilder';
+import { DEFAULT_TRANSLATION_STYLE } from './translationStyles';
+import { clearBookPendingUpdates } from './updateRadar';
+import {
+  readApiJson,
+  type DiscoveredLink,
+  type InspectResult
+} from './webScraper';
+import type {
+  Book,
+  BookTermRule,
+  ChapterMeta,
+  DownloadJobChapterItem,
+  DownloadJobRecord,
+  TranslationStyleId
+} from '../types';
+import { apiFetch } from '../utils/apiAuth';
+import { applyTermDictionaryToChapter } from '../utils/chapterEditorUtils';
+import { setDownloadWakeLockActive, sleepAbortableOrVisible } from '../utils/wakeLock';
+
+export type BackgroundJobStatus =
+  | 'idle'
+  | 'queued'
+  | 'running'
+  | 'paused'
+  | 'completed'
+  | 'stopped'
+  | 'error';
+
+export interface BackgroundDownloadJob {
+  id: string;
+  mode: 'new' | 'append' | 'retry';
+  bookId: string | null;
+  bookTitle: string;
+  bookAuthor: string;
+  sourceUrl: string | null;
+  coverDataUrl: string | null;
+  host: string;
+  status: BackgroundJobStatus;
+  queueReason: 'same_host' | 'max_slots' | null;
+  done: number;
+  total: number;
+  savedCount: number;
+  failedCount: number;
+  pendingCount: number;
+  currentTitle: string;
+  usedRelay: boolean;
+  alsoDownloadEpub: boolean;
+  epubDownloaded: boolean;
+  autoTranslate: boolean;
+  autoDownloadTranslatedEpub: boolean;
+  translationStyle: TranslationStyleId;
+  errorMessage: string | null;
+  startedAt: number;
+  finishedAt: number | null;
+}
+
+export interface ChapterSavedEvent {
+  bookId: string;
+  addedMetas: ChapterMeta[];
+  totalChapters: number;
+  created: boolean;
+}
+
+export interface ScraperInspectorDraft {
+  inputMode: 'url' | 'html';
+  urlInput: string;
+  htmlInput: string;
+  inspectResult: InspectResult | null;
+  bookTitle: string;
+  bookAuthor: string;
+  linksList: DiscoveredLink[];
+  selectedUrls: Set<string>;
+  linkScope: 'chapters' | 'all';
+  linkSearch: string;
+  rangeStart: string;
+  rangeEnd: string;
+  displayLimit: number;
+  alsoDownloadEpub: boolean;
+  autoTranslate: boolean;
+  autoDownloadTranslatedEpub: boolean;
+  translationStyle: TranslationStyleId;
+}
+
+interface ServerJobUpdate {
+  seq: number;
+  index: number;
+  status: 'saved' | 'failed';
+  title?: string;
+  contentHtml?: string;
+  sourceUrl?: string;
+  error?: string;
+}
+
+interface ServerJobPollResponse {
+  id: string;
+  host: string;
+  status: 'queued' | 'running' | 'completed' | 'stopped' | 'error';
+  total: number;
+  done: number;
+  savedCount: number;
+  failedCount: number;
+  usedRelay: boolean;
+  currentTitle: string;
+  latestSeq: number;
+  hasMore: boolean;
+  updates: ServerJobUpdate[];
+  errorMessage: string | null;
+}
+
+const MAX_PARALLEL_DISTINCT_HOSTS = 3;
+const CLEANUP_COMPLETED_OLDER_THAN_MS = 24 * 60 * 60_000;
+
+const recordsById = new Map<string, DownloadJobRecord>();
+const currentTitleById = new Map<string, string>();
+const runningControllers = new Map<string, AbortController>();
+const runningByHost = new Map<string, string>();
+const dismissedBannerIds = new Set<string>();
+const deletedBookIds = new Set<string>();
+
+let initPromise: Promise<void> | null = null;
+let cachedAllJobsSnapshot: BackgroundDownloadJob[] = [];
+let cachedPrimaryJobSnapshot: BackgroundDownloadJob | null = null;
+let cachedInterruptedSnapshot: DownloadJobRecord[] = [];
+
+let inspectorDraft: ScraperInspectorDraft = {
+  inputMode: 'url',
+  urlInput: '',
+  htmlInput: '',
+  inspectResult: null,
+  bookTitle: '',
+  bookAuthor: '',
+  linksList: [],
+  selectedUrls: new Set(),
+  linkScope: 'chapters',
+  linkSearch: '',
+  rangeStart: '1',
+  rangeEnd: '50',
+  displayLimit: 150,
+  alsoDownloadEpub: true,
+  autoTranslate: false,
+  autoDownloadTranslatedEpub: false,
+  translationStyle: DEFAULT_TRANSLATION_STYLE
+};
+
+const jobListeners = new Set<() => void>();
+const chapterListeners = new Set<(event: ChapterSavedEvent) => void>();
+const completionListeners = new Set<(job: BackgroundDownloadJob) => void>();
+
+function normalizeHost(rawUrl: string | null | undefined): string {
+  if (!rawUrl) return 'unknown';
+  try {
+    return new URL(rawUrl).hostname.replace(/^www\./i, '').toLowerCase() || 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+function cloneJobRecord(record: DownloadJobRecord): DownloadJobRecord {
+  return {
+    ...record,
+    chapters: record.chapters.map((ch) => ({ ...ch })),
+    termDictionary: record.termDictionary ? [...record.termDictionary] : undefined
+  };
+}
+
+function computeCounts(record: DownloadJobRecord) {
+  let savedCount = 0;
+  let failedCount = 0;
+  let pendingCount = 0;
+  for (const ch of record.chapters) {
+    if (ch.status === 'saved') savedCount++;
+    else if (ch.status === 'failed') failedCount++;
+    else pendingCount++;
+  }
+  return {
+    savedCount,
+    failedCount,
+    pendingCount,
+    done: savedCount + failedCount,
+    total: record.chapters.length
+  };
+}
+
+function toBackgroundDownloadJob(record: DownloadJobRecord): BackgroundDownloadJob {
+  const counts = computeCounts(record);
+  const nextPending = record.chapters.find(
+    (c) => c.status === 'fetching' || c.status === 'pending'
+  );
+  const fallbackTitle = nextPending?.title || record.chapters[record.chapters.length - 1]?.title || '';
+  const liveTitle = currentTitleById.get(record.id) || fallbackTitle;
+  const hideUncreatedBookId =
+    record.mode === 'new' &&
+    counts.savedCount === 0 &&
+    (record.status === 'stopped' || record.status === 'error');
+
+  return {
+    id: record.id,
+    mode: record.mode,
+    bookId: hideUncreatedBookId ? null : record.bookId,
+    bookTitle: record.bookTitle,
+    bookAuthor: record.bookAuthor,
+    sourceUrl: record.sourceUrl,
+    coverDataUrl: record.coverDataUrl,
+    host: record.host,
+    status: record.status,
+    queueReason: record.queueReason || null,
+    done: counts.done,
+    total: counts.total,
+    savedCount: counts.savedCount,
+    failedCount: counts.failedCount,
+    pendingCount: counts.pendingCount,
+    currentTitle: liveTitle,
+    usedRelay: record.usedRelay,
+    alsoDownloadEpub: record.alsoDownloadEpub,
+    epubDownloaded: record.epubDownloaded,
+    autoTranslate: record.autoTranslate,
+    autoDownloadTranslatedEpub: record.autoDownloadTranslatedEpub,
+    translationStyle: record.translationStyle,
+    errorMessage: record.errorMessage,
+    startedAt: record.createdAt,
+    finishedAt: record.finishedAt
+  };
+}
+
+function rebuildSnapshots(): void {
+  const allActiveAndBanners: BackgroundDownloadJob[] = [];
+  const interrupted: DownloadJobRecord[] = [];
+
+  for (const rec of recordsById.values()) {
+    const counts = computeCounts(rec);
+    if (rec.status === 'paused' && counts.pendingCount + counts.failedCount > 0) {
+      interrupted.push(cloneJobRecord(rec));
+      continue;
+    }
+    if (
+      (rec.status === 'completed' || rec.status === 'stopped' || rec.status === 'error') &&
+      dismissedBannerIds.has(rec.id)
+    ) {
+      continue;
+    }
+    allActiveAndBanners.push(toBackgroundDownloadJob(rec));
+  }
+
+  const statusOrder: Record<BackgroundJobStatus, number> = {
+    running: 0,
+    queued: 1,
+    paused: 2,
+    error: 3,
+    stopped: 4,
+    completed: 5,
+    idle: 6
+  };
+
+  allActiveAndBanners.sort((a, b) => {
+    const diff = statusOrder[a.status] - statusOrder[b.status];
+    if (diff !== 0) return diff;
+    return b.startedAt - a.startedAt;
+  });
+
+  interrupted.sort((a, b) => (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt));
+
+  cachedAllJobsSnapshot = allActiveAndBanners;
+  cachedPrimaryJobSnapshot = allActiveAndBanners[0] || null;
+  cachedInterruptedSnapshot = interrupted;
+}
+
+function emitJobChange(): void {
+  rebuildSnapshots();
+  setDownloadWakeLockActive(runningControllers.size > 0);
+  void syncDownloadNotifications(cachedAllJobsSnapshot);
+  jobListeners.forEach((fn) => {
+    try {
+      fn();
+    } catch {
+      // Ignore subscriber error
+    }
+  });
+}
+
+function emitChaptersSaved(event: ChapterSavedEvent): void {
+  chapterListeners.forEach((fn) => {
+    try {
+      fn(event);
+    } catch {
+      // Ignore subscriber error
+    }
+  });
+}
+
+function emitJobFinished(job: BackgroundDownloadJob): void {
+  completionListeners.forEach((fn) => {
+    try {
+      fn(job);
+    } catch {
+      // Ignore subscriber error
+    }
+  });
+}
+
+async function persistRecord(record: DownloadJobRecord): Promise<void> {
+  try {
+    await FenrirDB.saveDownloadJob(cloneJobRecord(record));
+  } catch {
+    // Best effort persistence
+  }
+}
+
+export function getBackgroundJobSnapshot(): BackgroundDownloadJob | null {
+  return cachedPrimaryJobSnapshot;
+}
+
+export function getAllBackgroundJobsSnapshot(): BackgroundDownloadJob[] {
+  return cachedAllJobsSnapshot;
+}
+
+export function getInterruptedDownloadJobsSnapshot(): DownloadJobRecord[] {
+  return cachedInterruptedSnapshot;
+}
+
+export function subscribeBackgroundJob(listener: () => void): () => void {
+  jobListeners.add(listener);
+  return () => {
+    jobListeners.delete(listener);
+  };
+}
+
+export function subscribeBackgroundChapters(
+  listener: (event: ChapterSavedEvent) => void
+): () => void {
+  chapterListeners.add(listener);
+  return () => {
+    chapterListeners.delete(listener);
+  };
+}
+
+export function subscribeBackgroundCompletion(
+  listener: (job: BackgroundDownloadJob) => void
+): () => void {
+  completionListeners.add(listener);
+  return () => {
+    completionListeners.delete(listener);
+  };
+}
+
+export function getInspectorDraft(): ScraperInspectorDraft {
+  return inspectorDraft;
+}
+
+export function updateInspectorDraft(partial: Partial<ScraperInspectorDraft>) {
+  inspectorDraft = {
+    ...inspectorDraft,
+    ...partial
+  };
+}
+
+export function stopDownloadJobById(jobId: string): void {
+  const record = recordsById.get(jobId);
+  if (!record) return;
+
+  const controller = runningControllers.get(jobId);
+  if (controller) {
+    controller.abort();
+    return;
+  }
+
+  if (record.status === 'queued' || record.status === 'paused') {
+    for (const ch of record.chapters) {
+      if (ch.status === 'fetching') ch.status = 'pending';
+    }
+    record.status = 'stopped';
+    record.queueReason = null;
+    record.finishedAt = Date.now();
+    record.updatedAt = record.finishedAt;
+    record.errorMessage = 'İndirme durduruldu.';
+    if (record.serverJobId) {
+      void apiFetch(`/api/scraper/jobs/${encodeURIComponent(record.serverJobId)}/stop`, {
+        method: 'POST'
+      }).catch(() => {});
+    }
+    void persistRecord(record);
+    emitJobChange();
+    emitJobFinished(toBackgroundDownloadJob(record));
+    scheduleClientQueue();
+  }
+}
+
+export function stopBackgroundDownload(): void {
+  const target =
+    cachedAllJobsSnapshot.find((j) => j.status === 'running') ||
+    cachedAllJobsSnapshot.find((j) => j.status === 'queued') ||
+    cachedPrimaryJobSnapshot;
+  if (target) {
+    stopDownloadJobById(target.id);
+  }
+}
+
+export function dismissBackgroundJobById(jobId: string): void {
+  const record = recordsById.get(jobId);
+  if (!record) return;
+  if (record.status === 'running' || record.status === 'queued') return;
+  dismissedBannerIds.add(jobId);
+  emitJobChange();
+}
+
+export function dismissBackgroundJobBanner(): void {
+  for (const rec of recordsById.values()) {
+    if (rec.status !== 'running' && rec.status !== 'queued' && rec.status !== 'paused') {
+      dismissedBannerIds.add(rec.id);
+    }
+  }
+  emitJobChange();
+}
+
+export function cancelDownloadIfBookMatches(bookId: string): void {
+  deletedBookIds.add(bookId);
+  for (const [jobId, rec] of Array.from(recordsById.entries())) {
+    if (rec.bookId !== bookId) continue;
+    const ctrl = runningControllers.get(jobId);
+    if (ctrl) {
+      ctrl.abort();
+    }
+    if (runningByHost.get(rec.host) === jobId) {
+      runningByHost.delete(rec.host);
+    }
+    if (rec.serverJobId) {
+      void apiFetch(`/api/scraper/jobs/${encodeURIComponent(rec.serverJobId)}/stop`, {
+        method: 'POST'
+      }).catch(() => {});
+    }
+    recordsById.delete(jobId);
+    dismissedBannerIds.delete(jobId);
+    void FenrirDB.deleteDownloadJob(jobId).catch(() => {});
+  }
+  emitJobChange();
+  scheduleClientQueue();
+}
+
+export async function dismissInterruptedDownloadJob(jobId: string): Promise<void> {
+  const rec = recordsById.get(jobId);
+  if (rec) {
+    if (rec.serverJobId) {
+      void apiFetch(`/api/scraper/jobs/${encodeURIComponent(rec.serverJobId)}/stop`, {
+        method: 'POST'
+      }).catch(() => {});
+    }
+    recordsById.delete(jobId);
+    dismissedBannerIds.delete(jobId);
+  }
+  await FenrirDB.deleteDownloadJob(jobId).catch(() => {});
+  emitJobChange();
+}
+
+export async function initializeDownloadQueue(): Promise<void> {
+  if (initPromise) return initPromise;
+
+  initPromise = (async () => {
+    try {
+      const persisted = await FenrirDB.getAllDownloadJobs();
+      const now = Date.now();
+
+      for (const job of persisted) {
+        const counts = computeCounts(job);
+
+        // Clean up very old jobs that finished cleanly with zero missing chapters
+        if (
+          (job.status === 'completed' || job.status === 'stopped') &&
+          counts.failedCount === 0 &&
+          counts.pendingCount === 0 &&
+          now - (job.finishedAt || job.updatedAt || job.createdAt) > CLEANUP_COMPLETED_OLDER_THAN_MS
+        ) {
+          void FenrirDB.deleteDownloadJob(job.id).catch(() => {});
+          continue;
+        }
+
+        if (job.status === 'running' || job.status === 'queued') {
+          for (const ch of job.chapters) {
+            if (ch.status === 'fetching') ch.status = 'pending';
+          }
+          job.status = 'paused';
+          job.queueReason = null;
+          job.updatedAt = now;
+          job.errorMessage =
+            counts.pendingCount > 0
+              ? 'Uygulama kapandığı için indirme duraklatıldı.'
+              : job.errorMessage;
+          await persistRecord(job);
+        } else if (
+          job.status === 'completed' ||
+          job.status === 'stopped' ||
+          job.status === 'error'
+        ) {
+          // Do not flood the banner with stale historical finishes on fresh app start
+          dismissedBannerIds.add(job.id);
+        }
+
+        recordsById.set(job.id, job);
+      }
+
+      emitJobChange();
+    } catch {
+      // Ignore init read errors
+    }
+  })();
+
+  return initPromise;
+}
+
+export async function buildAndDownloadBookEpub(bookId: string): Promise<string> {
+  const [book, chapters] = await Promise.all([
+    FenrirDB.getBook(bookId),
+    FenrirDB.getAllBookChapters(bookId)
+  ]);
+
+  if (!book || chapters.length === 0) {
+    throw new Error('EPUB oluşturmak için kitap bölümleri bulunamadı.');
+  }
+
+  const coverDataUrl = await FenrirDB.resolveBookCoverDataUrl(book);
+  const epubChapters: EpubInputChapter[] = [];
+  for (const ch of chapters) {
+    epubChapters.push({
+      title: ch.title,
+      contentHtml: await FenrirDB.inlineBookImagesAsDataUrls(ch.content)
+    });
+  }
+
+  const epubBlob = await buildEpubBlob({
+    title: book.title,
+    author: book.author || 'Web Kaynağı',
+    coverDataUrl,
+    chapters: epubChapters
+  });
+
+  const filename = sanitizeEpubFilename(book.title);
+  triggerEpubDownload(epubBlob, filename);
+  return filename;
+}
+
+function scheduleClientQueue(): void {
+  // Clean finished controllers
+  for (const [jobId, ctrl] of Array.from(runningControllers.entries())) {
+    const rec = recordsById.get(jobId);
+    if (!rec || rec.status !== 'running' || ctrl.signal.aborted) {
+      if (!rec || rec.status !== 'running') {
+        runningControllers.delete(jobId);
+      }
+    }
+  }
+  for (const [host, jobId] of Array.from(runningByHost.entries())) {
+    const rec = recordsById.get(jobId);
+    if (!rec || rec.status !== 'running') {
+      runningByHost.delete(host);
+    }
+  }
+
+  const queuedCandidates = Array.from(recordsById.values())
+    .filter((rec) => rec.status === 'queued')
+    .sort((a, b) => a.createdAt - b.createdAt);
+
+  for (const candidate of queuedCandidates) {
+    if (runningControllers.size >= MAX_PARALLEL_DISTINCT_HOSTS) {
+      break;
+    }
+    if (runningByHost.has(candidate.host)) {
+      continue;
+    }
+
+    const controller = new AbortController();
+    runningControllers.set(candidate.id, controller);
+    runningByHost.set(candidate.host, candidate.id);
+    candidate.status = 'running';
+    candidate.queueReason = null;
+    candidate.errorMessage = null;
+    candidate.updatedAt = Date.now();
+    void persistRecord(candidate);
+    void executeServerBackedJob(candidate, controller);
+  }
+
+  // Update queueReason for remaining queued jobs
+  for (const rec of recordsById.values()) {
+    if (rec.status !== 'queued') {
+      if (rec.queueReason) rec.queueReason = null;
+      continue;
+    }
+    rec.queueReason = runningByHost.has(rec.host)
+      ? 'same_host'
+      : runningControllers.size >= MAX_PARALLEL_DISTINCT_HOSTS
+      ? 'max_slots'
+      : null;
+  }
+
+  emitJobChange();
+}
+
+function buildEnsureBookPayload(record: DownloadJobRecord): Book | undefined {
+  if (record.mode !== 'new') return undefined;
+  return {
+    id: record.bookId,
+    title: record.bookTitle,
+    author: record.bookAuthor,
+    format: 'epub',
+    cover: record.coverDataUrl,
+    coverImage: record.coverDataUrl,
+    rating: 0,
+    notes: record.sourceUrl ? `Kaynak: ${record.sourceUrl}` : '',
+    totalChapters: 1,
+    currentChapterIndex: 0,
+    scrollProgress: 0,
+    readChapters: [],
+    lastReadTime: record.createdAt,
+    createdAt: record.createdAt,
+    sourceUrl: record.sourceUrl,
+    lastScrapedChapterUrl: null,
+    autoTranslateNewChapters: record.autoTranslate,
+    autoDownloadTranslatedEpub: record.autoDownloadTranslatedEpub,
+    termDictionary: record.termDictionary || [],
+    translationStyle: record.translationStyle
+  };
+}
+
+async function createServerJobForPending(
+  record: DownloadJobRecord,
+  signal: AbortSignal
+): Promise<string> {
+  const pendingTargets = record.chapters
+    .filter((ch) => ch.status === 'pending' || ch.status === 'fetching')
+    .map((ch) => ({
+      index: ch.index,
+      url: ch.url,
+      title: ch.title,
+      isGeneratedPlaceholder: ch.isGeneratedPlaceholder
+    }));
+
+  if (pendingTargets.length === 0) {
+    throw new Error('İndirilecek bekleyen bölüm bulunamadı.');
+  }
+
+  const res = await apiFetch('/api/scraper/jobs', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      bookTitle: record.bookTitle,
+      initialUsedRelay: record.usedRelay,
+      targets: pendingTargets
+    }),
+    signal
+  });
+
+  const data = await readApiJson<{
+    serverJobId?: string;
+    jobId?: string;
+    host?: string;
+    usedRelay?: boolean;
+  }>(res);
+  const resolvedJobId = data.serverJobId || data.jobId;
+  if (!res.ok || !resolvedJobId) {
+    throw new Error(data.error || `Sunucu indirme kuyruğu başlatılamadı (HTTP ${res.status}).`);
+  }
+
+  record.serverJobId = resolvedJobId;
+  record.serverCursor = 0;
+  if (data.host) record.host = data.host;
+  for (const ch of record.chapters) {
+    if (ch.status === 'pending') {
+      ch.status = 'fetching';
+    }
+  }
+  record.updatedAt = Date.now();
+  await persistRecord(record);
+  return resolvedJobId;
+}
+
+async function executeServerBackedJob(
+  record: DownloadJobRecord,
+  controller: AbortController
+): Promise<void> {
+  const { signal } = controller;
+
+  try {
+    let serverRecreates = 0;
+    let transientErrors = 0;
+
+    while (!signal.aborted && !deletedBookIds.has(record.bookId)) {
+      const remaining = record.chapters.filter(
+        (ch) => ch.status === 'pending' || ch.status === 'fetching'
+      );
+      if (remaining.length === 0) {
+        break;
+      }
+
+      if (!record.serverJobId) {
+        await createServerJobForPending(record, signal);
+        emitJobChange();
+      }
+
+      const serverJobId = record.serverJobId!;
+      let pollRes: Response;
+      try {
+        pollRes = await apiFetch(
+          `/api/scraper/jobs/${encodeURIComponent(serverJobId)}?since=${record.serverCursor}&limit=20`,
+          { signal }
+        );
+      } catch (err) {
+        if (signal.aborted) break;
+        transientErrors++;
+        if (transientErrors >= 4) {
+          throw err;
+        }
+        await sleepAbortableOrVisible(2200, signal);
+        continue;
+      }
+
+      if (pollRes.status === 404) {
+        // Server memory queue restarted or expired; recreate seamlessly for remaining chapters
+        record.serverJobId = null;
+        record.serverCursor = 0;
+        for (const ch of record.chapters) {
+          if (ch.status === 'fetching') ch.status = 'pending';
+        }
+        await persistRecord(record);
+        serverRecreates++;
+        if (serverRecreates > 3) {
+          throw new Error('Sunucu indirme oturumu yeniden başlatılamadı.');
+        }
+        continue;
+      }
+
+      if (!pollRes.ok) {
+        transientErrors++;
+        const errPayload = await readApiJson<Record<string, unknown>>(pollRes).catch(
+          () => ({ error: `Sunucu hatası (HTTP ${pollRes.status})` })
+        );
+        if (pollRes.status < 500 || transientErrors >= 4) {
+          throw new Error(
+            typeof errPayload.error === 'string'
+              ? errPayload.error
+              : `İndirme kuyruğu hatası (HTTP ${pollRes.status})`
+          );
+        }
+        await sleepAbortableOrVisible(2500, signal);
+        continue;
+      }
+
+      transientErrors = 0;
+      const snapshot = await readApiJson<ServerJobPollResponse>(pollRes);
+
+      if (snapshot.usedRelay && !record.usedRelay) {
+        record.usedRelay = true;
+      }
+      if (snapshot.currentTitle) {
+        currentTitleById.set(record.id, snapshot.currentTitle);
+      }
+
+      const updates = Array.isArray(snapshot.updates)
+        ? [...snapshot.updates].sort((a, b) => a.seq - b.seq)
+        : [];
+
+      if (updates.length > 0 && !deletedBookIds.has(record.bookId)) {
+        let activeTerms: BookTermRule[] = record.termDictionary || [];
+        const existingBook = await FenrirDB.getBook(record.bookId).catch(() => undefined);
+        if (existingBook?.termDictionary && existingBook.termDictionary.length > 0) {
+          activeTerms = existingBook.termDictionary;
+        }
+
+        const addedMetas: ChapterMeta[] = [];
+        let anyCreated = false;
+        let lastTotalChapters = existingBook?.totalChapters || 0;
+        let maxSeq = record.serverCursor;
+
+        for (const upd of updates) {
+          if (upd.seq > maxSeq) maxSeq = upd.seq;
+          const item = record.chapters.find((c) => c.index === upd.index);
+          if (!item || item.status === 'saved') continue;
+
+          if (upd.status === 'saved' && upd.contentHtml) {
+            const rawTitle = upd.title || item.title || `Bölüm ${item.bookChapterIndex + 1}`;
+            const applied = applyTermDictionaryToChapter(rawTitle, upd.contentHtml, activeTerms);
+
+            const upsertRes = await FenrirDB.upsertScrapedChapterAtIndex({
+              bookId: record.bookId,
+              chapterIndex: item.bookChapterIndex,
+              title: applied.title,
+              content: applied.content,
+              sourceUrl: upd.sourceUrl || item.url,
+              ensureBook: buildEnsureBookPayload(record)
+            });
+
+            item.title = applied.title;
+            item.status = 'saved';
+            item.error = undefined;
+            item.updatedAt = Date.now();
+
+            if (upsertRes) {
+              anyCreated = anyCreated || upsertRes.created;
+              lastTotalChapters = upsertRes.totalChapters;
+              addedMetas.push(upsertRes.addedMeta);
+            }
+          } else {
+            item.status = 'failed';
+            item.error = upd.error || 'Bölüm indirilemedi.';
+            item.attempts = (item.attempts || 0) + 1;
+            item.updatedAt = Date.now();
+          }
+        }
+
+        record.serverCursor = maxSeq;
+        record.updatedAt = Date.now();
+        await persistRecord(record);
+        emitJobChange();
+
+        if (addedMetas.length > 0 && !deletedBookIds.has(record.bookId)) {
+          emitChaptersSaved({
+            bookId: record.bookId,
+            addedMetas,
+            totalChapters: lastTotalChapters,
+            created: anyCreated
+          });
+        }
+
+        if (maxSeq > 0) {
+          void apiFetch(`/api/scraper/jobs/${encodeURIComponent(serverJobId)}/ack`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ upToSeq: maxSeq })
+          }).catch(() => {});
+        }
+      } else {
+        emitJobChange();
+      }
+
+      if (
+        (snapshot.status === 'completed' ||
+          snapshot.status === 'stopped' ||
+          snapshot.status === 'error') &&
+        !snapshot.hasMore
+      ) {
+        if (snapshot.status === 'error' && snapshot.errorMessage && computeCounts(record).savedCount === 0) {
+          record.errorMessage = snapshot.errorMessage;
+        }
+        break;
+      }
+
+      await sleepAbortableOrVisible(snapshot.hasMore ? 120 : 900, signal);
+    }
+
+    if (deletedBookIds.has(record.bookId)) {
+      return;
+    }
+
+    if (signal.aborted) {
+      if (record.serverJobId) {
+        void apiFetch(`/api/scraper/jobs/${encodeURIComponent(record.serverJobId)}/stop`, {
+          method: 'POST'
+        }).catch(() => {});
+      }
+      for (const ch of record.chapters) {
+        if (ch.status === 'fetching') ch.status = 'pending';
+      }
+      record.status = 'stopped';
+      record.finishedAt = Date.now();
+      record.updatedAt = record.finishedAt;
+      const counts = computeCounts(record);
+      record.errorMessage =
+        counts.savedCount === 0 ? 'İndirme iptal edildi.' : null;
+      await persistRecord(record);
+      emitJobChange();
+      emitJobFinished(toBackgroundDownloadJob(record));
+      return;
+    }
+
+    for (const ch of record.chapters) {
+      if (ch.status === 'fetching') ch.status = 'pending';
+    }
+
+    const counts = computeCounts(record);
+    if (counts.savedCount === 0 && counts.failedCount > 0) {
+      record.status = 'error';
+      record.errorMessage =
+        record.errorMessage || 'Seçilen bağlantılardan okunabilir bölüm içeriği çıkarılamadı.';
+      record.finishedAt = Date.now();
+      record.updatedAt = record.finishedAt;
+      await persistRecord(record);
+      emitJobChange();
+      emitJobFinished(toBackgroundDownloadJob(record));
+      return;
+    }
+
+    if (record.mode === 'append' && counts.savedCount > 0) {
+      await clearBookPendingUpdates(record.bookId).catch(() => {});
+    }
+
+    if (record.alsoDownloadEpub && !record.epubDownloaded && counts.savedCount > 0) {
+      try {
+        await buildAndDownloadBookEpub(record.bookId);
+        record.epubDownloaded = true;
+      } catch {
+        // Book is still saved safely in library
+      }
+    }
+
+    record.status = 'completed';
+    record.errorMessage = null;
+    record.finishedAt = Date.now();
+    record.updatedAt = record.finishedAt;
+    await persistRecord(record);
+    emitJobChange();
+    emitJobFinished(toBackgroundDownloadJob(record));
+  } catch (err) {
+    if (deletedBookIds.has(record.bookId)) {
+      return;
+    }
+
+    if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      if (record.serverJobId) {
+        void apiFetch(`/api/scraper/jobs/${encodeURIComponent(record.serverJobId)}/stop`, {
+          method: 'POST'
+        }).catch(() => {});
+      }
+      for (const ch of record.chapters) {
+        if (ch.status === 'fetching') ch.status = 'pending';
+      }
+      record.status = 'stopped';
+      record.finishedAt = Date.now();
+      record.updatedAt = record.finishedAt;
+      await persistRecord(record);
+      emitJobChange();
+      emitJobFinished(toBackgroundDownloadJob(record));
+      return;
+    }
+
+    // Preserve progress cleanly as paused so user can resume from exact point
+    for (const ch of record.chapters) {
+      if (ch.status === 'fetching') ch.status = 'pending';
+    }
+    const counts = computeCounts(record);
+    const msg = err instanceof Error ? err.message : 'Bağlantı kesildi, indirme duraklatıldı.';
+    record.status = counts.pendingCount > 0 ? 'paused' : 'error';
+    record.errorMessage = msg;
+    record.updatedAt = Date.now();
+    if (record.status === 'error') {
+      record.finishedAt = record.updatedAt;
+    }
+    await persistRecord(record);
+    emitJobChange();
+    if (record.status === 'error') {
+      emitJobFinished(toBackgroundDownloadJob(record));
+    }
+  } finally {
+    runningControllers.delete(record.id);
+    if (runningByHost.get(record.host) === record.id) {
+      runningByHost.delete(record.host);
+    }
+    currentTitleById.delete(record.id);
+    scheduleClientQueue();
+  }
+}
+
+function hasActiveJobForBook(bookId: string): boolean {
+  for (const rec of recordsById.values()) {
+    if (rec.bookId === bookId && (rec.status === 'running' || rec.status === 'queued')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export async function startBackgroundNovelDownload(params: {
+  targets: DiscoveredLink[];
+  bookTitle: string;
+  bookAuthor: string;
+  sourceUrl: string | null;
+  coverDataUrl: string | null;
+  initialUsedRelay: boolean;
+  alsoDownloadEpub: boolean;
+  autoTranslate?: boolean;
+  autoDownloadTranslatedEpub?: boolean;
+  translationStyle?: TranslationStyleId;
+}): Promise<void> {
+  if (!params.targets.length) {
+    throw new Error('Lütfen en az bir bölüm bağlantısı seçin.');
+  }
+
+  const now = Date.now();
+  const jobId = `job_${now}_${Math.random().toString(36).slice(2, 6)}`;
+  const targetBookId = `book_${now}_${Math.random().toString(36).slice(2, 8)}`;
+  deletedBookIds.delete(targetBookId);
+
+  const finalTitle = params.bookTitle.trim() || 'Web Romanı';
+  const finalAuthor = params.bookAuthor.trim() || 'Web Kaynağı';
+  const chosenStyle: TranslationStyleId = params.translationStyle || DEFAULT_TRANSLATION_STYLE;
+  const host = normalizeHost(params.targets[0]?.url || params.sourceUrl);
+
+  const chapters: DownloadJobChapterItem[] = params.targets.map((target, idx) => ({
+    index: idx,
+    bookChapterIndex: idx,
+    url: target.url,
+    title: target.title || `Bölüm ${idx + 1}`,
+    isGeneratedPlaceholder: Boolean(target.isGeneratedPlaceholder),
+    status: 'pending',
+    attempts: 0
+  }));
+
+  const record: DownloadJobRecord = {
+    id: jobId,
+    mode: 'new',
+    bookId: targetBookId,
+    bookTitle: finalTitle,
+    bookAuthor: finalAuthor,
+    sourceUrl: params.sourceUrl,
+    coverDataUrl: params.coverDataUrl,
+    host,
+    status: 'queued',
+    queueReason: null,
+    serverJobId: null,
+    serverCursor: 0,
+    usedRelay: params.initialUsedRelay,
+    alsoDownloadEpub: params.alsoDownloadEpub,
+    epubDownloaded: false,
+    autoTranslate: Boolean(params.autoTranslate),
+    autoDownloadTranslatedEpub: Boolean(params.autoDownloadTranslatedEpub),
+    translationStyle: chosenStyle,
+    termDictionary: [],
+    chapters,
+    errorMessage: null,
+    createdAt: now,
+    updatedAt: now,
+    finishedAt: null
+  };
+
+  recordsById.set(jobId, record);
+  dismissedBannerIds.delete(jobId);
+  await persistRecord(record);
+  scheduleClientQueue();
+}
+
+export async function startBackgroundAppendDownload(params: {
+  book: Book;
+  newLinks: DiscoveredLink[];
+  initialUsedRelay: boolean;
+}): Promise<void> {
+  if (!params.newLinks.length) {
+    throw new Error('Eklenecek yeni bölüm bulunamadı.');
+  }
+  if (hasActiveJobForBook(params.book.id)) {
+    throw new Error('Bu kitap için zaten devam eden veya sırada bekleyen bir indirme var.');
+  }
+
+  const existingMetas = await FenrirDB.getBookChaptersList(params.book.id).catch(() => []);
+  const maxExistingIndex = existingMetas.reduce((max, m) => Math.max(max, m.index), -1);
+  const startBookIndex = Math.max(params.book.totalChapters || 0, maxExistingIndex + 1);
+
+  const now = Date.now();
+  const jobId = `job_${now}_${Math.random().toString(36).slice(2, 6)}`;
+  deletedBookIds.delete(params.book.id);
+
+  const host = normalizeHost(params.newLinks[0]?.url || params.book.sourceUrl);
+  const chapters: DownloadJobChapterItem[] = params.newLinks.map((link, idx) => ({
+    index: idx,
+    bookChapterIndex: startBookIndex + idx,
+    url: link.url,
+    title: link.title || `Bölüm ${startBookIndex + idx + 1}`,
+    isGeneratedPlaceholder: Boolean(link.isGeneratedPlaceholder),
+    status: 'pending',
+    attempts: 0
+  }));
+
+  const record: DownloadJobRecord = {
+    id: jobId,
+    mode: 'append',
+    bookId: params.book.id,
+    bookTitle: params.book.title,
+    bookAuthor: params.book.author || 'Web Kaynağı',
+    sourceUrl: params.book.sourceUrl || null,
+    coverDataUrl: params.book.coverImage || params.book.cover || null,
+    host,
+    status: 'queued',
+    queueReason: null,
+    serverJobId: null,
+    serverCursor: 0,
+    usedRelay: params.initialUsedRelay,
+    alsoDownloadEpub: false,
+    epubDownloaded: false,
+    autoTranslate: false,
+    autoDownloadTranslatedEpub: false,
+    translationStyle: params.book.translationStyle || DEFAULT_TRANSLATION_STYLE,
+    termDictionary: params.book.termDictionary || [],
+    chapters,
+    errorMessage: null,
+    createdAt: now,
+    updatedAt: now,
+    finishedAt: null
+  };
+
+  recordsById.set(jobId, record);
+  dismissedBannerIds.delete(jobId);
+  await persistRecord(record);
+  scheduleClientQueue();
+}
+
+export async function resumeInterruptedDownloadJob(jobId: string): Promise<void> {
+  const existing =
+    recordsById.get(jobId) || (await FenrirDB.getDownloadJob(jobId));
+  if (!existing) {
+    throw new Error('Devam ettirilecek indirme kaydı bulunamadı.');
+  }
+  if (existing.status === 'running' || existing.status === 'queued') {
+    return;
+  }
+  if (hasActiveJobForBook(existing.bookId)) {
+    throw new Error('Bu kitap için zaten devam eden bir indirme var.');
+  }
+
+  let hasPendingOrFetching = false;
+  for (const ch of existing.chapters) {
+    if (ch.status === 'fetching') {
+      ch.status = 'pending';
+      hasPendingOrFetching = true;
+    } else if (ch.status === 'pending') {
+      hasPendingOrFetching = true;
+    }
+  }
+  if (!hasPendingOrFetching) {
+    for (const ch of existing.chapters) {
+      if (ch.status === 'failed') {
+        ch.status = 'pending';
+        hasPendingOrFetching = true;
+      }
+    }
+  }
+  if (!hasPendingOrFetching) {
+    await dismissInterruptedDownloadJob(jobId);
+    return;
+  }
+
+  deletedBookIds.delete(existing.bookId);
+  existing.status = 'queued';
+  existing.queueReason = null;
+  existing.errorMessage = null;
+  existing.finishedAt = null;
+  existing.updatedAt = Date.now();
+  recordsById.set(existing.id, existing);
+  dismissedBannerIds.delete(existing.id);
+  await persistRecord(existing);
+  scheduleClientQueue();
+}
+
+export async function retryBookMissingChapters(bookId: string): Promise<number> {
+  if (hasActiveJobForBook(bookId)) {
+    throw new Error('Bu kitap için zaten devam eden bir indirme var.');
+  }
+
+  const [book, summary] = await Promise.all([
+    FenrirDB.getBook(bookId),
+    FenrirDB.getBookMissingDownloadSummary(bookId)
+  ]);
+
+  if (!book) {
+    throw new Error('Kitap bulunamadı.');
+  }
+  if (summary.retryableChapters.length === 0) {
+    throw new Error('Yeniden denenecek eksik bölüm bulunamadı.');
+  }
+
+  const now = Date.now();
+  const jobId = `job_${now}_${Math.random().toString(36).slice(2, 6)}`;
+  deletedBookIds.delete(bookId);
+
+  const host = normalizeHost(summary.retryableChapters[0]?.url || book.sourceUrl);
+  const chapters: DownloadJobChapterItem[] = summary.retryableChapters.map((item, idx) => ({
+    index: idx,
+    bookChapterIndex: item.bookChapterIndex,
+    url: item.url,
+    title: item.title || `Bölüm ${item.bookChapterIndex + 1}`,
+    isGeneratedPlaceholder: item.isGeneratedPlaceholder,
+    status: 'pending',
+    attempts: 0
+  }));
+
+  const record: DownloadJobRecord = {
+    id: jobId,
+    mode: 'retry',
+    bookId: book.id,
+    bookTitle: book.title,
+    bookAuthor: book.author || 'Web Kaynağı',
+    sourceUrl: book.sourceUrl || null,
+    coverDataUrl: book.coverImage || book.cover || null,
+    host,
+    status: 'queued',
+    queueReason: null,
+    serverJobId: null,
+    serverCursor: 0,
+    usedRelay: false,
+    alsoDownloadEpub: false,
+    epubDownloaded: false,
+    autoTranslate: false,
+    autoDownloadTranslatedEpub: false,
+    translationStyle: book.translationStyle || DEFAULT_TRANSLATION_STYLE,
+    termDictionary: book.termDictionary || [],
+    chapters,
+    errorMessage: null,
+    createdAt: now,
+    updatedAt: now,
+    finishedAt: null
+  };
+
+  recordsById.set(jobId, record);
+  dismissedBannerIds.delete(jobId);
+  await persistRecord(record);
+  scheduleClientQueue();
+  return chapters.length;
+}

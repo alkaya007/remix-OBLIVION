@@ -1,0 +1,1535 @@
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import * as FenrirDB from './services/db';
+import {
+  cancelDownloadIfBookMatches,
+  dismissBackgroundJobBanner,
+  dismissBackgroundJobById,
+  dismissInterruptedDownloadJob,
+  getAllBackgroundJobsSnapshot,
+  getBackgroundJobSnapshot,
+  getInterruptedDownloadJobsSnapshot,
+  initializeDownloadQueue,
+  resumeInterruptedDownloadJob,
+  retryBookMissingChapters,
+  startBackgroundAppendDownload,
+  stopBackgroundDownload,
+  stopDownloadJobById,
+  subscribeBackgroundChapters,
+  subscribeBackgroundCompletion,
+  subscribeBackgroundJob
+} from './services/backgroundScraper';
+import {
+  cancelTranslationIfBookMatches,
+  dismissTranslationBanner,
+  getTranslationJobSnapshot,
+  pauseBookTranslation,
+  resumeBookTranslation,
+  scanAndQueueBrokenTranslations,
+  startBookTranslation,
+  subscribeBookTranslated,
+  subscribeTranslationJob
+} from './services/bookTranslator';
+import { subscribeLocalKeyPool } from './services/localKeyPool';
+import {
+  GlobalTts,
+  getGlobalTtsSnapshot,
+  subscribeGlobalTts
+} from './services/globalTts';
+import { FenrirTTS } from './services/tts';
+import { parseEpubFile } from './services/parsers/epubParser';
+import { parseTxtFile } from './services/parsers/txtParser';
+import { parseBookmarkletJsonPackage } from './services/packageImporter';
+import {
+  checkRecapAvailability,
+  loadRecapSettingEnabled
+} from './services/recapService';
+import { createSampleNovel } from './services/sampleNovel';
+import { DEFAULT_TRANSLATION_STYLE } from './services/translationStyles';
+import {
+  clearBookPendingUpdates,
+  getRadarSnapshot,
+  loadAutoRadarOnStartupEnabled,
+  resolveNewChaptersForBook,
+  runUpdateRadarScan,
+  subscribeRadarSnapshot
+} from './services/updateRadar';
+import {
+  detectNewChaptersAfterExisting,
+  inspectNovelUrl,
+  type DiscoveredLink
+} from './services/webScraper';
+import type { Book, ChapterMeta, ParsedBookResult, ReadingShelfStatus, TranslationStyleId } from './types';
+import { LibraryScreen } from './components/LibraryScreen';
+import { BookDetailScreen } from './components/BookDetailScreen';
+import { ReaderScreen, type ReaderJumpTarget } from './components/ReaderScreen';
+import { ConfirmModal } from './components/ConfirmModal';
+import { LibraryBackupModal } from './components/LibraryBackupModal';
+import { MobileBottomTabBar, type MainTab } from './components/MainTabBar';
+import { WebScraperScreen } from './components/WebScraperScreen';
+import { BookEditorScreen } from './components/BookEditorScreen';
+import { SettingsModal } from './components/SettingsModal';
+import { AccessPinModal } from './components/AccessPinModal';
+import { OfflineIndicator } from './components/PWAInstallButton';
+import { TtsPlayerSheet } from './components/TtsPlayerSheet';
+import { PronunciationRulesModal } from './components/PronunciationRulesModal';
+import { resolveAccessPinPrompt, subscribeAccessPinPrompt } from './utils/apiAuth';
+import { useBackHistory } from './utils/backHistory';
+import { consumeShareTargetFromLocation } from './utils/shareTarget';
+
+const FONT_SIZE_KEY = 'fenrir_reader_font_size';
+const MIN_FONT_SIZE = 14;
+const MAX_FONT_SIZE = 26;
+const DEFAULT_FONT_SIZE = 18;
+
+type ActiveScreen = 'library' | 'detail' | 'reader' | 'editor';
+
+function loadSavedFontSize(): number {
+  try {
+    const saved = parseInt(localStorage.getItem(FONT_SIZE_KEY) || '', 10);
+    if (!Number.isNaN(saved)) {
+      return Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, saved));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return DEFAULT_FONT_SIZE;
+}
+
+export default function App() {
+  const [screen, setScreen] = useState<ActiveScreen>('library');
+  const [mainTab, setMainTab] = useState<MainTab>('library');
+  const [books, setBooks] = useState<Book[]>([]);
+  const [detailBook, setDetailBook] = useState<Book | null>(null);
+  const [editorBook, setEditorBook] = useState<Book | null>(null);
+  const [editorReturnTo, setEditorReturnTo] = useState<'detail' | 'reader'>('detail');
+  const [readerRevision, setReaderRevision] = useState(0);
+  const [readerData, setReaderData] = useState<{
+    book: Book;
+    chaptersList: ChapterMeta[];
+    initialTarget?: ReaderJumpTarget | null;
+  } | null>(null);
+
+  const [fontSize, setFontSize] = useState<number>(() => loadSavedFontSize());
+  const [loadingMessage, setLoadingMessage] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ message: string; isError: boolean } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const [deleteTarget, setDeleteTarget] = useState<Book | null>(null);
+  const [backupModalOpen, setBackupModalOpen] = useState(false);
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [accessPinModalOpen, setAccessPinModalOpen] = useState(false);
+  const [pronunciationModalOpen, setPronunciationModalOpen] = useState(false);
+  const [readerBarsHidden, setReaderBarsHidden] = useState(false);
+  const [readerIsOled, setReaderIsOled] = useState(false);
+  const [sharedTarget, setSharedTarget] = useState<{ url: string; nonce: number } | null>(null);
+  const [recapServerAvailable, setRecapServerAvailable] = useState(false);
+  const [recapSettingEnabled, setRecapSettingEnabled] = useState<boolean>(() =>
+    loadRecapSettingEnabled()
+  );
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [updateCheckPrompt, setUpdateCheckPrompt] = useState<{
+    book: Book;
+    newLinks: DiscoveredLink[];
+    usedRelay: boolean;
+  } | null>(null);
+
+  const backgroundJob = useSyncExternalStore(
+    subscribeBackgroundJob,
+    getBackgroundJobSnapshot,
+    getBackgroundJobSnapshot
+  );
+
+  const backgroundJobs = useSyncExternalStore(
+    subscribeBackgroundJob,
+    getAllBackgroundJobsSnapshot,
+    getAllBackgroundJobsSnapshot
+  );
+
+  const interruptedJobs = useSyncExternalStore(
+    subscribeBackgroundJob,
+    getInterruptedDownloadJobsSnapshot,
+    getInterruptedDownloadJobsSnapshot
+  );
+
+  const translationJob = useSyncExternalStore(
+    subscribeTranslationJob,
+    getTranslationJobSnapshot,
+    getTranslationJobSnapshot
+  );
+
+  const radarSnapshot = useSyncExternalStore(
+    subscribeRadarSnapshot,
+    getRadarSnapshot,
+    getRadarSnapshot
+  );
+
+  const ttsSnapshot = useSyncExternalStore(
+    subscribeGlobalTts,
+    getGlobalTtsSnapshot,
+    getGlobalTtsSnapshot
+  );
+
+  const startupRadarTriggeredRef = useRef(false);
+
+  const [autoTranslateOnImport, setAutoTranslateOnImport] = useState(false);
+  const [autoDownloadTranslatedEpubOnImport, setAutoDownloadTranslatedEpubOnImport] =
+    useState(false);
+  const [importTranslationStyle, setImportTranslationStyle] = useState<TranslationStyleId>(
+    DEFAULT_TRANSLATION_STYLE
+  );
+
+  const [appendPrompt, setAppendPrompt] = useState<{
+    book: Book;
+    chapters: Array<{ title: string; content: string }>;
+    embeddedImages?: Array<{ id: string; blob: Blob; mimeType: string }>;
+  } | null>(null);
+
+  const showToast = useCallback((message: string, isError = false) => {
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    setToast({ message, isError });
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+    }, 3400);
+  }, []);
+
+  const loadLibrary = useCallback(async () => {
+    try {
+      const list = await FenrirDB.getAllBooks();
+      setBooks(list);
+      return list;
+    } catch (err) {
+      console.error('Kütüphane yüklenemedi:', err);
+      showToast('Kütüphane yüklenirken hata oluştu.', true);
+      return [] as Book[];
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    void FenrirDB.requestPersistentStorage();
+    void initializeDownloadQueue();
+    void loadLibrary().then((list) => {
+      if (!startupRadarTriggeredRef.current && loadAutoRadarOnStartupEnabled()) {
+        startupRadarTriggeredRef.current = true;
+        void runUpdateRadarScan({
+          books: list,
+          onBookUpdated: () => {
+            void loadLibrary();
+          }
+        });
+      }
+    });
+    void checkRecapAvailability().then((available) => {
+      setRecapServerAvailable(available);
+    });
+    const shareResolution = consumeShareTargetFromLocation();
+    if (shareResolution.sharedUrl) {
+      setScreen('library');
+      setMainTab('scraper');
+      setSharedTarget({ url: shareResolution.sharedUrl, nonce: Date.now() });
+    } else if (shareResolution.rejectedInvalidShare) {
+      showToast('Paylaşılan bağlantı geçersiz veya yalnızca http/https adresleri destekleniyor.', true);
+    }
+
+    const unsubPinPrompt = subscribeAccessPinPrompt((open) => {
+      setAccessPinModalOpen(open);
+    });
+    const unsubKeyPool = subscribeLocalKeyPool(() => {
+      void checkRecapAvailability().then((available) => {
+        setRecapServerAvailable(available);
+      });
+    });
+    const unsubProgress = FenrirDB.subscribeReadingProgressChanges((bookId, progress) => {
+      if (!progress) return;
+      const patchBook = (b: Book): Book => ({
+        ...b,
+        currentChapterIndex: progress.chapterIndex,
+        scrollProgress: progress.scrollPercent,
+        lastParagraphIndex: progress.paragraphIndex,
+        lastReadTime: Math.max(b.lastReadTime || 0, progress.updatedAt),
+        lastReadAt: Math.max(b.lastReadAt || 0, progress.updatedAt)
+      });
+      setBooks((prev) => prev.map((b) => (b.id === bookId ? patchBook(b) : b)));
+      setDetailBook((prev) => (prev && prev.id === bookId ? patchBook(prev) : prev));
+    });
+    return () => {
+      unsubPinPrompt();
+      unsubKeyPool();
+      unsubProgress();
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
+  }, [loadLibrary, showToast]);
+
+  useEffect(() => {
+    GlobalTts.setUiHooks({
+      onShowToast: showToast,
+      onChapterReadUpdated: (bookId, nextRead) => {
+        setBooks((prev) =>
+          prev.map((b) => (b.id === bookId ? { ...b, readChapters: nextRead } : b))
+        );
+        setDetailBook((prev) =>
+          prev && prev.id === bookId ? { ...prev, readChapters: nextRead } : prev
+        );
+        setReaderData((prev) =>
+          prev && prev.book.id === bookId
+            ? { ...prev, book: { ...prev.book, readChapters: nextRead } }
+            : prev
+        );
+      },
+      onBookProgressUpdated: (bookId) => {
+        void FenrirDB.getBook(bookId).then((fresh) => {
+          if (!fresh) return;
+          setBooks((prev) => prev.map((b) => (b.id === bookId ? fresh : b)));
+          setDetailBook((prev) => (prev && prev.id === bookId ? fresh : prev));
+        });
+      }
+    });
+  }, [showToast]);
+
+  useEffect(() => {
+    const unsubChapters = subscribeBackgroundChapters((event) => {
+      void loadLibrary();
+
+      void FenrirDB.getBook(event.bookId).then((freshBook) => {
+        if (!freshBook) return;
+        setDetailBook((prev) => (prev && prev.id === event.bookId ? freshBook : prev));
+      });
+
+      setReaderData((prev) => {
+        if (!prev || prev.book.id !== event.bookId) return prev;
+        const existingIndices = new Set(prev.chaptersList.map((c) => c.index));
+        const newMetas = event.addedMetas.filter((m) => !existingIndices.has(m.index));
+        if (newMetas.length === 0 && prev.book.totalChapters === event.totalChapters) {
+          return prev;
+        }
+        const mergedList = [...prev.chaptersList, ...newMetas].sort((a, b) => a.index - b.index);
+        return {
+          book: { ...prev.book, totalChapters: event.totalChapters },
+          chaptersList: mergedList
+        };
+      });
+    });
+
+    const unsubCompletion = subscribeBackgroundCompletion((job) => {
+      void loadLibrary();
+      if (job.status === 'error') {
+        showToast(job.errorMessage || 'İndirme sırasında hata oluştu.', true);
+      } else if (job.status === 'stopped') {
+        if (job.savedCount > 0) {
+          showToast(
+            `İndirme durduruldu. ${job.savedCount} bölüm "${job.bookTitle}" kitabında korundu.`
+          );
+        } else {
+          showToast('İndirme iptal edildi.');
+        }
+      } else if (job.status === 'completed') {
+        showToast(
+          job.mode === 'append'
+            ? `"${job.bookTitle}" için ${job.savedCount} yeni bölüm kütüphaneye eklendi.`
+            : job.mode === 'retry'
+            ? `"${job.bookTitle}" için ${job.savedCount} eksik bölüm onarıldı.`
+            : `"${job.bookTitle}" (${job.savedCount} bölüm) indirme tamamlandı.`
+        );
+        if (job.mode === 'new' && job.autoTranslate && job.bookId && job.savedCount > 0) {
+          const outcome = startBookTranslation(job.bookId, job.translationStyle, {
+            autoDownloadTranslatedEpub: job.autoDownloadTranslatedEpub
+          });
+          if (outcome === 'started') {
+            showToast(`"${job.bookTitle}" için otomatik Türkçe çeviri başlatıldı.`);
+          } else if (outcome === 'queued') {
+            showToast(`"${job.bookTitle}" Türkçe çeviri sırasına eklendi.`);
+          }
+        } else if (job.mode === 'append' && job.bookId && job.savedCount > 0) {
+          const bookId = job.bookId;
+          void FenrirDB.getBook(bookId).then((freshBook) => {
+            if (!freshBook) return;
+            const shouldAutoTranslate =
+              Boolean(freshBook.autoTranslateNewChapters) ||
+              Boolean(freshBook.metadataTranslated) ||
+              freshBook.translationState?.status === 'translating' ||
+              freshBook.translationState?.status === 'completed';
+            if (!shouldAutoTranslate) return;
+
+            const outcome = startBookTranslation(bookId, freshBook.translationStyle);
+            if (outcome === 'started') {
+              showToast(
+                `"${freshBook.title}" için eklenen yeni bölümler otomatik Türkçeye çevriliyor.`
+              );
+            } else if (outcome === 'queued') {
+              showToast(`"${freshBook.title}" yeni bölümleri çeviri sırasına eklendi.`);
+            }
+          });
+        }
+      }
+    });
+
+    const unsubTranslated = subscribeBookTranslated((event) => {
+      if (event.epubDownloadedFilename) {
+        showToast(`"${event.epubDownloadedFilename}" Türkçe EPUB cihazınıza indirildi.`);
+      } else if (event.epubBlockedReason) {
+        showToast(event.epubBlockedReason, true);
+      }
+      void loadLibrary();
+      void Promise.all([
+        FenrirDB.getBook(event.bookId),
+        FenrirDB.getBookChaptersList(event.bookId)
+      ]).then(([freshBook, freshChapters]) => {
+        if (!freshBook) return;
+        setDetailBook((prev) => (prev && prev.id === event.bookId ? freshBook : prev));
+        setReaderData((prev) =>
+          prev && prev.book.id === event.bookId
+            ? {
+                ...prev,
+                book: freshBook,
+                chaptersList: freshChapters.length > 0 ? freshChapters : prev.chaptersList
+              }
+            : prev
+        );
+      });
+    });
+
+    return () => {
+      unsubChapters();
+      unsubCompletion();
+      unsubTranslated();
+    };
+  }, [loadLibrary, showToast]);
+
+  useEffect(() => {
+    document.documentElement.style.setProperty('--reader-font-size', `${fontSize}px`);
+  }, [fontSize]);
+
+  const handleChangeFontSize = useCallback((delta: number) => {
+    setFontSize((prev) => {
+      const next = Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, prev + delta));
+      try {
+        localStorage.setItem(FONT_SIZE_KEY, String(next));
+      } catch {
+        // Ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const handleImportFiles = useCallback(
+    async (fileList: FileList | File[]) => {
+      const files = Array.from(fileList || []);
+      if (files.length === 0) return;
+
+      let addedCount = 0;
+      const importedBookIds: string[] = [];
+      const importWarnings: string[] = [];
+      let lastError: string | null = null;
+
+      setLoadingMessage(files.length > 1 ? `${files.length} kitap işleniyor...` : 'Kitap hazırlanıyor...');
+
+      try {
+        for (const file of files) {
+          const ext = file.name.split('.').pop()?.toLowerCase() || '';
+          try {
+            let parsed: ParsedBookResult;
+            if (ext === 'epub') {
+              setLoadingMessage(`EPUB ayrıştırılıyor: ${file.name}`);
+              parsed = await parseEpubFile(file);
+            } else if (ext === 'txt') {
+              setLoadingMessage(`Metin hazırlanıyor: ${file.name}`);
+              parsed = await parseTxtFile(file);
+            } else if (ext === 'json') {
+              setLoadingMessage(`Paket içe aktarılıyor: ${file.name}`);
+              parsed = await parseBookmarkletJsonPackage(file);
+            } else {
+              throw new Error(`Desteklenmeyen dosya biçimi: .${ext}`);
+            }
+
+            if (autoTranslateOnImport) {
+              parsed.book.translationStyle = importTranslationStyle;
+              parsed.book.autoDownloadTranslatedEpub = autoDownloadTranslatedEpubOnImport;
+            }
+            if (Array.isArray(parsed.warnings) && parsed.warnings.length > 0) {
+              importWarnings.push(...parsed.warnings);
+            }
+            const savedId = await FenrirDB.saveBook(parsed.book, parsed.chapters, {
+              coverBlob: parsed.coverBlob,
+              embeddedImages: parsed.embeddedImages
+            });
+            importedBookIds.push(savedId);
+            addedCount++;
+          } catch (err) {
+            console.error(`Dosya içe aktarılamadı (${file.name}):`, err);
+            lastError = err instanceof Error ? err.message : 'Dosya okunamadı.';
+          }
+        }
+      } finally {
+        setLoadingMessage(null);
+      }
+
+      await loadLibrary();
+
+      if (addedCount > 0 && !lastError) {
+        if (importWarnings.length > 0) {
+          showToast(importWarnings[0], true);
+        } else {
+          showToast(
+            addedCount === 1
+              ? 'Kitap kütüphaneye eklendi.'
+              : `${addedCount} kitap kütüphaneye eklendi.`
+          );
+        }
+      } else if (addedCount > 0 && lastError) {
+        showToast(`${addedCount} kitap eklendi, bir dosyada hata: ${lastError}`, true);
+      } else if (lastError) {
+        showToast(lastError, true);
+      }
+
+      if (autoTranslateOnImport && importedBookIds.length > 0) {
+        for (const id of importedBookIds) {
+          startBookTranslation(id, importTranslationStyle, {
+            autoDownloadTranslatedEpub: autoDownloadTranslatedEpubOnImport
+          });
+        }
+        showToast('Otomatik Türkçe çeviri başlatıldı.');
+      }
+    },
+    [
+      autoDownloadTranslatedEpubOnImport,
+      autoTranslateOnImport,
+      importTranslationStyle,
+      loadLibrary,
+      showToast
+    ]
+  );
+
+  const handleLoadSample = useCallback(async () => {
+    setLoadingMessage('Örnek novel hazırlanıyor...');
+    try {
+      const sample = createSampleNovel();
+      await FenrirDB.saveBook(sample.book, sample.chapters);
+      await loadLibrary();
+      showToast('Örnek novel kütüphaneye eklendi.');
+    } catch {
+      showToast('Örnek novel yüklenemedi.', true);
+    } finally {
+      setLoadingMessage(null);
+    }
+  }, [loadLibrary, showToast]);
+
+  const handleSelectBook = useCallback(
+    async (bookId: string) => {
+      try {
+        const book = await FenrirDB.getBook(bookId);
+        if (!book) {
+          showToast('Kitap bulunamadı.', true);
+          return;
+        }
+        setDetailBook(book);
+        setScreen('detail');
+        window.scrollTo({ top: 0, behavior: 'instant' });
+      } catch {
+        showToast('Kitap detayları yüklenemedi.', true);
+      }
+    },
+    [showToast]
+  );
+
+  const handleConfirmDelete = useCallback(async () => {
+    if (!deleteTarget) return;
+    const targetId = deleteTarget.id;
+    setDeleteTarget(null);
+    cancelDownloadIfBookMatches(targetId);
+    cancelTranslationIfBookMatches(targetId);
+    GlobalTts.stopIfBookMatches(targetId);
+    try {
+      await FenrirDB.deleteBook(targetId);
+      if (detailBook?.id === targetId) {
+        setDetailBook(null);
+        setScreen('library');
+      }
+      if (readerData?.book.id === targetId) {
+        setReaderData(null);
+        setScreen('library');
+      }
+      showToast('Kitap silindi.');
+      await loadLibrary();
+    } catch {
+      showToast('Kitap silinemedi.', true);
+    }
+  }, [deleteTarget, detailBook?.id, loadLibrary, readerData?.book.id, showToast]);
+
+  const handleChangeShelfStatus = useCallback(
+    async (bookId: string, shelfStatus: ReadingShelfStatus) => {
+      try {
+        const updated = await FenrirDB.updateBookDetails(bookId, { shelfStatus });
+        if (updated) {
+          setBooks((prev) => prev.map((b) => (b.id === bookId ? updated : b)));
+          setDetailBook((prev) => (prev && prev.id === bookId ? updated : prev));
+        }
+      } catch {
+        showToast('Raf durumu güncellenemedi.', true);
+      }
+    },
+    [showToast]
+  );
+
+  const handleStartTranslation = useCallback(
+    (
+      bookId: string,
+      styleOverride?: TranslationStyleId,
+      options?: { autoDownloadTranslatedEpub?: boolean }
+    ) => {
+      const outcome = startBookTranslation(bookId, styleOverride, options);
+      if (outcome === 'started') {
+        showToast('Kitap Türkçeye çevrilmeye başlandı.');
+      } else if (outcome === 'queued') {
+        showToast('Kitap çeviri sırasına eklendi.');
+      }
+    },
+    [showToast]
+  );
+
+  const handleResumeTranslation = useCallback(
+    (bookId: string) => {
+      resumeBookTranslation(bookId);
+      showToast('Çeviri kaldığı bölümden devam ediyor.');
+    },
+    [showToast]
+  );
+
+  const handleUpdateBookDetails = useCallback(
+    async (updates: {
+      title?: string;
+      coverImage?: string | null;
+      coverBlob?: Blob | null;
+      rating?: number;
+      notes?: string;
+      shelfStatus?: ReadingShelfStatus;
+      translationStyle?: TranslationStyleId;
+      autoDownloadTranslatedEpub?: boolean;
+    }) => {
+      if (!detailBook) return;
+      try {
+        const updated = await FenrirDB.updateBookDetails(detailBook.id, updates);
+        if (updated) {
+          setDetailBook(updated);
+          setBooks((prev) => prev.map((b) => (b.id === updated.id ? updated : b)));
+          if (updates.coverImage !== undefined || updates.coverBlob !== undefined) {
+            showToast('Kapak fotoğrafı güncellendi.');
+          }
+        }
+      } catch {
+        showToast('Değişiklikler kaydedilemedi.', true);
+      }
+    },
+    [detailBook, showToast]
+  );
+
+  const executeAppendChapters = useCallback(
+    async (
+      bookId: string,
+      chaptersToAppend: Array<{ title: string; content: string }>,
+      embeddedImages?: Array<{ id: string; blob: Blob; mimeType: string }>
+    ) => {
+      if (chaptersToAppend.length === 0) {
+        showToast('Eklenecek yeni bölüm bulunamadı.');
+        return;
+      }
+      setLoadingMessage('Bölümler ekleniyor...');
+      try {
+        const res = await FenrirDB.appendChaptersToBook(bookId, chaptersToAppend, {
+          embeddedImages
+        });
+        if (res) {
+          setDetailBook((prev) =>
+            prev && prev.id === bookId ? { ...prev, totalChapters: res.totalChapters } : prev
+          );
+          showToast(`${res.addedCount} yeni bölüm eklendi.`);
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Bölümler eklenemedi.', true);
+      } finally {
+        setLoadingMessage(null);
+      }
+    },
+    [showToast]
+  );
+
+  const handleAppendFile = useCallback(
+    async (file: File) => {
+      if (!detailBook) return;
+      const ext = file.name.split('.').pop()?.toLowerCase() || '';
+      setLoadingMessage('Yeni bölümler ayrıştırılıyor...');
+      try {
+        let parsed: ParsedBookResult;
+        if (ext === 'epub') {
+          parsed = await parseEpubFile(file);
+        } else if (ext === 'txt') {
+          parsed = await parseTxtFile(file);
+        } else {
+          throw new Error(`Desteklenmeyen dosya biçimi: .${ext}`);
+        }
+
+        if (!parsed.chapters || parsed.chapters.length === 0) {
+          throw new Error('Dosyada eklenecek bölüm bulunamadı.');
+        }
+
+        const existingCount = detailBook.totalChapters || 0;
+        if (parsed.chapters.length > existingCount) {
+          setLoadingMessage(null);
+          setAppendPrompt({
+            book: detailBook,
+            chapters: parsed.chapters,
+            embeddedImages: parsed.embeddedImages
+          });
+          return;
+        }
+
+        await executeAppendChapters(detailBook.id, parsed.chapters, parsed.embeddedImages);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Bölümler eklenemedi.', true);
+      } finally {
+        setLoadingMessage(null);
+      }
+    },
+    [detailBook, executeAppendChapters, showToast]
+  );
+
+  const handleCheckForNewChapters = useCallback(async () => {
+    if (!detailBook?.sourceUrl || checkingUpdates) return;
+    setCheckingUpdates(true);
+    try {
+      const [inspectData, existingChapters] = await Promise.all([
+        inspectNovelUrl(detailBook.sourceUrl),
+        FenrirDB.getBookChaptersList(detailBook.id)
+      ]);
+      const detection = detectNewChaptersAfterExisting(inspectData, detailBook, existingChapters);
+
+      await FenrirDB.updateBookDetails(detailBook.id, {
+        pendingNewCount: detection.newLinks.length,
+        lastUpdateCheckAt: Date.now()
+      });
+      setDetailBook((prev) =>
+        prev && prev.id === detailBook.id
+          ? { ...prev, pendingNewCount: detection.newLinks.length }
+          : prev
+      );
+      void loadLibrary();
+
+      if (detection.newLinks.length === 0) {
+        showToast('Kitap güncel. Kaynakta yeni bölüm bulunamadı.');
+        return;
+      }
+
+      setUpdateCheckPrompt({
+        book: detailBook,
+        newLinks: detection.newLinks,
+        usedRelay: Boolean(inspectData.usedRelay)
+      });
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Yeni bölümler kontrol edilemedi.',
+        true
+      );
+    } finally {
+      setCheckingUpdates(false);
+    }
+  }, [checkingUpdates, detailBook, loadLibrary, showToast]);
+
+  const handleConfirmDownloadNewChapters = useCallback(() => {
+    if (!updateCheckPrompt) return;
+    const { book, newLinks, usedRelay } = updateCheckPrompt;
+    setUpdateCheckPrompt(null);
+
+    showToast(
+      `${newLinks.length} yeni bölüm arka planda indirilmeye başlandı. İndikçe kitabınıza eklenecek.`
+    );
+
+    void startBackgroundAppendDownload({
+      book,
+      newLinks,
+      initialUsedRelay: usedRelay
+    }).catch((err) => {
+      showToast(
+        err instanceof Error ? err.message : 'Yeni bölüm indirmesi başlatılamadı.',
+        true
+      );
+    });
+  }, [showToast, updateCheckPrompt]);
+
+  const handleCheckAllUpdates = useCallback(async () => {
+    if (radarSnapshot.running) return;
+    const summary = await runUpdateRadarScan({
+      books,
+      onBookUpdated: () => {
+        void loadLibrary();
+      }
+    });
+    await loadLibrary();
+
+    if (summary.eligibleCount === 0) {
+      showToast('Web kaynak adresi kayıtlı aktif seri bulunamadı.');
+    } else if (summary.totalNewChapters > 0) {
+      showToast(
+        `${summary.updatedBooksCount} kitap için toplam ${summary.totalNewChapters} yeni bölüm bulundu!`
+      );
+    } else if (summary.failedCount > 0 && summary.scannedCount === 0) {
+      showToast('Kaynak sitelere şu an erişilemedi.', true);
+    } else {
+      showToast('Tüm aktif seriler güncel.');
+    }
+  }, [books, loadLibrary, radarSnapshot.running, showToast]);
+
+  const handleDownloadBookUpdates = useCallback(
+    async (targetBook: Book) => {
+      if (!targetBook.sourceUrl) {
+        showToast('Bu kitap için kayıtlı web kaynak adresi yok.', true);
+        return;
+      }
+
+      setCheckingUpdates(true);
+      try {
+        const { newLinks, usedRelay } = await resolveNewChaptersForBook(targetBook);
+        if (newLinks.length === 0) {
+          await clearBookPendingUpdates(targetBook.id);
+          await loadLibrary();
+          setDetailBook((prev) =>
+            prev && prev.id === targetBook.id ? { ...prev, pendingNewCount: 0 } : prev
+          );
+          showToast('Bu seri zaten güncel, eksik bölüm bulunamadı.');
+          return;
+        }
+
+        showToast(
+          `"${targetBook.title}" için ${newLinks.length} yeni bölüm indiriliyor.`
+        );
+
+        void startBackgroundAppendDownload({
+          book: targetBook,
+          newLinks,
+          initialUsedRelay: usedRelay
+        }).catch((err) => {
+          showToast(
+            err instanceof Error ? err.message : 'Yeni bölüm indirmesi başlatılamadı.',
+            true
+          );
+        });
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Yeni bölümler indirilemedi.',
+          true
+        );
+      } finally {
+        setCheckingUpdates(false);
+      }
+    },
+    [loadLibrary, showToast]
+  );
+
+  const handleResumeInterruptedJob = useCallback(
+    (jobId: string) => {
+      void resumeInterruptedDownloadJob(jobId)
+        .then(() => {
+          showToast('Yarım kalan indirme kaldığı yerden sürdürülüyor.');
+        })
+        .catch((err) => {
+          showToast(
+            err instanceof Error ? err.message : 'İndirme devam ettirilemedi.',
+            true
+          );
+        });
+    },
+    [showToast]
+  );
+
+  const handleDismissInterruptedJob = useCallback((jobId: string) => {
+    void dismissInterruptedDownloadJob(jobId);
+  }, []);
+
+  const handleRetryMissingChapters = useCallback(
+    async (bookId: string) => {
+      try {
+        const count = await retryBookMissingChapters(bookId);
+        showToast(`${count} eksik bölüm yeniden indirme sırasına eklendi.`);
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Eksik bölümler yeniden denenemedi.',
+          true
+        );
+      }
+    },
+    [showToast]
+  );
+
+  const handleScanAndRepairTranslations = useCallback(
+    async (bookId: string) => {
+      try {
+        const res = await scanAndQueueBrokenTranslations(bookId);
+        await loadLibrary();
+        const freshBook = await FenrirDB.getBook(bookId);
+        if (freshBook) {
+          setDetailBook((prev) => (prev && prev.id === bookId ? freshBook : prev));
+        }
+
+        if (res.faultyCount === 0) {
+          showToast(
+            res.scannedCount > 0
+              ? `${res.scannedCount} çevrilmiş bölüm denetlendi, sorunlu bölüm bulunamadı.`
+              : 'Henüz denetlenecek çevrilmiş bölüm bulunmuyor.'
+          );
+        } else if (res.outcome === 'queued') {
+          showToast(
+            `${res.faultyCount} eksik/hatalı bölüm işaretlendi ve onarım sırasına eklendi.`
+          );
+        } else {
+          showToast(
+            `${res.faultyCount} eksik/hatalı bölüm bulundu ve onarım çevirisi başlatıldı.`
+          );
+        }
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Çeviriler denetlenemedi.',
+          true
+        );
+      }
+    },
+    [loadLibrary, showToast]
+  );
+
+  const handleOpenReader = useCallback(
+    async (bookId: string, initialTarget: ReaderJumpTarget | null = null) => {
+      setLoadingMessage('Kitap açılıyor...');
+      try {
+        const [book, chaptersList] = await Promise.all([
+          FenrirDB.getBook(bookId),
+          FenrirDB.getBookChaptersList(bookId)
+        ]);
+
+        if (!book || !chaptersList || chaptersList.length === 0) {
+          throw new Error('Kitap verisi bulunamadı.');
+        }
+
+        if (initialTarget) {
+          setReaderRevision((prev) => prev + 1);
+        }
+        setReaderData({ book, chaptersList, initialTarget });
+        setScreen('reader');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Kitap açılamadı.', true);
+        setScreen('library');
+      } finally {
+        setLoadingMessage(null);
+      }
+    },
+    [showToast]
+  );
+
+  const handleRemoveDetailHighlight = useCallback(
+    async (chapterIndex: number, paragraphIndex: number) => {
+      if (!detailBook) return;
+      try {
+        const nextHighlights = await FenrirDB.removeBookHighlight(
+          detailBook.id,
+          chapterIndex,
+          paragraphIndex
+        );
+        setDetailBook((prev) =>
+          prev && prev.id === detailBook.id ? { ...prev, highlights: nextHighlights } : prev
+        );
+        showToast('Yer imi kaldırıldı.');
+      } catch {
+        showToast('Yer imi kaldırılamadı.', true);
+      }
+    },
+    [detailBook, showToast]
+  );
+
+  const handleBackFromReader = useCallback(async () => {
+    setReaderData(null);
+    setScreen('library');
+    window.scrollTo({ top: 0, behavior: 'instant' });
+    await loadLibrary();
+  }, [loadLibrary]);
+
+  const handleBackFromDetail = useCallback(async () => {
+    setDetailBook(null);
+    setScreen('library');
+    window.scrollTo({ top: 0, behavior: 'instant' });
+    await loadLibrary();
+  }, [loadLibrary]);
+
+  const handleOpenEditorFromDetail = useCallback(() => {
+    if (!detailBook) return;
+    setEditorBook(detailBook);
+    setEditorReturnTo('detail');
+    setScreen('editor');
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  }, [detailBook]);
+
+  const handleOpenEditorFromReader = useCallback(async () => {
+    if (!readerData) return;
+    const latestBook = (await FenrirDB.getBook(readerData.book.id)) || readerData.book;
+    setEditorBook(latestBook);
+    setEditorReturnTo('reader');
+    setScreen('editor');
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  }, [readerData]);
+
+  const handleOpenEditorForBookId = useCallback(
+    async (bookId: string) => {
+      const book = await FenrirDB.getBook(bookId);
+      if (!book) {
+        showToast('Kitap bulunamadı.', true);
+        return;
+      }
+      setDetailBook(book);
+      setEditorBook(book);
+      setEditorReturnTo('detail');
+      setScreen('editor');
+      window.scrollTo({ top: 0, behavior: 'instant' });
+    },
+    [showToast]
+  );
+
+  const handleBackFromEditor = useCallback(async () => {
+    const targetBookId = editorBook?.id;
+    const returnTo = editorReturnTo;
+    setEditorBook(null);
+
+    if (returnTo === 'reader' && targetBookId) {
+      await handleOpenReader(targetBookId);
+      setReaderRevision((prev) => prev + 1);
+      return;
+    }
+
+    if (targetBookId) {
+      const fresh = await FenrirDB.getBook(targetBookId);
+      if (fresh) {
+        setDetailBook(fresh);
+        setScreen('detail');
+        window.scrollTo({ top: 0, behavior: 'instant' });
+        await loadLibrary();
+        return;
+      }
+    }
+
+    setScreen('library');
+    await loadLibrary();
+  }, [editorBook?.id, editorReturnTo, handleOpenReader, loadLibrary]);
+
+  // History API Back Navigation layers for top-level tabs, screens, and global modals
+  useBackHistory('tab-scraper', screen === 'library' && mainTab === 'scraper', () => {
+    setMainTab('library');
+  });
+  useBackHistory('screen-detail', screen === 'detail' && Boolean(detailBook), () => {
+    void handleBackFromDetail();
+  });
+  useBackHistory('screen-editor', screen === 'editor' && Boolean(editorBook), () => {
+    void handleBackFromEditor();
+  });
+  useBackHistory('modal-settings', settingsModalOpen, () => {
+    setSettingsModalOpen(false);
+  });
+  useBackHistory('modal-backup', backupModalOpen, () => {
+    setBackupModalOpen(false);
+  });
+  useBackHistory('modal-confirm-delete', Boolean(deleteTarget), () => {
+    setDeleteTarget(null);
+  });
+  useBackHistory('modal-confirm-append', Boolean(appendPrompt), () => {
+    setAppendPrompt(null);
+  });
+  useBackHistory('modal-confirm-update', Boolean(updateCheckPrompt), () => {
+    setUpdateCheckPrompt(null);
+  });
+  useBackHistory('modal-access-pin', accessPinModalOpen, () => {
+    resolveAccessPinPrompt(false);
+  });
+  useBackHistory(
+    'modal-pronunciation',
+    pronunciationModalOpen && Boolean(ttsSnapshot.session),
+    () => {
+      setPronunciationModalOpen(false);
+    }
+  );
+
+  const activeTtsSession = ttsSnapshot.session;
+  const ttsMiniVisible =
+    ttsSnapshot.playerVisible && !ttsSnapshot.playerExpanded && Boolean(activeTtsSession);
+  const ttsBottomOffsetClass =
+    screen === 'reader'
+      ? 'bottom-[calc(64px+var(--safe-bottom))]'
+      : screen === 'detail'
+      ? 'bottom-[calc(70px+var(--safe-bottom))] md:bottom-[calc(16px+var(--safe-bottom))]'
+      : screen === 'editor'
+      ? 'bottom-[calc(72px+var(--safe-bottom))]'
+      : 'bottom-[calc(64px+var(--safe-bottom))] md:bottom-[calc(16px+var(--safe-bottom))]';
+
+  return (
+    <div className="min-h-dvh w-full max-w-full overflow-x-clip oblivion-backdrop text-[#E2E8F0]">
+      {screen === 'library' && mainTab === 'library' && (
+        <LibraryScreen
+          activeTab={mainTab}
+          onChangeTab={setMainTab}
+          books={books}
+          backgroundJob={backgroundJob}
+          backgroundJobs={backgroundJobs}
+          interruptedJobs={interruptedJobs}
+          translationJob={translationJob}
+          radarSnapshot={radarSnapshot}
+          autoTranslateOnImport={autoTranslateOnImport}
+          onChangeAutoTranslateOnImport={setAutoTranslateOnImport}
+          autoDownloadTranslatedEpubOnImport={autoDownloadTranslatedEpubOnImport}
+          onChangeAutoDownloadTranslatedEpubOnImport={setAutoDownloadTranslatedEpubOnImport}
+          importTranslationStyle={importTranslationStyle}
+          onChangeImportTranslationStyle={setImportTranslationStyle}
+          onCheckAllUpdates={() => void handleCheckAllUpdates()}
+          onDownloadBookUpdates={(book) => void handleDownloadBookUpdates(book)}
+          onOpenBookInReader={(id) => void handleOpenReader(id)}
+          onStopBackgroundDownload={stopBackgroundDownload}
+          onDismissBackgroundJob={dismissBackgroundJobBanner}
+          onStopDownloadJob={stopDownloadJobById}
+          onDismissDownloadJob={dismissBackgroundJobById}
+          onResumeInterruptedJob={handleResumeInterruptedJob}
+          onDismissInterruptedJob={handleDismissInterruptedJob}
+          onShowToast={showToast}
+          onPauseTranslation={pauseBookTranslation}
+          onResumeTranslation={handleResumeTranslation}
+          onDismissTranslation={dismissTranslationBanner}
+          onImportFiles={(files) => void handleImportFiles(files)}
+          onLoadSample={() => void handleLoadSample()}
+          onSelectBook={(id) => void handleSelectBook(id)}
+          onDeleteBook={(book) => setDeleteTarget(book)}
+          onChangeShelfStatus={(id, status) => void handleChangeShelfStatus(id, status)}
+          onOpenBackup={() => setBackupModalOpen(true)}
+          onOpenSettings={() => setSettingsModalOpen(true)}
+        />
+      )}
+
+      {screen === 'library' && mainTab === 'scraper' && (
+        <WebScraperScreen
+          activeTab={mainTab}
+          onChangeTab={setMainTab}
+          backgroundJob={backgroundJob}
+          backgroundJobs={backgroundJobs}
+          interruptedJobs={interruptedJobs}
+          translationJob={translationJob}
+          onStopBackgroundDownload={stopBackgroundDownload}
+          onDismissBackgroundJob={dismissBackgroundJobBanner}
+          onStopDownloadJob={stopDownloadJobById}
+          onDismissDownloadJob={dismissBackgroundJobById}
+          onResumeInterruptedJob={handleResumeInterruptedJob}
+          onDismissInterruptedJob={handleDismissInterruptedJob}
+          onStartBookTranslation={handleStartTranslation}
+          onPauseTranslation={pauseBookTranslation}
+          onResumeTranslation={handleResumeTranslation}
+          onDismissTranslation={dismissTranslationBanner}
+          onOpenBookInLibrary={(id) => {
+            setMainTab('library');
+            void handleOpenReader(id);
+          }}
+          onOpenBookEditor={(id) => {
+            setMainTab('library');
+            void handleOpenEditorForBookId(id);
+          }}
+          onLibraryRefresh={() => void loadLibrary()}
+          onShowToast={showToast}
+          sharedTarget={sharedTarget}
+        />
+      )}
+
+      {screen === 'library' && (
+        <MobileBottomTabBar
+          activeTab={mainTab}
+          onChangeTab={setMainTab}
+          isDownloading={backgroundJobs.some(
+            (j) => j.status === 'running' || j.status === 'queued'
+          )}
+        />
+      )}
+
+      {screen === 'detail' && detailBook && (
+        <BookDetailScreen
+          book={detailBook}
+          checkingUpdates={checkingUpdates}
+          recapAvailable={recapServerAvailable && recapSettingEnabled}
+          backgroundJob={backgroundJob}
+          backgroundJobs={backgroundJobs}
+          interruptedJobs={interruptedJobs}
+          translationJob={translationJob}
+          onStopBackgroundDownload={stopBackgroundDownload}
+          onDismissBackgroundJob={dismissBackgroundJobBanner}
+          onStopDownloadJob={stopDownloadJobById}
+          onDismissDownloadJob={dismissBackgroundJobById}
+          onResumeInterruptedJob={handleResumeInterruptedJob}
+          onDismissInterruptedJob={handleDismissInterruptedJob}
+          onRetryMissingChapters={handleRetryMissingChapters}
+          onStartTranslation={handleStartTranslation}
+          onPauseTranslation={pauseBookTranslation}
+          onResumeTranslation={handleResumeTranslation}
+          onBack={() => void handleBackFromDetail()}
+          onDelete={(book) => setDeleteTarget(book)}
+          onUpdateDetails={handleUpdateBookDetails}
+          onAppendFile={(file) => void handleAppendFile(file)}
+          onCheckNewChapters={() => void handleCheckForNewChapters()}
+          onDownloadPendingUpdates={() => void handleDownloadBookUpdates(detailBook)}
+          onScanAndRepairTranslations={() => handleScanAndRepairTranslations(detailBook.id)}
+          onOpenEditor={handleOpenEditorFromDetail}
+          onContinueReading={() => void handleOpenReader(detailBook.id)}
+          onJumpToReaderTarget={(target) => void handleOpenReader(detailBook.id, target)}
+          onProgressUpdated={(progress) => {
+            if (!progress) return;
+            setDetailBook((prev) =>
+              prev && prev.id === progress.bookId
+                ? {
+                    ...prev,
+                    currentChapterIndex: progress.chapterIndex,
+                    scrollProgress: progress.scrollPercent,
+                    lastParagraphIndex: progress.paragraphIndex,
+                    lastReadTime: progress.updatedAt,
+                    lastReadAt: progress.updatedAt
+                  }
+                : prev
+            );
+            setBooks((prev) =>
+              prev.map((b) =>
+                b.id === progress.bookId
+                  ? {
+                      ...b,
+                      currentChapterIndex: progress.chapterIndex,
+                      scrollProgress: progress.scrollPercent,
+                      lastParagraphIndex: progress.paragraphIndex,
+                      lastReadTime: progress.updatedAt,
+                      lastReadAt: progress.updatedAt
+                    }
+                  : b
+              )
+            );
+          }}
+          onRemoveHighlight={handleRemoveDetailHighlight}
+          onShowToast={showToast}
+        />
+      )}
+
+      {screen === 'editor' && editorBook && (
+        <BookEditorScreen
+          book={editorBook}
+          initialTab={editorReturnTo === 'reader' ? 'terms' : 'terms'}
+          isDownloadingBook={backgroundJobs.some(
+            (j) =>
+              j.bookId === editorBook.id &&
+              (j.status === 'running' || j.status === 'queued')
+          )}
+          onStopBackgroundDownload={() => {
+            const match = backgroundJobs.find(
+              (j) =>
+                j.bookId === editorBook.id &&
+                (j.status === 'running' || j.status === 'queued')
+            );
+            if (match) {
+              stopDownloadJobById(match.id);
+            } else {
+              stopBackgroundDownload();
+            }
+          }}
+          onBack={() => void handleBackFromEditor()}
+          onBookUpdated={(updated) => {
+            setEditorBook(updated);
+            if (detailBook?.id === updated.id) {
+              setDetailBook(updated);
+            }
+            if (
+              activeTtsSession &&
+              activeTtsSession.bookId === updated.id &&
+              updated.totalChapters <= activeTtsSession.chapterIndex
+            ) {
+              GlobalTts.stopIfBookMatches(updated.id);
+            }
+            void loadLibrary();
+          }}
+          onShowToast={showToast}
+        />
+      )}
+
+      {screen === 'reader' && readerData && (
+        <ReaderScreen
+          key={`${readerData.book.id}_${readerRevision}`}
+          book={readerData.book}
+          chaptersList={readerData.chaptersList}
+          initialTarget={readerData.initialTarget}
+          fontSize={fontSize}
+          onChangeFontSize={handleChangeFontSize}
+          onBackToLibrary={() => void handleBackFromReader()}
+          onOpenEditor={() => void handleOpenEditorFromReader()}
+          onBookReadChaptersChange={(nextRead) => {
+            setReaderData((prev) =>
+              prev ? { ...prev, book: { ...prev.book, readChapters: nextRead } } : prev
+            );
+          }}
+          onBookHighlightsChange={(nextHighlights) => {
+            setReaderData((prev) =>
+              prev ? { ...prev, book: { ...prev.book, highlights: nextHighlights } } : prev
+            );
+            setDetailBook((prev) =>
+              prev && prev.id === readerData.book.id
+                ? { ...prev, highlights: nextHighlights }
+                : prev
+            );
+          }}
+          onChaptersListUpdated={(nextChapters) => {
+            setReaderData((prev) =>
+              prev ? { ...prev, chaptersList: nextChapters } : prev
+            );
+          }}
+          onBarsHiddenChange={setReaderBarsHidden}
+          onThemeChange={setReaderIsOled}
+          onShowToast={showToast}
+        />
+      )}
+
+      {/* Delete Confirmation Modal */}
+      <ConfirmModal
+        open={Boolean(deleteTarget)}
+        title="Kitabı Sil"
+        description={
+          deleteTarget
+            ? `"${deleteTarget.title}" kütüphaneden kalıcı olarak silinsin mi?`
+            : ''
+        }
+        confirmLabel="Sil"
+        destructive
+        onConfirm={() => void handleConfirmDelete()}
+        onCancel={() => setDeleteTarget(null)}
+      />
+
+      {/* Append Chapters Choice Modal */}
+      <ConfirmModal
+        open={Boolean(appendPrompt)}
+        title="Yeni Bölümler Bulundu"
+        description={
+          appendPrompt
+            ? `Dosyada ${appendPrompt.chapters.length} bölüm bulundu (mevcut kitap: ${appendPrompt.book.totalChapters} bölüm).\n\nSadece mevcut bölüm sayısından sonraki ${appendPrompt.chapters.length - appendPrompt.book.totalChapters} yeni bölümü eklemek ister misiniz?`
+            : ''
+        }
+        confirmLabel="Sadece Yeni Bölümleri Ekle"
+        cancelLabel="Tümünü Sona Ekle"
+        onConfirm={() => {
+          if (!appendPrompt) return;
+          const { book, chapters, embeddedImages } = appendPrompt;
+          setAppendPrompt(null);
+          void executeAppendChapters(book.id, chapters.slice(book.totalChapters), embeddedImages);
+        }}
+        onCancel={() => {
+          if (!appendPrompt) return;
+          const { book, chapters, embeddedImages } = appendPrompt;
+          setAppendPrompt(null);
+          void executeAppendChapters(book.id, chapters, embeddedImages);
+        }}
+        onDismiss={() => setAppendPrompt(null)}
+      />
+
+      {/* New Chapters Update Confirmation Modal */}
+      <ConfirmModal
+        open={Boolean(updateCheckPrompt)}
+        title="Yeni Bölümler Bulundu"
+        description={
+          updateCheckPrompt
+            ? `"${updateCheckPrompt.book.title}" için ${updateCheckPrompt.newLinks.length} yeni bölüm bulundu.\n\nİlk yeni: ${updateCheckPrompt.newLinks[0]?.title || '-'}\nSon yeni: ${updateCheckPrompt.newLinks[updateCheckPrompt.newLinks.length - 1]?.title || '-'}${
+                updateCheckPrompt.book.termDictionary &&
+                updateCheckPrompt.book.termDictionary.length > 0
+                  ? `\n\nKayıtlı ${updateCheckPrompt.book.termDictionary.length} terim kuralı indirilen bölümlere otomatik uygulanacak ve okuma ilerlemeniz korunacaktır.`
+                  : '\n\nOkuma ilerlemeniz sıfırlanmadan kitabın sonuna eklenecektir.'
+              }`
+            : ''
+        }
+        confirmLabel="Yeni Bölümleri İndir ve Ekle"
+        onConfirm={() => void handleConfirmDownloadNewChapters()}
+        onCancel={() => setUpdateCheckPrompt(null)}
+      />
+
+      {/* Library Backup / Restore Modal */}
+      <LibraryBackupModal
+        open={backupModalOpen}
+        existingBooks={books}
+        onClose={() => setBackupModalOpen(false)}
+        onRestoreCompleted={async () => {
+          await loadLibrary();
+        }}
+        onShowToast={showToast}
+      />
+
+      {/* Settings Modal */}
+      <SettingsModal
+        open={settingsModalOpen}
+        fontSize={fontSize}
+        recapServerAvailable={recapServerAvailable}
+        translationJob={translationJob}
+        onResumeTranslation={handleResumeTranslation}
+        onChangeFontSize={handleChangeFontSize}
+        onRecapSettingChange={setRecapSettingEnabled}
+        onClose={() => setSettingsModalOpen(false)}
+      />
+
+      {/* Optional Server Access PIN Modal */}
+      <AccessPinModal
+        open={accessPinModalOpen}
+        onSuccess={() => {
+          resolveAccessPinPrompt(true);
+          void checkRecapAvailability().then((available) => {
+            setRecapServerAvailable(available);
+          });
+        }}
+        onCancel={() => resolveAccessPinPrompt(false)}
+      />
+
+      {/* Loading Overlay */}
+      {loadingMessage && (
+        <div
+          className="fixed inset-0 z-50 bg-[#09080E]/88 backdrop-blur-md flex flex-col items-center justify-center gap-4"
+          role="status"
+          aria-live="polite"
+        >
+          <div
+            className="w-11 h-11 rounded-full border-3 border-[#2A2442] border-t-[#A855F7] shadow-[0_0_16px_rgba(139,92,246,0.45)] animate-spin"
+            aria-hidden="true"
+          />
+          <p className="text-sm font-medium text-[#E2E8F0]">{loadingMessage}</p>
+        </div>
+      )}
+
+      {/* Bottom spacer when Global TTS Mini Player is docked outside ReaderScreen */}
+      {ttsMiniVisible && screen !== 'reader' && (
+        <div className="h-[78px]" aria-hidden="true" />
+      )}
+
+      {/* App-Wide Persistent TTS Mini & Expanded Player */}
+      {activeTtsSession && (
+        <TtsPlayerSheet
+          visible={ttsSnapshot.playerVisible}
+          expanded={ttsSnapshot.playerExpanded}
+          barsHidden={screen === 'reader' ? readerBarsHidden : false}
+          bottomOffsetClass={ttsBottomOffsetClass}
+          isOled={screen === 'reader' ? readerIsOled : false}
+          bookTitle={activeTtsSession.bookTitle}
+          chapterTitle={activeTtsSession.chapterTitle}
+          ttsStatus={activeTtsSession.status}
+          currentSentenceIndex={activeTtsSession.currentSentenceIndex}
+          totalSentences={activeTtsSession.sentences.length}
+          elapsedSec={ttsSnapshot.elapsedSec}
+          totalSec={ttsSnapshot.totalSec}
+          ttsRate={ttsSnapshot.rate}
+          ttsPitch={ttsSnapshot.pitch}
+          ttsVoiceURI={ttsSnapshot.voiceURI}
+          ttsVoices={ttsSnapshot.voices}
+          dialogueSeparation={ttsSnapshot.dialogueSeparation}
+          dialogueVoiceURI={ttsSnapshot.dialogueVoiceURI}
+          headphoneProtect={ttsSnapshot.headphoneProtect}
+          volumeNormalize={ttsSnapshot.volumeNormalize}
+          notificationPanelEnabled={ttsSnapshot.notificationPanelEnabled}
+          notificationApiSupported={ttsSnapshot.notificationApiSupported}
+          sleepTimerMode={ttsSnapshot.sleepTimerMode}
+          sleepRemainingSec={ttsSnapshot.sleepRemainingSec}
+          chapterEndSleepCheckEnabled={ttsSnapshot.chapterEndSleepCheckEnabled}
+          wakeCheckActive={ttsSnapshot.wakeCheckActive}
+          wakeCheckRemainingSec={ttsSnapshot.wakeCheckRemainingSec}
+          wakeCheckNextChapterTitle={ttsSnapshot.wakeCheckNextChapterTitle}
+          canPrevChapter={activeTtsSession.chapterIndex > 0}
+          canNextChapter={activeTtsSession.chapterIndex < activeTtsSession.totalChapters - 1}
+          canOpenActiveBook={
+            screen !== 'reader' || readerData?.book.id !== activeTtsSession.bookId
+          }
+          viewingBookTitle={
+            screen === 'reader' &&
+            readerData &&
+            readerData.book.id !== activeTtsSession.bookId
+              ? readerData.book.title
+              : null
+          }
+          onExpand={() => GlobalTts.setPlayerExpanded(true)}
+          onCollapse={() => GlobalTts.setPlayerExpanded(false)}
+          onCloseMini={() => GlobalTts.hideMiniPlayer()}
+          onTogglePlay={() => GlobalTts.togglePlay()}
+          onStop={() => GlobalTts.stop()}
+          onSeekToSentence={(idx) => GlobalTts.seekToSentence(idx)}
+          onSeekByWords={(deltaWords) => GlobalTts.seekByWords(deltaWords)}
+          onPrevChapter={() => void GlobalTts.goToChapterOffset(-1)}
+          onNextChapter={() => void GlobalTts.goToChapterOffset(1)}
+          onChangeRate={(rate) => GlobalTts.setRate(rate)}
+          onChangePitch={(pitch) => GlobalTts.setPitchProfile(pitch)}
+          onChangeVoice={(uri) => GlobalTts.setVoice(uri)}
+          onToggleDialogueSeparation={() => GlobalTts.toggleDialogueSeparation()}
+          onChangeDialogueVoice={(uri) => GlobalTts.setDialogueVoiceURI(uri)}
+          onToggleHeadphoneProtect={() => GlobalTts.toggleHeadphoneProtect()}
+          onToggleVolumeNormalize={() => GlobalTts.toggleVolumeNormalize()}
+          onToggleNotificationPanel={() => GlobalTts.toggleNotificationPanel()}
+          onChangeSleepTimer={(mode) => GlobalTts.setSleepTimerMode(mode)}
+          onToggleChapterEndSleepCheck={() => GlobalTts.toggleChapterEndSleepCheck()}
+          onConfirmWakeCheck={() => GlobalTts.confirmWakeCheckAndContinue()}
+          onCancelWakeCheck={() => GlobalTts.cancelWakeCheckAndStop()}
+          onOpenActiveBook={() => {
+            void handleOpenReader(activeTtsSession.bookId, {
+              chapterIndex: activeTtsSession.chapterIndex,
+              paragraphIndex: activeTtsSession.currentParagraphIndex
+            });
+          }}
+          onSwitchToViewingBook={
+            screen === 'reader' &&
+            readerData &&
+            readerData.book.id !== activeTtsSession.bookId
+              ? () => {
+                  const targetBook = readerData.book;
+                  const targetChapters = readerData.chaptersList;
+                  FenrirTTS.primePlayback();
+                  void FenrirDB.getBook(targetBook.id).then((freshBook) => {
+                    const effectiveBook = freshBook || targetBook;
+                    void GlobalTts.openOrStartBookChapter({
+                      book: effectiveBook,
+                      chaptersList: targetChapters,
+                      chapterIndex: effectiveBook.currentChapterIndex || 0,
+                      startParagraphIndex: effectiveBook.lastParagraphIndex ?? null,
+                      expandPlayer: true,
+                      autoPlay: true
+                    });
+                  });
+                }
+              : undefined
+          }
+          onOpenPronunciationRules={() => setPronunciationModalOpen(true)}
+        />
+      )}
+
+      {/* Global Pronunciation Rules Modal for Active TTS Session */}
+      {activeTtsSession && (
+        <PronunciationRulesModal
+          open={pronunciationModalOpen}
+          bookId={activeTtsSession.bookId}
+          bookTitle={activeTtsSession.bookTitle}
+          onClose={() => setPronunciationModalOpen(false)}
+          onShowToast={showToast}
+        />
+      )}
+
+      {/* Offline Mode Indicator */}
+      <OfflineIndicator />
+
+      {/* Toast */}
+      {toast && (
+        <div
+          role="alert"
+          aria-live="assertive"
+          className={`fixed left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl text-sm shadow-2xl border backdrop-blur-md max-w-[calc(100vw-32px)] text-center ${
+            ttsMiniVisible
+              ? screen === 'library' || screen === 'detail'
+                ? 'bottom-[calc(140px+var(--safe-bottom))] md:bottom-[calc(92px+var(--safe-bottom))]'
+                : 'bottom-[calc(140px+var(--safe-bottom))]'
+              : screen === 'library' || screen === 'detail'
+              ? 'bottom-[calc(74px+var(--safe-bottom))] md:bottom-[calc(24px+var(--safe-bottom))]'
+              : 'bottom-[calc(24px+var(--safe-bottom))]'
+          } ${
+            toast.isError
+              ? 'bg-[#2c121b]/95 border-red-500/70 text-red-100'
+              : 'bg-[#12101E]/95 border-[#2A2442] text-[#E2E8F0] shadow-[0_0_24px_rgba(139,92,246,0.22)]'
+          }`}
+        >
+          {toast.message}
+        </div>
+      )}
+    </div>
+  );
+}

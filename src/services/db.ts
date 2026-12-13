@@ -1,0 +1,3904 @@
+import type {
+  Book,
+  BookHighlight,
+  BookMissingDownloadSummary,
+  BookProgressHistoryRecord,
+  BookStorageBreakdown,
+  BookTermRule,
+  BookTranslationState,
+  ChapterBodyRecord,
+  ChapterContent,
+  ChapterMeta,
+  ChapterOriginalRecord,
+  ChapterTranslationStatus,
+  DownloadJobRecord,
+  EmbeddedImageAsset,
+  HighlightColor,
+  ImageRecord,
+  ProgressHistoryEntry,
+  ReadingProgressRecord,
+  ReadingShelfStatus,
+  StorageOverview,
+  TranslationStyleId
+} from '../types';
+import type { FileSystemDirectoryHandleLike } from '../utils/folderBackup';
+import { DEFAULT_TRANSLATION_STYLE, isValidTranslationStyle } from './translationStyles';
+
+const DB_NAME = 'FenrirReaderDB';
+const DB_VERSION = 5;
+
+const PROGRESS_MIRROR_PREFIX = 'oblivion_progress_';
+const PROGRESS_HISTORY_MIRROR_PREFIX = 'oblivion_progress_history_';
+const MAX_PROGRESS_HISTORY = 5;
+
+const inMemoryProgressCache = new Map<string, ReadingProgressRecord>();
+const inMemoryHistoryCache = new Map<string, ProgressHistoryEntry[]>();
+const progressChangeListeners = new Set<(bookId: string, progress: ReadingProgressRecord | null) => void>();
+
+export function subscribeReadingProgressChanges(
+  listener: (bookId: string, progress: ReadingProgressRecord | null) => void
+): () => void {
+  progressChangeListeners.add(listener);
+  return () => {
+    progressChangeListeners.delete(listener);
+  };
+}
+
+function notifyReadingProgressChanged(
+  bookId: string,
+  progress: ReadingProgressRecord | null
+): void {
+  progressChangeListeners.forEach((fn) => {
+    try {
+      fn(bookId, progress);
+    } catch {
+      // Ignore listener error
+    }
+  });
+}
+
+function clampScrollPercent(value: unknown): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 0;
+  return Number(Math.max(0, Math.min(1, num)).toFixed(4));
+}
+
+function normalizeNonNegInt(value: unknown): number {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0) return 0;
+  return Math.floor(num);
+}
+
+function normalizeReadingProgressRecord(
+  raw: Partial<ReadingProgressRecord> & { bookId: string }
+): ReadingProgressRecord {
+  const chapterIndex = normalizeNonNegInt(raw.chapterIndex);
+  return {
+    bookId: raw.bookId,
+    chapterIndex,
+    chapterId:
+      typeof raw.chapterId === 'string' && raw.chapterId.trim()
+        ? raw.chapterId.trim()
+        : `${raw.bookId}_${chapterIndex}`,
+    paragraphIndex: normalizeNonNegInt(raw.paragraphIndex),
+    scrollPercent: clampScrollPercent(raw.scrollPercent),
+    chapterTitle:
+      typeof raw.chapterTitle === 'string' && raw.chapterTitle.trim()
+        ? raw.chapterTitle.trim()
+        : `Bölüm ${chapterIndex + 1}`,
+    updatedAt:
+      typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) && raw.updatedAt > 0
+        ? raw.updatedAt
+        : Date.now()
+  };
+}
+
+function normalizeProgressHistoryEntries(
+  rawList: unknown,
+  bookId: string
+): ProgressHistoryEntry[] {
+  if (!Array.isArray(rawList)) return [];
+  const normalized: ProgressHistoryEntry[] = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const raw = item as Partial<ProgressHistoryEntry>;
+    const chapterIndex = normalizeNonNegInt(raw.chapterIndex);
+    const paragraphIndex = normalizeNonNegInt(raw.paragraphIndex);
+    const scrollPercent = clampScrollPercent(raw.scrollPercent);
+    const updatedAt =
+      typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) && raw.updatedAt > 0
+        ? raw.updatedAt
+        : Date.now();
+    const bookPercent =
+      typeof raw.bookPercent === 'number' && Number.isFinite(raw.bookPercent)
+        ? Math.max(0, Math.min(100, Math.round(raw.bookPercent)))
+        : 0;
+    normalized.push({
+      id:
+        typeof raw.id === 'string' && raw.id.trim()
+          ? raw.id.trim()
+          : `${bookId}_${chapterIndex}_${paragraphIndex}_${updatedAt}`,
+      bookId,
+      chapterIndex,
+      chapterId:
+        typeof raw.chapterId === 'string' && raw.chapterId.trim()
+          ? raw.chapterId.trim()
+          : `${bookId}_${chapterIndex}`,
+      chapterTitle:
+        typeof raw.chapterTitle === 'string' && raw.chapterTitle.trim()
+          ? raw.chapterTitle.trim()
+          : `Bölüm ${chapterIndex + 1}`,
+      paragraphIndex,
+      scrollPercent,
+      bookPercent,
+      updatedAt
+    });
+  }
+  normalized.sort((a, b) => b.updatedAt - a.updatedAt);
+  return dedupeHistoryEntries(normalized).slice(0, MAX_PROGRESS_HISTORY);
+}
+
+function isSameHistoryCheckpoint(a: ProgressHistoryEntry, b: ProgressHistoryEntry): boolean {
+  if (a.chapterIndex !== b.chapterIndex) return false;
+  const pDiff = Math.abs(a.paragraphIndex - b.paragraphIndex);
+  const sDiff = Math.abs(a.scrollPercent - b.scrollPercent);
+  return pDiff < 5 && sDiff < 0.08;
+}
+
+function dedupeHistoryEntries(sortedNewestFirst: ProgressHistoryEntry[]): ProgressHistoryEntry[] {
+  const result: ProgressHistoryEntry[] = [];
+  for (const candidate of sortedNewestFirst) {
+    if (result.some((kept) => isSameHistoryCheckpoint(kept, candidate))) {
+      continue;
+    }
+    result.push(candidate);
+    if (result.length >= MAX_PROGRESS_HISTORY) break;
+  }
+  return result;
+}
+
+function mergeProgressIntoHistory(
+  existingEntries: ProgressHistoryEntry[],
+  record: ReadingProgressRecord,
+  totalChapters: number
+): ProgressHistoryEntry[] {
+  const safeTotal = Math.max(1, totalChapters || 1);
+  const bookPercent = Math.min(
+    100,
+    Math.max(0, Math.round(((record.chapterIndex + record.scrollPercent) / safeTotal) * 100))
+  );
+  const nextEntry: ProgressHistoryEntry = {
+    id: `${record.bookId}_${record.chapterIndex}_${record.paragraphIndex}_${record.updatedAt}`,
+    bookId: record.bookId,
+    chapterIndex: record.chapterIndex,
+    chapterId: record.chapterId,
+    chapterTitle: record.chapterTitle,
+    paragraphIndex: record.paragraphIndex,
+    scrollPercent: record.scrollPercent,
+    bookPercent,
+    updatedAt: record.updatedAt
+  };
+
+  const filtered = existingEntries
+    .filter((entry) => !isSameHistoryCheckpoint(entry, nextEntry))
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+
+  return [nextEntry, ...filtered].slice(0, MAX_PROGRESS_HISTORY);
+}
+
+export function readReadingProgressMirror(bookId: string): ReadingProgressRecord | null {
+  if (!bookId || typeof window === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(`${PROGRESS_MIRROR_PREFIX}${bookId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ReadingProgressRecord>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return normalizeReadingProgressRecord({ ...parsed, bookId });
+  } catch {
+    return null;
+  }
+}
+
+function writeReadingProgressMirror(record: ReadingProgressRecord): void {
+  inMemoryProgressCache.set(record.bookId, record);
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(`${PROGRESS_MIRROR_PREFIX}${record.bookId}`, JSON.stringify(record));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function readProgressHistoryMirror(bookId: string): ProgressHistoryEntry[] {
+  if (!bookId || typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(`${PROGRESS_HISTORY_MIRROR_PREFIX}${bookId}`);
+    if (!raw) return inMemoryHistoryCache.get(bookId) || [];
+    const parsed = JSON.parse(raw) as unknown;
+    return normalizeProgressHistoryEntries(parsed, bookId);
+  } catch {
+    return inMemoryHistoryCache.get(bookId) || [];
+  }
+}
+
+function writeProgressHistoryMirror(bookId: string, entries: ProgressHistoryEntry[]): void {
+  const normalized = normalizeProgressHistoryEntries(entries, bookId);
+  inMemoryHistoryCache.set(bookId, normalized);
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(
+      `${PROGRESS_HISTORY_MIRROR_PREFIX}${bookId}`,
+      JSON.stringify(normalized)
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function clearReadingProgressMirrors(bookId: string): void {
+  inMemoryProgressCache.delete(bookId);
+  inMemoryHistoryCache.delete(bookId);
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.removeItem(`${PROGRESS_MIRROR_PREFIX}${bookId}`);
+    localStorage.removeItem(`${PROGRESS_HISTORY_MIRROR_PREFIX}${bookId}`);
+    localStorage.removeItem(`oblivion_tts_progress_${bookId}`);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function isZeroOverwriteAttempt(
+  existing: Pick<ReadingProgressRecord, 'chapterIndex'> | null | undefined,
+  nextChapterIndex: number,
+  nextScrollPercent: number
+): boolean {
+  if (!existing || existing.chapterIndex <= 0) return false;
+  const safeChapter = normalizeNonNegInt(nextChapterIndex);
+  const safeScroll = clampScrollPercent(nextScrollPercent);
+  return safeChapter === 0 && safeScroll <= 0.0001;
+}
+
+function pickAuthoritativeProgress(
+  idbRecord: ReadingProgressRecord | null | undefined,
+  mirrorRecord: ReadingProgressRecord | null | undefined
+): {
+  progress: ReadingProgressRecord | null;
+  needsIdbHeal: boolean;
+  needsMirrorSync: boolean;
+} {
+  if (mirrorRecord && !idbRecord) {
+    return { progress: mirrorRecord, needsIdbHeal: true, needsMirrorSync: false };
+  }
+  if (idbRecord && !mirrorRecord) {
+    return { progress: idbRecord, needsIdbHeal: false, needsMirrorSync: true };
+  }
+  if (!idbRecord && !mirrorRecord) {
+    return { progress: null, needsIdbHeal: false, needsMirrorSync: false };
+  }
+  if (!idbRecord || !mirrorRecord) {
+    return { progress: idbRecord || mirrorRecord || null, needsIdbHeal: false, needsMirrorSync: false };
+  }
+
+  // If IDB accidentally regressed to chapter 0 / scroll 0 while mirror holds > chapter 1 progress
+  if (
+    mirrorRecord.chapterIndex > 0 &&
+    idbRecord.chapterIndex === 0 &&
+    idbRecord.scrollPercent <= 0.0001 &&
+    mirrorRecord.updatedAt >= idbRecord.updatedAt - 5000
+  ) {
+    return { progress: mirrorRecord, needsIdbHeal: true, needsMirrorSync: false };
+  }
+
+  if (mirrorRecord.updatedAt > idbRecord.updatedAt) {
+    return { progress: mirrorRecord, needsIdbHeal: true, needsMirrorSync: false };
+  }
+  if (idbRecord.updatedAt > mirrorRecord.updatedAt) {
+    return { progress: idbRecord, needsIdbHeal: false, needsMirrorSync: true };
+  }
+  return { progress: idbRecord, needsIdbHeal: false, needsMirrorSync: false };
+}
+
+function hydrateBookWithProgress(
+  book: Book,
+  progress: ReadingProgressRecord | null | undefined
+): Book {
+  const normalized = normalizeBook(book);
+  if (!progress) return normalized;
+  const maxIdx = Math.max(0, (normalized.totalChapters || 1) - 1);
+  const safeIdx = Math.max(0, Math.min(maxIdx, progress.chapterIndex));
+  const nextReadTime = Math.max(normalized.lastReadTime || 0, progress.updatedAt || 0);
+  const nextReadAt = Math.max(
+    normalized.lastReadAt || normalized.lastReadTime || 0,
+    progress.updatedAt || 0
+  );
+  return {
+    ...normalized,
+    currentChapterIndex: safeIdx,
+    scrollProgress: progress.scrollPercent,
+    lastParagraphIndex: progress.paragraphIndex,
+    lastReadTime: nextReadTime || normalized.lastReadTime,
+    lastReadAt: nextReadAt || normalized.lastReadAt
+  };
+}
+
+let dbInstance: IDBDatabase | null = null;
+let dbOpenPromise: Promise<IDBDatabase> | null = null;
+
+function countWordsFromHtml(html: string): number {
+  if (!html) return 0;
+  const plain = html
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!plain) return 0;
+  return plain.split(' ').length;
+}
+
+function getUtf8ByteLength(text: string): number {
+  if (!text) return 0;
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(text).byteLength;
+  }
+  return text.length * 2;
+}
+
+const coverChangeListeners = new Set<(bookId: string) => void>();
+
+export function subscribeBookCoverChanges(listener: (bookId: string) => void): () => void {
+  coverChangeListeners.add(listener);
+  return () => {
+    coverChangeListeners.delete(listener);
+  };
+}
+
+function notifyBookCoverChanged(bookId: string): void {
+  coverChangeListeners.forEach((fn) => {
+    try {
+      fn(bookId);
+    } catch {
+      // Ignore listener error
+    }
+  });
+}
+
+async function blobToArrayBufferSafe(blob: Blob | null | undefined): Promise<ArrayBuffer | null> {
+  if (!blob || !(blob instanceof Blob) || blob.size <= 0) return null;
+  try {
+    if (typeof blob.arrayBuffer === 'function') {
+      const buf = await blob.arrayBuffer();
+      return buf && buf.byteLength > 0 ? buf : null;
+    }
+  } catch {
+    return null;
+  }
+  if (typeof FileReader !== 'undefined') {
+    try {
+      return await new Promise<ArrayBuffer | null>((resolve) => {
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          resolve(reader.result instanceof ArrayBuffer && reader.result.byteLength > 0 ? reader.result : null);
+        };
+        reader.onerror = () => resolve(null);
+        reader.readAsArrayBuffer(blob);
+      });
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function dataUrlToBlob(
+  dataUrl: string
+): { blob: Blob; bytes: ArrayBuffer; mimeType: string } | null {
+  if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:')) return null;
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx === -1) return null;
+  const meta = dataUrl.slice(5, commaIdx);
+  const dataPart = dataUrl.slice(commaIdx + 1);
+  const rawMime = (meta.split(';')[0] || 'image/jpeg').toLowerCase().trim();
+  const mimeType = rawMime === 'image/x-png'
+    ? 'image/png'
+    : rawMime === 'image/pjpeg'
+    ? 'image/jpeg'
+    : rawMime || 'image/jpeg';
+  const isBase64 = meta.toLowerCase().includes(';base64');
+
+  try {
+    if (isBase64) {
+      const cleanedBase64 = dataPart.replace(/\s+/g, '');
+      const binary = atob(cleanedBase64);
+      const len = binary.length;
+      if (len === 0) return null;
+      const bytes = new Uint8Array(len);
+      for (let i = 0; i < len; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      const buffer = bytes.buffer;
+      return { blob: new Blob([buffer], { type: mimeType }), bytes: buffer, mimeType };
+    }
+    const decoded = decodeURIComponent(dataPart);
+    const bytes = new TextEncoder().encode(decoded);
+    if (bytes.byteLength === 0) return null;
+    const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    return { blob: new Blob([buffer], { type: mimeType }), bytes: buffer, mimeType };
+  } catch {
+    return null;
+  }
+}
+
+export async function blobToDataUrl(blob: Blob): Promise<string> {
+  if (typeof FileReader !== 'undefined') {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        if (typeof reader.result === 'string') {
+          resolve(reader.result);
+        } else {
+          reject(new Error('Görsel okunamadı.'));
+        }
+      };
+      reader.onerror = () => reject(reader.error || new Error('Görsel okunamadı.'));
+      reader.readAsDataURL(blob);
+    });
+  }
+  const buffer = await blob.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return `data:${blob.type || 'image/jpeg'};base64,${btoa(binary)}`;
+}
+
+function extractEmbeddedImagesFromHtml(
+  bookId: string,
+  html: string,
+  startingSeq = 0
+): { html: string; images: EmbeddedImageAsset[] } {
+  if (!html || !html.includes('data:image/')) {
+    return { html, images: [] };
+  }
+
+  const images: EmbeddedImageAsset[] = [];
+  const dataUrlToId = new Map<string, string>();
+  let seq = startingSeq;
+
+  const updatedHtml = html.replace(
+    /(\b(?:src|href|xlink:href)\s*=\s*)(["'])(data:image\/[^"']+)\2/gi,
+    (_full, prefix: string, quote: string, dataUrl: string) => {
+      let imgId = dataUrlToId.get(dataUrl);
+      if (!imgId) {
+        const converted = dataUrlToBlob(dataUrl);
+        if (!converted) return `${prefix}${quote}${dataUrl}${quote}`;
+        imgId = `${bookId}_img_${Date.now().toString(36)}_${seq++}`;
+        dataUrlToId.set(dataUrl, imgId);
+        images.push({
+          id: imgId,
+          blob: converted.blob,
+          bytes: converted.bytes,
+          mimeType: converted.mimeType
+        });
+      }
+      return `${prefix}${quote}oblivion-img://${imgId}${quote}`;
+    }
+  );
+
+  return { html: updatedHtml, images };
+}
+
+function normalizeRating(value: unknown): number {
+  const num = Number(value);
+  if (Number.isNaN(num)) return 0;
+  return Math.max(0, Math.min(5, num));
+}
+
+function normalizeReadChapters(value: unknown, totalChapters?: number): number[] {
+  if (!Array.isArray(value)) return [];
+  const max = typeof totalChapters === 'number' && totalChapters > 0 ? totalChapters : Infinity;
+  const set = new Set<number>();
+  for (const item of value) {
+    const idx = Number(item);
+    if (Number.isInteger(idx) && idx >= 0 && idx < max) {
+      set.add(idx);
+    }
+  }
+  return Array.from(set).sort((a, b) => a - b);
+}
+
+function normalizeTermDictionary(value: unknown): BookTermRule[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter(
+      (item): item is BookTermRule =>
+        Boolean(
+          item &&
+            typeof item === 'object' &&
+            typeof (item as BookTermRule).find === 'string' &&
+            (item as BookTermRule).find.length > 0 &&
+            typeof (item as BookTermRule).replaceWith === 'string'
+        )
+    )
+    .map((item, idx) => ({
+      id: typeof item.id === 'string' && item.id ? item.id : `term_${idx}_${Date.now()}`,
+      find: item.find,
+      replaceWith: item.replaceWith,
+      caseSensitive: Boolean(item.caseSensitive),
+      wholeWord: item.wholeWord !== false,
+      createdAt: typeof item.createdAt === 'number' ? item.createdAt : undefined
+    }));
+}
+
+const VALID_HIGHLIGHT_COLORS = new Set<HighlightColor>([
+  'purple',
+  'amber',
+  'crimson',
+  'emerald'
+]);
+
+function normalizeHighlights(value: unknown, totalChapters?: number): BookHighlight[] {
+  if (!Array.isArray(value)) return [];
+  const maxChapter = typeof totalChapters === 'number' && totalChapters > 0 ? totalChapters : Infinity;
+  const seen = new Map<string, BookHighlight>();
+
+  for (let i = 0; i < value.length; i++) {
+    const item = value[i] as Partial<BookHighlight> | null | undefined;
+    if (!item || typeof item !== 'object') continue;
+    const chapterIndex = Number(item.chapterIndex);
+    const paragraphIndex = Number(item.paragraphIndex);
+    if (
+      !Number.isInteger(chapterIndex) ||
+      chapterIndex < 0 ||
+      chapterIndex >= maxChapter ||
+      !Number.isInteger(paragraphIndex) ||
+      paragraphIndex < 0
+    ) {
+      continue;
+    }
+
+    const color: HighlightColor = VALID_HIGHLIGHT_COLORS.has(item.color as HighlightColor)
+      ? (item.color as HighlightColor)
+      : 'purple';
+    const key = `${chapterIndex}:${paragraphIndex}`;
+    const excerpt = typeof item.excerpt === 'string' ? item.excerpt.trim().slice(0, 320) : '';
+    if (!excerpt) continue;
+
+    seen.set(key, {
+      id: typeof item.id === 'string' && item.id ? item.id : `hl_${chapterIndex}_${paragraphIndex}`,
+      chapterIndex,
+      chapterTitle:
+        typeof item.chapterTitle === 'string' && item.chapterTitle.trim()
+          ? item.chapterTitle.trim()
+          : `Bölüm ${chapterIndex + 1}`,
+      paragraphIndex,
+      excerpt,
+      color,
+      note: typeof item.note === 'string' && item.note.trim() ? item.note.trim().slice(0, 240) : undefined,
+      createdAt: typeof item.createdAt === 'number' ? item.createdAt : Date.now()
+    });
+  }
+
+  return Array.from(seen.values()).sort((a, b) => {
+    if (a.chapterIndex !== b.chapterIndex) return a.chapterIndex - b.chapterIndex;
+    return a.paragraphIndex - b.paragraphIndex;
+  });
+}
+
+const VALID_SHELF_STATUSES = new Set<ReadingShelfStatus>([
+  'reading',
+  'awaiting_update',
+  'completed'
+]);
+
+function normalizeShelfStatus(
+  value: unknown,
+  readChapters: number[],
+  totalChapters?: number
+): ReadingShelfStatus {
+  if (VALID_SHELF_STATUSES.has(value as ReadingShelfStatus)) {
+    return value as ReadingShelfStatus;
+  }
+  if (
+    typeof totalChapters === 'number' &&
+    totalChapters > 0 &&
+    readChapters.length >= totalChapters
+  ) {
+    return 'completed';
+  }
+  return 'reading';
+}
+
+function normalizeTranslationState(value: unknown): BookTranslationState | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const raw = value as Partial<BookTranslationState>;
+  const validStatus =
+    raw.status === 'idle' ||
+    raw.status === 'translating' ||
+    raw.status === 'paused' ||
+    raw.status === 'completed'
+      ? raw.status
+      : 'idle';
+  return {
+    status: validStatus,
+    pauseReason:
+      raw.pauseReason === 'manual' ||
+      raw.pauseReason === 'offline' ||
+      raw.pauseReason === 'rate_limit' ||
+      raw.pauseReason === 'error'
+        ? raw.pauseReason
+        : undefined,
+    lastError: typeof raw.lastError === 'string' ? raw.lastError : undefined,
+    updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : undefined
+  };
+}
+
+function normalizeBook(book: Book): Book {
+  let normalizedSourceUrl =
+    typeof book.sourceUrl === 'string' && book.sourceUrl.trim()
+      ? book.sourceUrl.trim()
+      : null;
+
+  if (book.sourceUrl === undefined && typeof book.notes === 'string') {
+    const legacyMatch = book.notes.match(/^Kaynak:\s*(https?:\/\/\S+)/i);
+    if (legacyMatch?.[1]) {
+      normalizedSourceUrl = legacyMatch[1].trim();
+    }
+  }
+
+  const normalizedLastChapterUrl =
+    typeof book.lastScrapedChapterUrl === 'string' && book.lastScrapedChapterUrl.trim()
+      ? book.lastScrapedChapterUrl.trim()
+      : null;
+
+  const normalizedRead = normalizeReadChapters(book.readChapters, book.totalChapters);
+
+  const rawExternalCover =
+    typeof book.cover === 'string' && !book.cover.startsWith('data:')
+      ? book.cover
+      : typeof book.coverImage === 'string' && !book.coverImage.startsWith('data:')
+      ? book.coverImage
+      : null;
+
+  const normalized: Book = {
+    ...book,
+    cover: rawExternalCover,
+    coverImageId: typeof book.coverImageId === 'string' && book.coverImageId ? book.coverImageId : null,
+    rating: normalizeRating(book.rating),
+    notes: typeof book.notes === 'string' ? book.notes : '',
+    readChapters: normalizedRead,
+    sourceUrl: normalizedSourceUrl,
+    lastScrapedChapterUrl: normalizedLastChapterUrl,
+    pendingNewCount:
+      typeof book.pendingNewCount === 'number' && book.pendingNewCount > 0
+        ? Math.floor(book.pendingNewCount)
+        : 0,
+    lastUpdateCheckAt:
+      typeof book.lastUpdateCheckAt === 'number' ? book.lastUpdateCheckAt : undefined,
+    autoTranslateNewChapters: Boolean(book.autoTranslateNewChapters),
+    autoDownloadTranslatedEpub: Boolean(book.autoDownloadTranslatedEpub),
+    termDictionary: normalizeTermDictionary(book.termDictionary),
+    highlights: normalizeHighlights(book.highlights, book.totalChapters),
+    shelfStatus: normalizeShelfStatus(book.shelfStatus, normalizedRead, book.totalChapters),
+    lastReadAt: typeof book.lastReadAt === 'number' ? book.lastReadAt : book.lastReadTime,
+    metadataTranslated: Boolean(book.metadataTranslated),
+    translationStyle: isValidTranslationStyle(book.translationStyle)
+      ? book.translationStyle
+      : DEFAULT_TRANSLATION_STYLE,
+    translationState: normalizeTranslationState(book.translationState)
+  };
+
+  delete normalized.coverImage;
+  return normalized;
+}
+
+function normalizeChapterMetaRecord(raw: Partial<ChapterMeta> & { id?: string; bookId?: string }): ChapterMeta {
+  const status: ChapterTranslationStatus =
+    raw.status === 'translated' || raw.translationStatus === 'translated' || raw.isTranslated
+      ? 'translated'
+      : raw.status === 'faulty' || raw.translationStatus === 'faulty'
+      ? 'faulty'
+      : 'pending';
+
+  return {
+    id: raw.id,
+    bookId: raw.bookId,
+    index: typeof raw.index === 'number' ? raw.index : 0,
+    title: typeof raw.title === 'string' && raw.title ? raw.title : `Bölüm ${(raw.index ?? 0) + 1}`,
+    status,
+    translationStatus: status,
+    wordCount: typeof raw.wordCount === 'number' ? raw.wordCount : 0,
+    isTranslated: status === 'translated',
+    hasOriginal: Boolean(raw.hasOriginal),
+    translatedAt: typeof raw.translatedAt === 'number' ? raw.translatedAt : undefined,
+    translationRepairAttempts:
+      typeof raw.translationRepairAttempts === 'number' ? raw.translationRepairAttempts : 0,
+    translationIssueReason:
+      typeof raw.translationIssueReason === 'string' ? raw.translationIssueReason : undefined,
+    originalWordCount:
+      typeof raw.originalWordCount === 'number' ? raw.originalWordCount : undefined
+  };
+}
+
+function openDB(): Promise<IDBDatabase> {
+  if (dbInstance) return Promise.resolve(dbInstance);
+  if (dbOpenPromise) return dbOpenPromise;
+
+  dbOpenPromise = new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      dbOpenPromise = null;
+      reject(new Error('Bu tarayıcı IndexedDB desteklemiyor.'));
+      return;
+    }
+
+    const request = indexedDB.open(DB_NAME, DB_VERSION);
+
+    request.onupgradeneeded = (event) => {
+      const req = event.target as IDBOpenDBRequest;
+      const db = req.result;
+      const tx = req.transaction;
+
+      if (!db.objectStoreNames.contains('books')) {
+        const bookStore = db.createObjectStore('books', { keyPath: 'id' });
+        bookStore.createIndex('createdAt', 'createdAt', { unique: false });
+        bookStore.createIndex('lastReadTime', 'lastReadTime', { unique: false });
+      }
+
+      if (!db.objectStoreNames.contains('chapterMeta')) {
+        const metaStore = db.createObjectStore('chapterMeta', { keyPath: 'id' });
+        metaStore.createIndex('bookId', 'bookId', { unique: false });
+        metaStore.createIndex('book_index', ['bookId', 'index'], { unique: true });
+      }
+
+      if (!db.objectStoreNames.contains('chapterBodies')) {
+        const bodyStore = db.createObjectStore('chapterBodies', { keyPath: 'id' });
+        bodyStore.createIndex('bookId', 'bookId', { unique: false });
+      }
+
+      if (!db.objectStoreNames.contains('chapterOriginals')) {
+        const origStore = db.createObjectStore('chapterOriginals', { keyPath: 'id' });
+        origStore.createIndex('bookId', 'bookId', { unique: false });
+      }
+
+      if (!db.objectStoreNames.contains('images')) {
+        const imgStore = db.createObjectStore('images', { keyPath: 'id' });
+        imgStore.createIndex('bookId', 'bookId', { unique: false });
+      }
+
+      if (!db.objectStoreNames.contains('backupTargets')) {
+        db.createObjectStore('backupTargets', { keyPath: 'id' });
+      }
+
+      if (!db.objectStoreNames.contains('jobs')) {
+        const jobsStore = db.createObjectStore('jobs', { keyPath: 'id' });
+        jobsStore.createIndex('bookId', 'bookId', { unique: false });
+        jobsStore.createIndex('host', 'host', { unique: false });
+        jobsStore.createIndex('status', 'status', { unique: false });
+        jobsStore.createIndex('updatedAt', 'updatedAt', { unique: false });
+      }
+
+      if (!db.objectStoreNames.contains('readingProgress')) {
+        db.createObjectStore('readingProgress', { keyPath: 'bookId' });
+      }
+
+      if (!db.objectStoreNames.contains('progressHistory')) {
+        db.createObjectStore('progressHistory', { keyPath: 'bookId' });
+      }
+
+      if (tx && event.oldVersion > 0 && event.oldVersion < 5) {
+        const bookStore = tx.objectStore('books');
+        const progressStore = tx.objectStore('readingProgress');
+        const historyStore = tx.objectStore('progressHistory');
+        const migrateReq = bookStore.openCursor();
+        migrateReq.onsuccess = (ev) => {
+          const cursor = (ev.target as IDBRequest<IDBCursorWithValue | null>).result;
+          if (!cursor) return;
+          const b = cursor.value as Book;
+          if (b && b.id) {
+            const mirror = readReadingProgressMirror(b.id);
+            const hasBookProgress =
+              (b.currentChapterIndex || 0) > 0 ||
+              (b.scrollProgress || 0) > 0 ||
+              (b.lastParagraphIndex || 0) > 0;
+            const migratedRecord =
+              mirror ||
+              (hasBookProgress
+                ? normalizeReadingProgressRecord({
+                    bookId: b.id,
+                    chapterIndex: b.currentChapterIndex || 0,
+                    chapterId: `${b.id}_${Math.max(0, b.currentChapterIndex || 0)}`,
+                    paragraphIndex: b.lastParagraphIndex || 0,
+                    scrollPercent: b.scrollProgress || 0,
+                    chapterTitle: `Bölüm ${(b.currentChapterIndex || 0) + 1}`,
+                    updatedAt: b.lastReadAt || b.lastReadTime || b.createdAt || Date.now()
+                  })
+                : null);
+
+            if (migratedRecord) {
+              const checkReq = progressStore.get(b.id);
+              checkReq.onsuccess = () => {
+                if (!checkReq.result) {
+                  progressStore.put(migratedRecord);
+                }
+              };
+              if (!mirror) {
+                writeReadingProgressMirror(migratedRecord);
+              }
+              const initialHist = mergeProgressIntoHistory(
+                readProgressHistoryMirror(b.id),
+                migratedRecord,
+                b.totalChapters || 1
+              );
+              const histCheckReq = historyStore.get(b.id);
+              histCheckReq.onsuccess = () => {
+                if (!histCheckReq.result) {
+                  historyStore.put({
+                    bookId: b.id,
+                    entries: initialHist,
+                    updatedAt: migratedRecord.updatedAt
+                  } satisfies BookProgressHistoryRecord);
+                }
+              };
+            }
+          }
+          cursor.continue();
+        };
+      }
+
+      if (tx && event.oldVersion > 0 && event.oldVersion < 2) {
+        const bookStore = tx.objectStore('books');
+        const metaStore = tx.objectStore('chapterMeta');
+        const bodyStore = tx.objectStore('chapterBodies');
+        const imgStore = tx.objectStore('images');
+
+        // 1. Deduplicate Book covers (cover / coverImage Base64 -> Blob in images store)
+        const bookCursorReq = bookStore.openCursor();
+        bookCursorReq.onsuccess = (ev) => {
+          const cursor = (ev.target as IDBRequest<IDBCursorWithValue | null>).result;
+          if (!cursor) return;
+
+          const rawBook = cursor.value as Book & { coverImage?: string | null };
+          const rawCover = rawBook.coverImage || rawBook.cover || null;
+          const nextBook: Record<string, unknown> = { ...rawBook };
+          delete nextBook.coverImage;
+
+          if (typeof rawCover === 'string' && rawCover.startsWith('data:')) {
+            const converted = dataUrlToBlob(rawCover);
+            if (converted) {
+              const coverId = `cover_${rawBook.id}`;
+              imgStore.put({
+                id: coverId,
+                bookId: rawBook.id,
+                kind: 'cover',
+                blob: converted.blob,
+                mimeType: converted.mimeType,
+                createdAt: rawBook.createdAt || Date.now()
+              } satisfies ImageRecord);
+              nextBook.coverImageId = coverId;
+              nextBook.cover = null;
+            } else {
+              nextBook.coverImageId = null;
+              nextBook.cover = null;
+            }
+          } else if (
+            typeof rawCover === 'string' &&
+            (rawCover.startsWith('http://') || rawCover.startsWith('https://'))
+          ) {
+            nextBook.cover = rawCover;
+            nextBook.coverImageId = rawBook.coverImageId || null;
+          } else {
+            nextBook.cover = null;
+            nextBook.coverImageId = rawBook.coverImageId || null;
+          }
+
+          cursor.update(nextBook);
+          cursor.continue();
+        };
+
+        // 2. Split legacy chapters -> chapterMeta + chapterBodies (+ extract inline data:image/)
+        if (db.objectStoreNames.contains('chapters')) {
+          const oldChapterStore = tx.objectStore('chapters');
+          const chCursorReq = oldChapterStore.openCursor();
+          let migratedImgSeq = 0;
+
+          chCursorReq.onsuccess = (ev) => {
+            const cursor = (ev.target as IDBRequest<IDBCursorWithValue | null>).result;
+            if (cursor) {
+              const old = cursor.value as ChapterContent & { status?: ChapterTranslationStatus };
+              const chId = old.id || `${old.bookId}_${old.index}`;
+              const rawHtml = typeof old.content === 'string' ? old.content : '';
+              const extracted = extractEmbeddedImagesFromHtml(old.bookId, rawHtml, migratedImgSeq);
+              migratedImgSeq += extracted.images.length;
+
+              for (const asset of extracted.images) {
+                imgStore.put({
+                  id: asset.id,
+                  bookId: old.bookId,
+                  kind: 'epub_image',
+                  blob: asset.blob,
+                  mimeType: asset.mimeType,
+                  createdAt: Date.now()
+                } satisfies ImageRecord);
+              }
+
+              const status: ChapterTranslationStatus =
+                old.translationStatus === 'translated' || old.status === 'translated'
+                  ? 'translated'
+                  : old.translationStatus === 'faulty' || old.status === 'faulty'
+                  ? 'faulty'
+                  : 'pending';
+
+              metaStore.put({
+                id: chId,
+                bookId: old.bookId,
+                index: old.index,
+                title: old.title || `Bölüm ${old.index + 1}`,
+                status,
+                translationStatus: status,
+                wordCount: countWordsFromHtml(extracted.html),
+                isTranslated: status === 'translated',
+                hasOriginal: false,
+                translatedAt: old.translatedAt,
+                translationRepairAttempts:
+                  typeof old.translationRepairAttempts === 'number'
+                    ? old.translationRepairAttempts
+                    : 0,
+                translationIssueReason: old.translationIssueReason,
+                originalWordCount: old.originalWordCount
+              } satisfies ChapterMeta);
+
+              bodyStore.put({
+                id: chId,
+                bookId: old.bookId,
+                content: extracted.html
+              } satisfies ChapterBodyRecord);
+
+              cursor.continue();
+            } else {
+              db.deleteObjectStore('chapters');
+            }
+          };
+        }
+      }
+    };
+
+    request.onsuccess = (event) => {
+      dbInstance = (event.target as IDBOpenDBRequest).result;
+      dbInstance.onversionchange = () => {
+        dbInstance?.close();
+        dbInstance = null;
+      };
+      dbInstance.onclose = () => {
+        dbInstance = null;
+      };
+      dbOpenPromise = null;
+      resolve(dbInstance);
+    };
+
+    request.onerror = (event) => {
+      dbOpenPromise = null;
+      reject((event.target as IDBOpenDBRequest).error);
+    };
+  });
+
+  return dbOpenPromise;
+}
+
+function isRetryableDbConnectionError(err: unknown): boolean {
+  if (!err) return false;
+  const name = err instanceof Error ? err.name : '';
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    name === 'InvalidStateError' ||
+    name === 'TransactionInactiveError' ||
+    /closing|closed|database connection|backing store/i.test(msg)
+  );
+}
+
+async function runWithDbRetry<T>(operation: (db: IDBDatabase) => Promise<T>): Promise<T> {
+  try {
+    const db = await openDB();
+    return await operation(db);
+  } catch (err) {
+    if (!isRetryableDbConnectionError(err)) {
+      throw err;
+    }
+    if (dbInstance) {
+      try {
+        dbInstance.close();
+      } catch {
+        // Ignore close errors
+      }
+      dbInstance = null;
+    }
+    dbOpenPromise = null;
+    const freshDb = await openDB();
+    return operation(freshDb);
+  }
+}
+
+export function __resetDbConnectionForTests(): void {
+  if (dbInstance) {
+    dbInstance.close();
+    dbInstance = null;
+  }
+  dbOpenPromise = null;
+}
+
+async function prepareCoverForStorage(
+  book: Book,
+  explicitCoverBlob?: Blob | null
+): Promise<{
+  coverUrl: string | null;
+  coverImageId: string | null;
+  coverRecord: ImageRecord | null;
+}> {
+  const now = Date.now();
+  if (explicitCoverBlob) {
+    const bytes = await blobToArrayBufferSafe(explicitCoverBlob);
+    if (bytes) {
+      const coverId = `cover_${book.id}`;
+      return {
+        coverUrl: null,
+        coverImageId: coverId,
+        coverRecord: {
+          id: coverId,
+          bookId: book.id,
+          kind: 'cover',
+          bytes,
+          mimeType: explicitCoverBlob.type || 'image/jpeg',
+          createdAt: now
+        }
+      };
+    }
+  }
+
+  const rawCover = book.coverImage ?? book.cover ?? null;
+  if (typeof rawCover === 'string' && rawCover.startsWith('data:')) {
+    const converted = dataUrlToBlob(rawCover);
+    if (converted) {
+      const coverId = `cover_${book.id}`;
+      return {
+        coverUrl: null,
+        coverImageId: coverId,
+        coverRecord: {
+          id: coverId,
+          bookId: book.id,
+          kind: 'cover',
+          bytes: converted.bytes,
+          mimeType: converted.mimeType,
+          createdAt: now
+        }
+      };
+    }
+  }
+
+  if (
+    typeof rawCover === 'string' &&
+    (rawCover.startsWith('http://') || rawCover.startsWith('https://'))
+  ) {
+    return {
+      coverUrl: rawCover,
+      coverImageId: null,
+      coverRecord: null
+    };
+  }
+
+  return {
+    coverUrl: null,
+    coverImageId: book.coverImageId || null,
+    coverRecord: null
+  };
+}
+
+async function prepareEmbeddedImagesWithBytes(
+  assets?: EmbeddedImageAsset[]
+): Promise<Array<{ id: string; bytes: ArrayBuffer; mimeType: string }>> {
+  if (!Array.isArray(assets) || assets.length === 0) return [];
+  const prepared: Array<{ id: string; bytes: ArrayBuffer; mimeType: string }> = [];
+  for (const asset of assets) {
+    if (!asset?.id) continue;
+    const bytes =
+      asset.bytes && asset.bytes.byteLength > 0
+        ? asset.bytes
+        : await blobToArrayBufferSafe(asset.blob);
+    if (bytes && bytes.byteLength > 0) {
+      prepared.push({
+        id: asset.id,
+        bytes,
+        mimeType: asset.mimeType || asset.blob?.type || 'image/jpeg'
+      });
+    }
+  }
+  return prepared;
+}
+
+export async function saveBook(
+  book: Book,
+  chapters: Array<{ index: number; title: string; content: string }>,
+  options?: {
+    coverBlob?: Blob | null;
+    embeddedImages?: EmbeddedImageAsset[];
+  }
+): Promise<string> {
+  if (!book || !book.id) {
+    throw new Error('Geçersiz kitap verisi.');
+  }
+  if (!Array.isArray(chapters) || chapters.length === 0) {
+    throw new Error('Kaydedilecek bölüm bulunamadı.');
+  }
+
+  const [coverResolved, preparedEmbedded] = await Promise.all([
+    prepareCoverForStorage(book, options?.coverBlob),
+    prepareEmbeddedImagesWithBytes(options?.embeddedImages)
+  ]);
+
+  const normalizedBook = normalizeBook({
+    ...book,
+    cover: coverResolved.coverUrl,
+    coverImage: undefined,
+    coverImageId: coverResolved.coverImageId
+  });
+
+  const now = Date.now();
+
+  const savedId = await runWithDbRetry(
+    (db) =>
+      new Promise<string>((resolve, reject) => {
+        const tx = db.transaction(
+          ['books', 'chapterMeta', 'chapterBodies', 'images'],
+          'readwrite'
+        );
+        const bookStore = tx.objectStore('books');
+        const metaStore = tx.objectStore('chapterMeta');
+        const bodyStore = tx.objectStore('chapterBodies');
+        const imgStore = tx.objectStore('images');
+
+        bookStore.put(normalizedBook);
+
+        if (coverResolved.coverRecord) {
+          imgStore.put(coverResolved.coverRecord);
+        }
+
+        for (const asset of preparedEmbedded) {
+          imgStore.put({
+            id: asset.id,
+            bookId: normalizedBook.id,
+            kind: 'epub_image',
+            bytes: asset.bytes,
+            mimeType: asset.mimeType,
+            createdAt: now
+          } satisfies ImageRecord);
+        }
+
+        let inlineImgSeq = 0;
+        chapters.forEach((ch) => {
+          const chId = `${normalizedBook.id}_${ch.index}`;
+          const extracted = extractEmbeddedImagesFromHtml(
+            normalizedBook.id,
+            ch.content || '',
+            inlineImgSeq
+          );
+          inlineImgSeq += extracted.images.length;
+
+          for (const asset of extracted.images) {
+            imgStore.put({
+              id: asset.id,
+              bookId: normalizedBook.id,
+              kind: 'epub_image',
+              bytes: asset.bytes,
+              blob: asset.bytes ? undefined : asset.blob,
+              mimeType: asset.mimeType,
+              createdAt: now
+            } satisfies ImageRecord);
+          }
+
+          metaStore.put({
+            id: chId,
+            bookId: normalizedBook.id,
+            index: ch.index,
+            title: ch.title || `Bölüm ${ch.index + 1}`,
+            status: 'pending',
+            translationStatus: 'pending',
+            wordCount: countWordsFromHtml(extracted.html),
+            isTranslated: false,
+            hasOriginal: false,
+            translationRepairAttempts: 0
+          } satisfies ChapterMeta);
+
+          bodyStore.put({
+            id: chId,
+            bookId: normalizedBook.id,
+            content: extracted.html
+          } satisfies ChapterBodyRecord);
+        });
+
+        tx.oncomplete = () => resolve(normalizedBook.id);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error || new Error('Veritabanı işlemi iptal edildi.'));
+      })
+  );
+
+  notifyBookCoverChanged(normalizedBook.id);
+  return savedId;
+}
+
+function healReadingProgressInIdb(records: ReadingProgressRecord[]): void {
+  if (records.length === 0) return;
+  void runWithDbRetry(
+    (db) =>
+      new Promise<void>((resolve) => {
+        const tx = db.transaction('readingProgress', 'readwrite');
+        const store = tx.objectStore('readingProgress');
+        for (const rec of records) {
+          store.put(normalizeReadingProgressRecord(rec));
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      })
+  ).catch(() => {});
+}
+
+export async function getReadingProgress(bookId: string): Promise<ReadingProgressRecord | null> {
+  if (!bookId) return null;
+  const mirror = readReadingProgressMirror(bookId);
+
+  const idbData = await runWithDbRetry(
+    (db) =>
+      new Promise<{
+        progress: ReadingProgressRecord | null;
+        legacyBook: Book | null;
+      }>((resolve, reject) => {
+        const tx = db.transaction(['readingProgress', 'books'], 'readonly');
+        const progReq = tx.objectStore('readingProgress').get(bookId);
+        const bookReq = tx.objectStore('books').get(bookId);
+        let progRow: ReadingProgressRecord | undefined;
+        let bookRow: Book | undefined;
+
+        progReq.onsuccess = () => {
+          progRow = progReq.result as ReadingProgressRecord | undefined;
+        };
+        bookReq.onsuccess = () => {
+          bookRow = bookReq.result as Book | undefined;
+        };
+
+        tx.oncomplete = () => {
+          resolve({
+            progress: progRow ? normalizeReadingProgressRecord({ ...progRow, bookId }) : null,
+            legacyBook: bookRow || null
+          });
+        };
+        tx.onerror = () => reject(tx.error);
+      })
+  );
+
+  const legacyFallback =
+    !idbData.progress &&
+    !mirror &&
+    idbData.legacyBook &&
+    ((idbData.legacyBook.currentChapterIndex || 0) > 0 ||
+      (idbData.legacyBook.scrollProgress || 0) > 0 ||
+      (idbData.legacyBook.lastParagraphIndex || 0) > 0)
+      ? normalizeReadingProgressRecord({
+          bookId,
+          chapterIndex: idbData.legacyBook.currentChapterIndex || 0,
+          chapterId: `${bookId}_${Math.max(0, idbData.legacyBook.currentChapterIndex || 0)}`,
+          paragraphIndex: idbData.legacyBook.lastParagraphIndex || 0,
+          scrollPercent: idbData.legacyBook.scrollProgress || 0,
+          chapterTitle: `Bölüm ${(idbData.legacyBook.currentChapterIndex || 0) + 1}`,
+          updatedAt:
+            idbData.legacyBook.lastReadAt ||
+            idbData.legacyBook.lastReadTime ||
+            idbData.legacyBook.createdAt ||
+            Date.now()
+        })
+      : null;
+
+  const picked = pickAuthoritativeProgress(idbData.progress || legacyFallback, mirror);
+  if (picked.progress) {
+    inMemoryProgressCache.set(bookId, picked.progress);
+    if (picked.needsMirrorSync || (!mirror && legacyFallback)) {
+      writeReadingProgressMirror(picked.progress);
+    }
+    if (picked.needsIdbHeal || (!idbData.progress && legacyFallback)) {
+      healReadingProgressInIdb([picked.progress]);
+    }
+  }
+  return picked.progress;
+}
+
+export async function getAllBooks(): Promise<Book[]> {
+  const { rawBooks, progressMap } = await runWithDbRetry(
+    (db) =>
+      new Promise<{
+        rawBooks: Book[];
+        progressMap: Map<string, ReadingProgressRecord>;
+      }>((resolve, reject) => {
+        const tx = db.transaction(['books', 'readingProgress'], 'readonly');
+        const booksReq = tx.objectStore('books').getAll();
+        const progReq = tx.objectStore('readingProgress').getAll();
+
+        let rawBooksList: Book[] = [];
+        let progRows: ReadingProgressRecord[] = [];
+
+        booksReq.onsuccess = () => {
+          rawBooksList = (booksReq.result || []) as Book[];
+        };
+        progReq.onsuccess = () => {
+          progRows = (progReq.result || []) as ReadingProgressRecord[];
+        };
+
+        tx.oncomplete = () => {
+          const map = new Map<string, ReadingProgressRecord>();
+          for (const row of progRows) {
+            if (row && row.bookId) {
+              map.set(row.bookId, normalizeReadingProgressRecord(row));
+            }
+          }
+          resolve({ rawBooks: rawBooksList, progressMap: map });
+        };
+        tx.onerror = () => reject(tx.error);
+      })
+  );
+
+  const toHeal: ReadingProgressRecord[] = [];
+  const books = rawBooks.map((raw) => {
+    const idbProg = progressMap.get(raw.id) || null;
+    const mirror = readReadingProgressMirror(raw.id);
+    const legacyFallback =
+      !idbProg &&
+      !mirror &&
+      ((raw.currentChapterIndex || 0) > 0 ||
+        (raw.scrollProgress || 0) > 0 ||
+        (raw.lastParagraphIndex || 0) > 0)
+        ? normalizeReadingProgressRecord({
+            bookId: raw.id,
+            chapterIndex: raw.currentChapterIndex || 0,
+            chapterId: `${raw.id}_${Math.max(0, raw.currentChapterIndex || 0)}`,
+            paragraphIndex: raw.lastParagraphIndex || 0,
+            scrollPercent: raw.scrollProgress || 0,
+            chapterTitle: `Bölüm ${(raw.currentChapterIndex || 0) + 1}`,
+            updatedAt: raw.lastReadAt || raw.lastReadTime || raw.createdAt || Date.now()
+          })
+        : null;
+
+    const picked = pickAuthoritativeProgress(idbProg || legacyFallback, mirror);
+    if (picked.progress) {
+      inMemoryProgressCache.set(raw.id, picked.progress);
+      if (picked.needsMirrorSync || (!mirror && legacyFallback)) {
+        writeReadingProgressMirror(picked.progress);
+      }
+      if (picked.needsIdbHeal || (!idbProg && legacyFallback)) {
+        toHeal.push(picked.progress);
+      }
+    }
+
+    return hydrateBookWithProgress(raw, picked.progress);
+  });
+
+  if (toHeal.length > 0) {
+    healReadingProgressInIdb(toHeal);
+  }
+
+  books.sort(
+    (a, b) => (b.lastReadTime || b.createdAt || 0) - (a.lastReadTime || a.createdAt || 0)
+  );
+  return books;
+}
+
+export async function getBook(bookId: string): Promise<Book | undefined> {
+  const { book, progress } = await runWithDbRetry(
+    (db) =>
+      new Promise<{
+        book: Book | undefined;
+        progress: ReadingProgressRecord | null;
+      }>((resolve, reject) => {
+        const tx = db.transaction(['books', 'readingProgress'], 'readonly');
+        const bookReq = tx.objectStore('books').get(bookId);
+        const progReq = tx.objectStore('readingProgress').get(bookId);
+
+        let bookRow: Book | undefined;
+        let progRow: ReadingProgressRecord | undefined;
+
+        bookReq.onsuccess = () => {
+          bookRow = bookReq.result as Book | undefined;
+        };
+        progReq.onsuccess = () => {
+          progRow = progReq.result as ReadingProgressRecord | undefined;
+        };
+
+        tx.oncomplete = () => {
+          resolve({
+            book: bookRow,
+            progress: progRow ? normalizeReadingProgressRecord({ ...progRow, bookId }) : null
+          });
+        };
+        tx.onerror = () => reject(tx.error);
+      })
+  );
+
+  if (!book) return undefined;
+
+  const mirror = readReadingProgressMirror(bookId);
+  const legacyFallback =
+    !progress &&
+    !mirror &&
+    ((book.currentChapterIndex || 0) > 0 ||
+      (book.scrollProgress || 0) > 0 ||
+      (book.lastParagraphIndex || 0) > 0)
+      ? normalizeReadingProgressRecord({
+          bookId,
+          chapterIndex: book.currentChapterIndex || 0,
+          chapterId: `${bookId}_${Math.max(0, book.currentChapterIndex || 0)}`,
+          paragraphIndex: book.lastParagraphIndex || 0,
+          scrollPercent: book.scrollProgress || 0,
+          chapterTitle: `Bölüm ${(book.currentChapterIndex || 0) + 1}`,
+          updatedAt: book.lastReadAt || book.lastReadTime || book.createdAt || Date.now()
+        })
+      : null;
+
+  const picked = pickAuthoritativeProgress(progress || legacyFallback, mirror);
+  if (picked.progress) {
+    inMemoryProgressCache.set(bookId, picked.progress);
+    if (picked.needsMirrorSync || (!mirror && legacyFallback)) {
+      writeReadingProgressMirror(picked.progress);
+    }
+    if (picked.needsIdbHeal || (!progress && legacyFallback)) {
+      healReadingProgressInIdb([picked.progress]);
+    }
+  }
+
+  return hydrateBookWithProgress(book, picked.progress);
+}
+
+export async function getBookChaptersList(bookId: string): Promise<ChapterMeta[]> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('chapterMeta', 'readonly');
+    const store = tx.objectStore('chapterMeta');
+    const index = store.index('bookId');
+    const request = index.getAll(IDBKeyRange.only(bookId));
+
+    request.onsuccess = () => {
+      const rows = (request.result || []) as ChapterMeta[];
+      const chapters = rows.map((row) => normalizeChapterMetaRecord(row));
+      chapters.sort((a, b) => a.index - b.index);
+      resolve(chapters);
+    };
+    request.onerror = () => reject(request.error);
+  });
+}
+
+export async function getChapter(bookId: string, index: number): Promise<ChapterContent | undefined> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(['chapterMeta', 'chapterBodies', 'chapterOriginals'], 'readonly');
+    const metaStore = tx.objectStore('chapterMeta');
+    const bodyStore = tx.objectStore('chapterBodies');
+    const origStore = tx.objectStore('chapterOriginals');
+    const id = `${bookId}_${index}`;
+
+    const metaReq = metaStore.get(id);
+    const bodyReq = bodyStore.get(id);
+    const origKeyReq = origStore.getKey(id);
+
+    let metaRow: ChapterMeta | undefined;
+    let bodyRow: ChapterBodyRecord | undefined;
+    let hasOrig = false;
+
+    metaReq.onsuccess = () => {
+      metaRow = metaReq.result as ChapterMeta | undefined;
+    };
+    bodyReq.onsuccess = () => {
+      bodyRow = bodyReq.result as ChapterBodyRecord | undefined;
+    };
+    origKeyReq.onsuccess = () => {
+      hasOrig = origKeyReq.result !== undefined;
+    };
+
+    tx.oncomplete = () => {
+      if (!metaRow && !bodyRow) {
+        resolve(undefined);
+        return;
+      }
+      const normMeta = normalizeChapterMetaRecord({
+        ...(metaRow || { index, title: `Bölüm ${index + 1}` }),
+        id,
+        bookId
+      });
+      const content = bodyRow?.content ?? '';
+      resolve({
+        id,
+        bookId,
+        index: normMeta.index,
+        title: normMeta.title,
+        content,
+        status: normMeta.status,
+        translationStatus: normMeta.translationStatus,
+        wordCount: normMeta.wordCount || countWordsFromHtml(content),
+        isTranslated: normMeta.isTranslated,
+        hasOriginalContent: Boolean(hasOrig || normMeta.hasOriginal),
+        translatedAt: normMeta.translatedAt,
+        translationRepairAttempts: normMeta.translationRepairAttempts,
+        translationIssueReason: normMeta.translationIssueReason,
+        originalWordCount: normMeta.originalWordCount
+      });
+    };
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function healLegacyImageRecords(records: ImageRecord[]): Promise<void> {
+  if (records.length === 0) return;
+  try {
+    await runWithDbRetry(
+      (db) =>
+        new Promise<void>((resolve) => {
+          const tx = db.transaction('images', 'readwrite');
+          const store = tx.objectStore('images');
+          for (const rec of records) {
+            store.put({
+              id: rec.id,
+              bookId: rec.bookId,
+              kind: rec.kind,
+              bytes: rec.bytes,
+              mimeType: rec.mimeType,
+              createdAt: rec.createdAt || Date.now()
+            } satisfies ImageRecord);
+          }
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
+        })
+    );
+  } catch {
+    // Best-effort inline byte migration
+  }
+}
+
+async function materializeImageRecord(
+  rec: ImageRecord | undefined
+): Promise<{ blob: Blob | null; healedRecord: ImageRecord | null }> {
+  if (!rec) {
+    return { blob: null, healedRecord: null };
+  }
+
+  const mimeType = rec.mimeType || 'image/jpeg';
+
+  if (rec.bytes instanceof ArrayBuffer && rec.bytes.byteLength > 0) {
+    return {
+      blob: new Blob([rec.bytes], { type: mimeType }),
+      healedRecord: null
+    };
+  }
+
+  if (rec.bytes && ArrayBuffer.isView(rec.bytes) && rec.bytes.byteLength > 0) {
+    const view = rec.bytes as ArrayBufferView;
+    const copy = new Uint8Array(view.byteLength);
+    copy.set(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
+    return {
+      blob: new Blob([copy.buffer], { type: mimeType }),
+      healedRecord: null
+    };
+  }
+
+  if (rec.blob) {
+    const buf = await blobToArrayBufferSafe(rec.blob);
+    if (buf && buf.byteLength > 0) {
+      const resolvedMime = rec.mimeType || rec.blob.type || 'image/jpeg';
+      return {
+        blob: new Blob([buf], { type: resolvedMime }),
+        healedRecord: {
+          id: rec.id,
+          bookId: rec.bookId,
+          kind: rec.kind,
+          bytes: buf,
+          mimeType: resolvedMime,
+          createdAt: rec.createdAt || Date.now()
+        }
+      };
+    }
+  }
+
+  return { blob: null, healedRecord: null };
+}
+
+export async function getImageBlob(imageId: string): Promise<Blob | null> {
+  if (!imageId) return null;
+  const rec = await runWithDbRetry(
+    (db) =>
+      new Promise<ImageRecord | undefined>((resolve, reject) => {
+        const tx = db.transaction('images', 'readonly');
+        const store = tx.objectStore('images');
+        const req = store.get(imageId);
+
+        req.onsuccess = () => resolve(req.result as ImageRecord | undefined);
+        req.onerror = () => reject(req.error);
+      })
+  );
+
+  const materialized = await materializeImageRecord(rec);
+  if (materialized.healedRecord) {
+    void healLegacyImageRecords([materialized.healedRecord]);
+  }
+  return materialized.blob;
+}
+
+export async function getImagesByIds(ids: string[]): Promise<Map<string, Blob>> {
+  const unique = Array.from(new Set(ids.filter(Boolean)));
+  const map = new Map<string, Blob>();
+  if (unique.length === 0) return map;
+
+  const rawRecords = await runWithDbRetry(
+    (db) =>
+      new Promise<ImageRecord[]>((resolve, reject) => {
+        const tx = db.transaction('images', 'readonly');
+        const store = tx.objectStore('images');
+        const found: ImageRecord[] = [];
+
+        for (const id of unique) {
+          const req = store.get(id);
+          req.onsuccess = () => {
+            const rec = req.result as ImageRecord | undefined;
+            if (rec) found.push(rec);
+          };
+        }
+
+        tx.oncomplete = () => resolve(found);
+        tx.onerror = () => reject(tx.error);
+      })
+  );
+
+  const toHeal: ImageRecord[] = [];
+  for (const rec of rawRecords) {
+    const materialized = await materializeImageRecord(rec);
+    if (materialized.blob) {
+      map.set(rec.id, materialized.blob);
+    }
+    if (materialized.healedRecord) {
+      toHeal.push(materialized.healedRecord);
+    }
+  }
+
+  if (toHeal.length > 0) {
+    void healLegacyImageRecords(toHeal);
+  }
+  return map;
+}
+
+export async function resolveBookCoverDataUrl(book: Book | null | undefined): Promise<string | null> {
+  if (!book) return null;
+  if (book.coverImageId) {
+    try {
+      const blob = await getImageBlob(book.coverImageId);
+      if (blob) {
+        return await blobToDataUrl(blob);
+      }
+    } catch {
+      // Fall through to inline/external cover if stored blob is unavailable
+    }
+  }
+  const fallback = book.coverImage || book.cover || null;
+  return fallback;
+}
+
+export async function inlineBookImagesAsDataUrls(html: string): Promise<string> {
+  if (!html || !html.includes('oblivion-img://')) return html;
+  const ids: string[] = [];
+  html.replace(/oblivion-img:\/\/([a-zA-Z0-9_-]+)/g, (_m, id: string) => {
+    ids.push(id);
+    return '';
+  });
+  if (ids.length === 0) return html;
+
+  const blobs = await getImagesByIds(ids);
+  if (blobs.size === 0) return html;
+
+  const dataUrlMap = new Map<string, string>();
+  for (const [id, blob] of blobs.entries()) {
+    try {
+      dataUrlMap.set(id, await blobToDataUrl(blob));
+    } catch {
+      // Ignore unreadable blob
+    }
+  }
+
+  return html.replace(/oblivion-img:\/\/([a-zA-Z0-9_-]+)/g, (full, id: string) => {
+    return dataUrlMap.get(id) || full;
+  });
+}
+
+export async function saveReadingProgress(
+  input: {
+    bookId: string;
+    chapterIndex: number;
+    chapterId?: string;
+    paragraphIndex?: number | null;
+    scrollPercent?: number;
+    chapterTitle?: string;
+    totalChapters?: number;
+  },
+  options?: {
+    explicitReset?: boolean;
+    recordHistory?: boolean;
+  }
+): Promise<{ saved: boolean; progress: ReadingProgressRecord | null }> {
+  if (!input.bookId) return { saved: false, progress: null };
+
+  const bookId = input.bookId;
+  const chapterIndex = normalizeNonNegInt(input.chapterIndex);
+  const scrollPercent = clampScrollPercent(input.scrollPercent);
+  const paragraphIndex = normalizeNonNegInt(input.paragraphIndex);
+  const explicitReset = Boolean(options?.explicitReset);
+  const shouldRecordHistory = options?.recordHistory !== false && !explicitReset;
+
+  const existingMirror = readReadingProgressMirror(bookId);
+  const existingCached = inMemoryProgressCache.get(bookId) || null;
+  const knownExisting = pickAuthoritativeProgress(existingCached, existingMirror).progress;
+
+  if (!explicitReset && isZeroOverwriteAttempt(knownExisting, chapterIndex, scrollPercent)) {
+    return { saved: false, progress: knownExisting };
+  }
+
+  const nowTs = Date.now();
+  const nextRecord = normalizeReadingProgressRecord({
+    bookId,
+    chapterIndex,
+    chapterId: input.chapterId || `${bookId}_${chapterIndex}`,
+    paragraphIndex,
+    scrollPercent,
+    chapterTitle:
+      typeof input.chapterTitle === 'string' && input.chapterTitle.trim()
+        ? input.chapterTitle.trim()
+        : `Bölüm ${chapterIndex + 1}`,
+    updatedAt: nowTs
+  });
+
+  // Synchronously mirror immediately so mobile close/pagehide/visibilitychange never loses progress
+  writeReadingProgressMirror(nextRecord);
+  if (shouldRecordHistory) {
+    const mirrorHist = readProgressHistoryMirror(bookId);
+    const updatedMirrorHist = mergeProgressIntoHistory(
+      mirrorHist,
+      nextRecord,
+      input.totalChapters || 1
+    );
+    writeProgressHistoryMirror(bookId, updatedMirrorHist);
+  }
+
+  const outcome = await runWithDbRetry(
+    (db) =>
+      new Promise<{ saved: boolean; progress: ReadingProgressRecord | null }>((resolve, reject) => {
+        const tx = db.transaction(['readingProgress', 'progressHistory', 'books'], 'readwrite');
+        const progStore = tx.objectStore('readingProgress');
+        const histStore = tx.objectStore('progressHistory');
+        const bookStore = tx.objectStore('books');
+
+        let existingIdb: ReadingProgressRecord | undefined;
+        let existingHistRow: BookProgressHistoryRecord | undefined;
+        let bookRow: Book | undefined;
+        let readsDone = 0;
+        let resultInfo: { saved: boolean; progress: ReadingProgressRecord | null } = {
+          saved: false,
+          progress: nextRecord
+        };
+
+        const tryCommit = () => {
+          readsDone++;
+          if (readsDone < 3) return;
+
+          const normExisting = existingIdb
+            ? normalizeReadingProgressRecord({ ...existingIdb, bookId })
+            : null;
+
+          if (!explicitReset && isZeroOverwriteAttempt(normExisting, chapterIndex, scrollPercent)) {
+            if (normExisting) {
+              writeReadingProgressMirror(normExisting);
+            }
+            resultInfo = { saved: false, progress: normExisting };
+            return;
+          }
+
+          progStore.put(nextRecord);
+
+          if (shouldRecordHistory) {
+            const totalChapters = Math.max(
+              1,
+              input.totalChapters || bookRow?.totalChapters || 1
+            );
+            const mergedInput = [
+              ...(existingHistRow?.entries || []),
+              ...readProgressHistoryMirror(bookId)
+            ].sort((a, b) => b.updatedAt - a.updatedAt);
+            const baseEntries = normalizeProgressHistoryEntries(mergedInput, bookId);
+            const nextEntries = mergeProgressIntoHistory(baseEntries, nextRecord, totalChapters);
+
+            histStore.put({
+              bookId,
+              entries: nextEntries,
+              updatedAt: nowTs
+            } satisfies BookProgressHistoryRecord);
+            writeProgressHistoryMirror(bookId, nextEntries);
+          }
+
+          resultInfo = { saved: true, progress: nextRecord };
+        };
+
+        const progReq = progStore.get(bookId);
+        const histReq = histStore.get(bookId);
+        const bookReq = bookStore.get(bookId);
+
+        progReq.onsuccess = () => {
+          existingIdb = progReq.result as ReadingProgressRecord | undefined;
+          tryCommit();
+        };
+        histReq.onsuccess = () => {
+          existingHistRow = histReq.result as BookProgressHistoryRecord | undefined;
+          tryCommit();
+        };
+        bookReq.onsuccess = () => {
+          bookRow = bookReq.result as Book | undefined;
+          tryCommit();
+        };
+
+        progReq.onerror = () => reject(progReq.error);
+        histReq.onerror = () => reject(histReq.error);
+        bookReq.onerror = () => reject(bookReq.error);
+
+        tx.oncomplete = () => resolve(resultInfo);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error || new Error('İlerleme kaydedilemedi.'));
+      })
+  );
+
+  if (outcome.saved) {
+    notifyReadingProgressChanged(bookId, outcome.progress);
+  }
+  return outcome;
+}
+
+export async function updateBookProgress(
+  bookId: string,
+  chapterIndex: number,
+  scrollProgress: number,
+  lastParagraphIndex: number | null = null,
+  options?: {
+    explicitReset?: boolean;
+    chapterTitle?: string;
+    chapterId?: string;
+    totalChapters?: number;
+    recordHistory?: boolean;
+  }
+): Promise<boolean> {
+  const res = await saveReadingProgress(
+    {
+      bookId,
+      chapterIndex,
+      chapterId: options?.chapterId,
+      paragraphIndex: lastParagraphIndex,
+      scrollPercent: scrollProgress,
+      chapterTitle: options?.chapterTitle,
+      totalChapters: options?.totalChapters
+    },
+    {
+      explicitReset: options?.explicitReset,
+      recordHistory: options?.recordHistory
+    }
+  );
+  return res.saved;
+}
+
+export async function getProgressHistory(bookId: string): Promise<ProgressHistoryEntry[]> {
+  if (!bookId) return [];
+  const mirrorEntries = readProgressHistoryMirror(bookId);
+
+  const idbEntries = await runWithDbRetry(
+    (db) =>
+      new Promise<ProgressHistoryEntry[]>((resolve, reject) => {
+        const tx = db.transaction('progressHistory', 'readonly');
+        const req = tx.objectStore('progressHistory').get(bookId);
+        req.onsuccess = () => {
+          const row = req.result as BookProgressHistoryRecord | undefined;
+          resolve(row ? normalizeProgressHistoryEntries(row.entries, bookId) : []);
+        };
+        req.onerror = () => reject(req.error);
+      })
+  );
+
+  const combined = [...idbEntries, ...mirrorEntries].sort((a, b) => b.updatedAt - a.updatedAt);
+  const merged = normalizeProgressHistoryEntries(combined, bookId);
+
+  if (merged.length > 0) {
+    writeProgressHistoryMirror(bookId, merged);
+    if (merged.length > idbEntries.length) {
+      void runWithDbRetry(
+        (db) =>
+          new Promise<void>((resolve) => {
+            const tx = db.transaction('progressHistory', 'readwrite');
+            tx.objectStore('progressHistory').put({
+              bookId,
+              entries: merged,
+              updatedAt: merged[0].updatedAt
+            } satisfies BookProgressHistoryRecord);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+            tx.onabort = () => resolve();
+          })
+      ).catch(() => {});
+    }
+  }
+
+  return merged;
+}
+
+export async function restoreProgressFromHistoryEntry(
+  bookId: string,
+  entryId: string
+): Promise<ReadingProgressRecord | null> {
+  const entries = await getProgressHistory(bookId);
+  const target = entries.find((e) => e.id === entryId);
+  if (!target) return null;
+
+  const res = await saveReadingProgress(
+    {
+      bookId,
+      chapterIndex: target.chapterIndex,
+      chapterId: target.chapterId,
+      paragraphIndex: target.paragraphIndex,
+      scrollPercent: target.scrollPercent,
+      chapterTitle: target.chapterTitle
+    },
+    {
+      explicitReset: true,
+      recordHistory: false
+    }
+  );
+  return res.progress;
+}
+
+export async function resetReadingProgress(
+  bookId: string,
+  chapterTitle = 'Bölüm 1'
+): Promise<ReadingProgressRecord | null> {
+  if (typeof window !== 'undefined') {
+    try {
+      localStorage.removeItem(`oblivion_tts_progress_${bookId}`);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+  const res = await saveReadingProgress(
+    {
+      bookId,
+      chapterIndex: 0,
+      chapterId: `${bookId}_0`,
+      paragraphIndex: 0,
+      scrollPercent: 0,
+      chapterTitle
+    },
+    {
+      explicitReset: true,
+      recordHistory: false
+    }
+  );
+  return res.progress;
+}
+
+export async function exportAllProgressData(): Promise<{
+  readingProgress: ReadingProgressRecord[];
+  progressHistory: BookProgressHistoryRecord[];
+}> {
+  const idbData = await runWithDbRetry(
+    (db) =>
+      new Promise<{
+        progRows: ReadingProgressRecord[];
+        histRows: BookProgressHistoryRecord[];
+        bookIds: string[];
+      }>((resolve, reject) => {
+        const tx = db.transaction(['readingProgress', 'progressHistory', 'books'], 'readonly');
+        const progReq = tx.objectStore('readingProgress').getAll();
+        const histReq = tx.objectStore('progressHistory').getAll();
+        const bookKeysReq = tx.objectStore('books').getAllKeys();
+
+        let progRows: ReadingProgressRecord[] = [];
+        let histRows: BookProgressHistoryRecord[] = [];
+        let bookIds: string[] = [];
+
+        progReq.onsuccess = () => {
+          progRows = (progReq.result || []) as ReadingProgressRecord[];
+        };
+        histReq.onsuccess = () => {
+          histRows = (histReq.result || []) as BookProgressHistoryRecord[];
+        };
+        bookKeysReq.onsuccess = () => {
+          bookIds = ((bookKeysReq.result || []) as IDBValidKey[]).map((k) => String(k));
+        };
+
+        tx.oncomplete = () => resolve({ progRows, histRows, bookIds });
+        tx.onerror = () => reject(tx.error);
+      })
+  );
+
+  const progByBook = new Map<string, ReadingProgressRecord>();
+  for (const row of idbData.progRows) {
+    if (row?.bookId) {
+      progByBook.set(row.bookId, normalizeReadingProgressRecord(row));
+    }
+  }
+
+  const histByBook = new Map<string, ProgressHistoryEntry[]>();
+  for (const row of idbData.histRows) {
+    if (row?.bookId) {
+      histByBook.set(row.bookId, normalizeProgressHistoryEntries(row.entries, row.bookId));
+    }
+  }
+
+  for (const bookId of idbData.bookIds) {
+    const mirrorProg = readReadingProgressMirror(bookId);
+    const picked = pickAuthoritativeProgress(progByBook.get(bookId), mirrorProg);
+    if (picked.progress) {
+      progByBook.set(bookId, picked.progress);
+    }
+    const mirrorHist = readProgressHistoryMirror(bookId);
+    if (mirrorHist.length > 0) {
+      const merged = normalizeProgressHistoryEntries(
+        [...(histByBook.get(bookId) || []), ...mirrorHist],
+        bookId
+      );
+      if (merged.length > 0) {
+        histByBook.set(bookId, merged);
+      }
+    }
+  }
+
+  return {
+    readingProgress: Array.from(progByBook.values()),
+    progressHistory: Array.from(histByBook.entries()).map(([bookId, entries]) => ({
+      bookId,
+      entries,
+      updatedAt: entries[0]?.updatedAt || Date.now()
+    }))
+  };
+}
+
+export async function restoreProgressFromBackupForBook(params: {
+  targetBookId: string;
+  isExistingBook: boolean;
+  backupProgress?: ReadingProgressRecord | null;
+  backupHistory?: ProgressHistoryEntry[];
+  legacyBook?: Pick<
+    Book,
+    'currentChapterIndex' | 'scrollProgress' | 'lastParagraphIndex' | 'lastReadAt' | 'lastReadTime' | 'totalChapters'
+  >;
+}): Promise<void> {
+  const { targetBookId, isExistingBook, backupProgress, backupHistory, legacyBook } = params;
+
+  const existingLocalProgress = await getReadingProgress(targetBookId);
+
+  // Never overwrite existing readingProgress when updating an existing book from backup
+  if (!isExistingBook || !existingLocalProgress) {
+    const fallbackFromLegacy =
+      !backupProgress &&
+      legacyBook &&
+      ((legacyBook.currentChapterIndex || 0) > 0 ||
+        (legacyBook.scrollProgress || 0) > 0 ||
+        (legacyBook.lastParagraphIndex || 0) > 0)
+        ? normalizeReadingProgressRecord({
+            bookId: targetBookId,
+            chapterIndex: legacyBook.currentChapterIndex || 0,
+            chapterId: `${targetBookId}_${Math.max(0, legacyBook.currentChapterIndex || 0)}`,
+            paragraphIndex: legacyBook.lastParagraphIndex || 0,
+            scrollPercent: legacyBook.scrollProgress || 0,
+            chapterTitle: `Bölüm ${(legacyBook.currentChapterIndex || 0) + 1}`,
+            updatedAt: legacyBook.lastReadAt || legacyBook.lastReadTime || Date.now()
+          })
+        : null;
+
+    const candidateProgress = backupProgress
+      ? normalizeReadingProgressRecord({
+          ...backupProgress,
+          bookId: targetBookId,
+          chapterId: `${targetBookId}_${normalizeNonNegInt(backupProgress.chapterIndex)}`
+        })
+      : fallbackFromLegacy;
+
+    if (candidateProgress) {
+      await saveReadingProgress(
+        {
+          bookId: targetBookId,
+          chapterIndex: candidateProgress.chapterIndex,
+          chapterId: candidateProgress.chapterId,
+          paragraphIndex: candidateProgress.paragraphIndex,
+          scrollPercent: candidateProgress.scrollPercent,
+          chapterTitle: candidateProgress.chapterTitle,
+          totalChapters: legacyBook?.totalChapters
+        },
+        { explicitReset: true, recordHistory: false }
+      );
+    }
+  }
+
+  if (Array.isArray(backupHistory) && backupHistory.length > 0) {
+    const existingHist = await getProgressHistory(targetBookId);
+    const remapped = backupHistory.map((entry) => ({
+      ...entry,
+      bookId: targetBookId,
+      chapterId: `${targetBookId}_${normalizeNonNegInt(entry.chapterIndex)}`
+    }));
+    const merged = normalizeProgressHistoryEntries([...existingHist, ...remapped], targetBookId);
+    if (merged.length > 0) {
+      writeProgressHistoryMirror(targetBookId, merged);
+      await runWithDbRetry(
+        (db) =>
+          new Promise<void>((resolve, reject) => {
+            const tx = db.transaction('progressHistory', 'readwrite');
+            tx.objectStore('progressHistory').put({
+              bookId: targetBookId,
+              entries: merged,
+              updatedAt: merged[0].updatedAt
+            } satisfies BookProgressHistoryRecord);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+            tx.onabort = () => reject(tx.error || new Error('İlerleme geçmişi geri yüklenemedi.'));
+          })
+      );
+    }
+  }
+}
+
+export async function markChapterRead(
+  bookId: string,
+  chapterIndex: number,
+  isRead = true
+): Promise<number[]> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('books', 'readwrite');
+    const store = tx.objectStore('books');
+    const getReq = store.get(bookId);
+    let nextReadChapters: number[] = [];
+
+    getReq.onsuccess = () => {
+      const book = getReq.result as Book | undefined;
+      if (!book) return;
+
+      const currentSet = new Set(normalizeReadChapters(book.readChapters, book.totalChapters));
+      if (isRead) {
+        currentSet.add(chapterIndex);
+      } else {
+        currentSet.delete(chapterIndex);
+      }
+
+      nextReadChapters = Array.from(currentSet).sort((a, b) => a - b);
+      book.readChapters = nextReadChapters;
+      store.put(normalizeBook(book));
+    };
+    getReq.onerror = () => reject(getReq.error);
+
+    tx.oncomplete = () => resolve(nextReadChapters);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('Bölüm durumu güncellenemedi.'));
+  });
+}
+
+export async function markChaptersReadUpTo(
+  bookId: string,
+  upToIndex: number
+): Promise<number[]> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('books', 'readwrite');
+    const store = tx.objectStore('books');
+    const getReq = store.get(bookId);
+    let nextReadChapters: number[] = [];
+
+    getReq.onsuccess = () => {
+      const book = getReq.result as Book | undefined;
+      if (!book) return;
+
+      const currentSet = new Set(normalizeReadChapters(book.readChapters, book.totalChapters));
+      const limit = Math.min(upToIndex, Math.max(0, (book.totalChapters || 1) - 1));
+      for (let i = 0; i <= limit; i++) {
+        currentSet.add(i);
+      }
+
+      nextReadChapters = Array.from(currentSet).sort((a, b) => a - b);
+      book.readChapters = nextReadChapters;
+      store.put(normalizeBook(book));
+    };
+    getReq.onerror = () => reject(getReq.error);
+
+    tx.oncomplete = () => resolve(nextReadChapters);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('Bölüm durumları güncellenemedi.'));
+  });
+}
+
+function deleteByBookIdIndex(store: IDBObjectStore, bookId: string): void {
+  const index = store.index('bookId');
+  const req = index.openCursor(IDBKeyRange.only(bookId));
+  req.onsuccess = (event) => {
+    const cursor = (event.target as IDBRequest<IDBCursorWithValue | null>).result;
+    if (cursor) {
+      cursor.delete();
+      cursor.continue();
+    }
+  };
+}
+
+export async function deleteBook(bookId: string): Promise<boolean> {
+  const deleted = await runWithDbRetry(
+    (db) =>
+      new Promise<boolean>((resolve, reject) => {
+        const tx = db.transaction(
+          [
+            'books',
+            'chapterMeta',
+            'chapterBodies',
+            'chapterOriginals',
+            'images',
+            'jobs',
+            'readingProgress',
+            'progressHistory'
+          ],
+          'readwrite'
+        );
+
+        tx.objectStore('books').delete(bookId);
+        deleteByBookIdIndex(tx.objectStore('chapterMeta'), bookId);
+        deleteByBookIdIndex(tx.objectStore('chapterBodies'), bookId);
+        deleteByBookIdIndex(tx.objectStore('chapterOriginals'), bookId);
+        deleteByBookIdIndex(tx.objectStore('images'), bookId);
+        deleteByBookIdIndex(tx.objectStore('jobs'), bookId);
+        tx.objectStore('readingProgress').delete(bookId);
+        tx.objectStore('progressHistory').delete(bookId);
+
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error || new Error('Kitap silme işlemi iptal edildi.'));
+      })
+  );
+  clearReadingProgressMirrors(bookId);
+  notifyBookCoverChanged(bookId);
+  return deleted;
+}
+
+export async function updateBookDetails(
+  bookId: string,
+  updates: {
+    title?: string;
+    coverImage?: string | null;
+    coverBlob?: Blob | null;
+    rating?: number;
+    notes?: string;
+    sourceUrl?: string | null;
+    lastScrapedChapterUrl?: string | null;
+    pendingNewCount?: number;
+    lastUpdateCheckAt?: number;
+    autoTranslateNewChapters?: boolean;
+    autoDownloadTranslatedEpub?: boolean;
+    termDictionary?: BookTermRule[];
+    highlights?: BookHighlight[];
+    shelfStatus?: ReadingShelfStatus;
+    lastReadAt?: number;
+    metadataTranslated?: boolean;
+    translationStyle?: TranslationStyleId;
+    translationState?: BookTranslationState;
+  } = {}
+): Promise<Book | null> {
+  let preparedCoverBytes: ArrayBuffer | null = null;
+  let preparedCoverMime = 'image/jpeg';
+  let hasValidCoverBlobUpdate = false;
+
+  if (updates.coverBlob) {
+    preparedCoverBytes = await blobToArrayBufferSafe(updates.coverBlob);
+    preparedCoverMime = updates.coverBlob.type || 'image/jpeg';
+    hasValidCoverBlobUpdate = Boolean(preparedCoverBytes);
+  }
+
+  const coverExplicitlyModified =
+    updates.coverBlob !== undefined || updates.coverImage !== undefined;
+
+  const result = await runWithDbRetry(
+    (db) =>
+      new Promise<Book | null>((resolve, reject) => {
+        const tx = db.transaction(['books', 'images'], 'readwrite');
+        const store = tx.objectStore('books');
+        const imgStore = tx.objectStore('images');
+        const getReq = store.get(bookId);
+        let updatedBook: Book | null = null;
+
+        getReq.onsuccess = () => {
+          const book = getReq.result as Book | undefined;
+          if (!book) return;
+
+          if (typeof updates.title === 'string' && updates.title.trim()) {
+            book.title = updates.title.trim();
+          }
+
+          if (updates.coverBlob !== undefined) {
+            const coverId = `cover_${bookId}`;
+            if (hasValidCoverBlobUpdate && preparedCoverBytes) {
+              imgStore.put({
+                id: coverId,
+                bookId,
+                kind: 'cover',
+                bytes: preparedCoverBytes,
+                mimeType: preparedCoverMime,
+                createdAt: Date.now()
+              } satisfies ImageRecord);
+              book.coverImageId = coverId;
+              book.cover = null;
+            } else if (!updates.coverBlob) {
+              imgStore.delete(coverId);
+              book.coverImageId = null;
+              book.cover = null;
+            }
+          } else if (updates.coverImage !== undefined) {
+            const coverId = `cover_${bookId}`;
+            if (!updates.coverImage) {
+              imgStore.delete(coverId);
+              book.coverImageId = null;
+              book.cover = null;
+            } else if (updates.coverImage.startsWith('data:')) {
+              const converted = dataUrlToBlob(updates.coverImage);
+              if (converted) {
+                imgStore.put({
+                  id: coverId,
+                  bookId,
+                  kind: 'cover',
+                  bytes: converted.bytes,
+                  mimeType: converted.mimeType,
+                  createdAt: Date.now()
+                } satisfies ImageRecord);
+                book.coverImageId = coverId;
+                book.cover = null;
+              }
+            } else {
+              imgStore.delete(coverId);
+              book.coverImageId = null;
+              book.cover = updates.coverImage;
+            }
+          }
+
+          if (updates.rating !== undefined) {
+            book.rating = normalizeRating(updates.rating);
+          }
+          if (updates.notes !== undefined) {
+            book.notes = typeof updates.notes === 'string' ? updates.notes : '';
+          }
+          if (updates.sourceUrl !== undefined) {
+            book.sourceUrl =
+              typeof updates.sourceUrl === 'string' && updates.sourceUrl.trim()
+                ? updates.sourceUrl.trim()
+                : null;
+          }
+          if (updates.lastScrapedChapterUrl !== undefined) {
+            book.lastScrapedChapterUrl =
+              typeof updates.lastScrapedChapterUrl === 'string' && updates.lastScrapedChapterUrl.trim()
+                ? updates.lastScrapedChapterUrl.trim()
+                : null;
+          }
+          if (typeof updates.pendingNewCount === 'number' && !Number.isNaN(updates.pendingNewCount)) {
+            book.pendingNewCount = Math.max(0, Math.floor(updates.pendingNewCount));
+          }
+          if (typeof updates.lastUpdateCheckAt === 'number' && !Number.isNaN(updates.lastUpdateCheckAt)) {
+            book.lastUpdateCheckAt = updates.lastUpdateCheckAt;
+          }
+          if (updates.autoTranslateNewChapters !== undefined) {
+            book.autoTranslateNewChapters = Boolean(updates.autoTranslateNewChapters);
+          }
+          if (updates.autoDownloadTranslatedEpub !== undefined) {
+            book.autoDownloadTranslatedEpub = Boolean(updates.autoDownloadTranslatedEpub);
+          }
+          if (updates.termDictionary !== undefined) {
+            book.termDictionary = normalizeTermDictionary(updates.termDictionary);
+          }
+          if (updates.highlights !== undefined) {
+            book.highlights = normalizeHighlights(updates.highlights, book.totalChapters);
+          }
+          if (updates.shelfStatus !== undefined && VALID_SHELF_STATUSES.has(updates.shelfStatus)) {
+            book.shelfStatus = updates.shelfStatus;
+          }
+          if (typeof updates.lastReadAt === 'number' && !Number.isNaN(updates.lastReadAt)) {
+            book.lastReadAt = updates.lastReadAt;
+            book.lastReadTime = updates.lastReadAt;
+          }
+          if (updates.metadataTranslated !== undefined) {
+            book.metadataTranslated = Boolean(updates.metadataTranslated);
+          }
+          if (updates.translationStyle !== undefined && isValidTranslationStyle(updates.translationStyle)) {
+            book.translationStyle = updates.translationStyle;
+          }
+          if (updates.translationState !== undefined) {
+            book.translationState = normalizeTranslationState(updates.translationState);
+          }
+
+          updatedBook = normalizeBook(book);
+          store.put(updatedBook);
+        };
+        getReq.onerror = () => reject(getReq.error);
+
+        tx.oncomplete = () => resolve(updatedBook);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error || new Error('Kitap bilgileri güncellenemedi.'));
+      })
+  );
+
+  if (coverExplicitlyModified && result) {
+    notifyBookCoverChanged(bookId);
+  }
+  return result;
+}
+
+export async function getBookTranslationProgress(bookId: string): Promise<{
+  total: number;
+  translatedCount: number;
+  faultyCount: number;
+  pendingIndices: number[];
+  faultyIndices: number[];
+}> {
+  const metas = await getBookChaptersList(bookId);
+  const pendingIndices: number[] = [];
+  const faultyIndices: number[] = [];
+  let translatedCount = 0;
+  let faultyCount = 0;
+
+  for (const ch of metas) {
+    const status = ch.status || ch.translationStatus;
+    if (status === 'translated' || ch.isTranslated) {
+      translatedCount++;
+    } else if (status === 'faulty') {
+      faultyCount++;
+      if ((ch.translationRepairAttempts || 0) < 2) {
+        faultyIndices.push(ch.index);
+        pendingIndices.push(ch.index);
+      }
+    } else {
+      pendingIndices.push(ch.index);
+    }
+  }
+
+  return {
+    total: metas.length,
+    translatedCount,
+    faultyCount,
+    pendingIndices,
+    faultyIndices
+  };
+}
+
+export async function saveTranslatedBookMetadata(
+  bookId: string,
+  updates: {
+    title?: string;
+    notes?: string;
+    chapterTitles?: Array<{ index: number; title: string }>;
+    metadataTranslated?: boolean;
+  }
+): Promise<Book | null> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(
+      ['books', 'chapterMeta', 'chapterBodies', 'chapterOriginals'],
+      'readwrite'
+    );
+    const bookStore = tx.objectStore('books');
+    const metaStore = tx.objectStore('chapterMeta');
+    const bodyStore = tx.objectStore('chapterBodies');
+    const origStore = tx.objectStore('chapterOriginals');
+    let updatedBook: Book | null = null;
+
+    const bookReq = bookStore.get(bookId);
+    bookReq.onsuccess = () => {
+      const book = bookReq.result as Book | undefined;
+      if (!book) return;
+
+      if (typeof updates.title === 'string' && updates.title.trim()) {
+        book.title = updates.title.trim();
+      }
+      if (typeof updates.notes === 'string') {
+        book.notes = updates.notes;
+      }
+      if (updates.metadataTranslated !== undefined) {
+        book.metadataTranslated = Boolean(updates.metadataTranslated);
+      }
+      updatedBook = normalizeBook(book);
+      bookStore.put(updatedBook);
+
+      if (Array.isArray(updates.chapterTitles)) {
+        updates.chapterTitles.forEach((entry) => {
+          const chId = `${bookId}_${entry.index}`;
+          const metaReq = metaStore.get(chId);
+          const bodyReq = bodyStore.get(chId);
+          const origReq = origStore.get(chId);
+
+          let metaRow: ChapterMeta | undefined;
+          let bodyRow: ChapterBodyRecord | undefined;
+          let origRow: ChapterOriginalRecord | undefined;
+          let completed = 0;
+
+          const finishEntry = () => {
+            completed++;
+            if (completed < 3 || !metaRow) return;
+            if (entry.title && entry.title.trim()) {
+              if (!origRow && bodyRow) {
+                origStore.put({
+                  id: chId,
+                  bookId,
+                  originalContent: bodyRow.content,
+                  originalTitle: metaRow.title,
+                  savedAt: Date.now()
+                } satisfies ChapterOriginalRecord);
+                metaRow.hasOriginal = true;
+              }
+              metaRow.title = entry.title.trim();
+              metaStore.put(normalizeChapterMetaRecord({ ...metaRow, id: chId, bookId }));
+            }
+          };
+
+          metaReq.onsuccess = () => {
+            metaRow = metaReq.result as ChapterMeta | undefined;
+            finishEntry();
+          };
+          bodyReq.onsuccess = () => {
+            bodyRow = bodyReq.result as ChapterBodyRecord | undefined;
+            finishEntry();
+          };
+          origReq.onsuccess = () => {
+            origRow = origReq.result as ChapterOriginalRecord | undefined;
+            finishEntry();
+          };
+        });
+      }
+    };
+    bookReq.onerror = () => reject(bookReq.error);
+
+    tx.oncomplete = () => resolve(updatedBook);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('Çevrilmiş başlıklar kaydedilemedi.'));
+  });
+}
+
+export async function saveTranslatedChapter(
+  bookId: string,
+  chapterIndex: number,
+  translatedTitle: string,
+  translatedContent: string,
+  options?: {
+    originalWordCount?: number;
+  }
+): Promise<boolean> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(
+      ['chapterMeta', 'chapterBodies', 'chapterOriginals'],
+      'readwrite'
+    );
+    const metaStore = tx.objectStore('chapterMeta');
+    const bodyStore = tx.objectStore('chapterBodies');
+    const origStore = tx.objectStore('chapterOriginals');
+    const id = `${bookId}_${chapterIndex}`;
+
+    let metaRow: ChapterMeta | undefined;
+    let bodyRow: ChapterBodyRecord | undefined;
+    let origRow: ChapterOriginalRecord | undefined;
+    let readsDone = 0;
+    let saved = false;
+
+    const tryApply = () => {
+      readsDone++;
+      if (readsDone < 3) return;
+      if (!metaRow && !bodyRow) return;
+
+      const existingMeta = normalizeChapterMetaRecord({
+        ...(metaRow || { index: chapterIndex, title: `Bölüm ${chapterIndex + 1}` }),
+        id,
+        bookId
+      });
+
+      // Preserve the clean pre-translation original content in chapterOriginals
+      if (!origRow && bodyRow) {
+        origStore.put({
+          id,
+          bookId,
+          originalContent: bodyRow.content,
+          originalTitle: existingMeta.title,
+          savedAt: Date.now()
+        } satisfies ChapterOriginalRecord);
+      }
+
+      const nextTitle = translatedTitle.trim() ? translatedTitle.trim() : existingMeta.title;
+      const nextWordCount = countWordsFromHtml(translatedContent);
+      const originalWordCount =
+        typeof options?.originalWordCount === 'number' &&
+        options.originalWordCount > 0 &&
+        !existingMeta.originalWordCount
+          ? options.originalWordCount
+          : existingMeta.originalWordCount;
+
+      metaStore.put({
+        ...existingMeta,
+        id,
+        bookId,
+        index: existingMeta.index,
+        title: nextTitle,
+        status: 'translated',
+        translationStatus: 'translated',
+        isTranslated: true,
+        hasOriginal: Boolean(origRow || bodyRow),
+        wordCount: nextWordCount,
+        translatedAt: Date.now(),
+        translationIssueReason: undefined,
+        originalWordCount
+      } satisfies ChapterMeta);
+
+      bodyStore.put({
+        id,
+        bookId,
+        content: translatedContent
+      } satisfies ChapterBodyRecord);
+
+      saved = true;
+    };
+
+    const metaReq = metaStore.get(id);
+    const bodyReq = bodyStore.get(id);
+    const origReq = origStore.get(id);
+
+    metaReq.onsuccess = () => {
+      metaRow = metaReq.result as ChapterMeta | undefined;
+      tryApply();
+    };
+    bodyReq.onsuccess = () => {
+      bodyRow = bodyReq.result as ChapterBodyRecord | undefined;
+      tryApply();
+    };
+    origReq.onsuccess = () => {
+      origRow = origReq.result as ChapterOriginalRecord | undefined;
+      tryApply();
+    };
+
+    tx.oncomplete = () => resolve(saved);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('Çevrilen bölüm kaydedilemedi.'));
+  });
+}
+
+export async function revertChapterToOriginal(
+  bookId: string,
+  chapterIndex: number
+): Promise<{ reverted: boolean; title?: string; content?: string }> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(
+      ['chapterMeta', 'chapterBodies', 'chapterOriginals'],
+      'readwrite'
+    );
+    const metaStore = tx.objectStore('chapterMeta');
+    const bodyStore = tx.objectStore('chapterBodies');
+    const origStore = tx.objectStore('chapterOriginals');
+    const id = `${bookId}_${chapterIndex}`;
+
+    let metaRow: ChapterMeta | undefined;
+    let origRow: ChapterOriginalRecord | undefined;
+    let readsDone = 0;
+    let result: { reverted: boolean; title?: string; content?: string } = { reverted: false };
+
+    const tryRevert = () => {
+      readsDone++;
+      if (readsDone < 2 || !origRow) return;
+
+      const existingMeta = normalizeChapterMetaRecord({
+        ...(metaRow || { index: chapterIndex, title: `Bölüm ${chapterIndex + 1}` }),
+        id,
+        bookId
+      });
+      const restoredTitle = origRow.originalTitle?.trim() || existingMeta.title;
+      const restoredContent = origRow.originalContent;
+
+      bodyStore.put({
+        id,
+        bookId,
+        content: restoredContent
+      } satisfies ChapterBodyRecord);
+
+      metaStore.put({
+        ...existingMeta,
+        id,
+        bookId,
+        title: restoredTitle,
+        status: 'pending',
+        translationStatus: 'pending',
+        isTranslated: false,
+        hasOriginal: false,
+        wordCount: countWordsFromHtml(restoredContent),
+        translatedAt: undefined,
+        translationRepairAttempts: 0,
+        translationIssueReason: undefined
+      } satisfies ChapterMeta);
+
+      origStore.delete(id);
+      result = { reverted: true, title: restoredTitle, content: restoredContent };
+    };
+
+    const metaReq = metaStore.get(id);
+    const origReq = origStore.get(id);
+
+    metaReq.onsuccess = () => {
+      metaRow = metaReq.result as ChapterMeta | undefined;
+      tryRevert();
+    };
+    origReq.onsuccess = () => {
+      origRow = origReq.result as ChapterOriginalRecord | undefined;
+      tryRevert();
+    };
+
+    tx.oncomplete = () => resolve(result);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('Orijinal metne dönülemedi.'));
+  });
+}
+
+export async function markChaptersTranslationFaulty(
+  bookId: string,
+  entries: Array<{
+    index: number;
+    reason: string;
+    repairAttempts?: number;
+    originalWordCount?: number;
+    contentOverride?: string;
+    titleOverride?: string;
+  }>
+): Promise<number> {
+  if (!entries.length) return 0;
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(
+      ['chapterMeta', 'chapterBodies', 'chapterOriginals'],
+      'readwrite'
+    );
+    const metaStore = tx.objectStore('chapterMeta');
+    const bodyStore = tx.objectStore('chapterBodies');
+    const origStore = tx.objectStore('chapterOriginals');
+    let updatedCount = 0;
+
+    entries.forEach((entry) => {
+      const id = `${bookId}_${entry.index}`;
+      let metaRow: ChapterMeta | undefined;
+      let bodyRow: ChapterBodyRecord | undefined;
+      let origRow: ChapterOriginalRecord | undefined;
+      let readsDone = 0;
+
+      const applyEntry = () => {
+        readsDone++;
+        if (readsDone < 3 || !metaRow) return;
+        const normMeta = normalizeChapterMetaRecord({ ...metaRow, id, bookId });
+
+        const hasContentOverride =
+          typeof entry.contentOverride === 'string' && entry.contentOverride.trim().length > 0;
+        const hasTitleOverride =
+          typeof entry.titleOverride === 'string' && entry.titleOverride.trim().length > 0;
+
+        if ((hasContentOverride || hasTitleOverride) && !origRow && bodyRow) {
+          origStore.put({
+            id,
+            bookId,
+            originalContent: bodyRow.content,
+            originalTitle: normMeta.title,
+            savedAt: Date.now()
+          } satisfies ChapterOriginalRecord);
+          normMeta.hasOriginal = true;
+        }
+
+        if (hasContentOverride && entry.contentOverride) {
+          bodyStore.put({
+            id,
+            bookId,
+            content: entry.contentOverride
+          } satisfies ChapterBodyRecord);
+          normMeta.wordCount = countWordsFromHtml(entry.contentOverride);
+        }
+
+        if (hasTitleOverride && entry.titleOverride) {
+          normMeta.title = entry.titleOverride.trim();
+        }
+
+        normMeta.status = 'faulty';
+        normMeta.translationStatus = 'faulty';
+        normMeta.isTranslated = false;
+        normMeta.translationIssueReason = entry.reason;
+        if (typeof entry.repairAttempts === 'number') {
+          normMeta.translationRepairAttempts = Math.max(0, Math.floor(entry.repairAttempts));
+        }
+        if (
+          typeof entry.originalWordCount === 'number' &&
+          entry.originalWordCount > 0 &&
+          !normMeta.originalWordCount
+        ) {
+          normMeta.originalWordCount = entry.originalWordCount;
+        }
+
+        metaStore.put(normMeta);
+        updatedCount++;
+      };
+
+      const metaReq = metaStore.get(id);
+      const bodyReq = bodyStore.get(id);
+      const origReq = origStore.get(id);
+
+      metaReq.onsuccess = () => {
+        metaRow = metaReq.result as ChapterMeta | undefined;
+        applyEntry();
+      };
+      bodyReq.onsuccess = () => {
+        bodyRow = bodyReq.result as ChapterBodyRecord | undefined;
+        applyEntry();
+      };
+      origReq.onsuccess = () => {
+        origRow = origReq.result as ChapterOriginalRecord | undefined;
+        applyEntry();
+      };
+    });
+
+    tx.oncomplete = () => resolve(updatedCount);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('Sorunlu bölümler etiketlenemedi.'));
+  });
+}
+
+export async function upsertBookHighlight(
+  bookId: string,
+  highlight: Omit<BookHighlight, 'id' | 'createdAt'> & { id?: string; createdAt?: number }
+): Promise<BookHighlight[]> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('books', 'readwrite');
+    const store = tx.objectStore('books');
+    const getReq = store.get(bookId);
+    let nextHighlights: BookHighlight[] = [];
+
+    getReq.onsuccess = () => {
+      const book = getReq.result as Book | undefined;
+      if (!book) return;
+
+      const existing = normalizeHighlights(book.highlights, book.totalChapters);
+      const filtered = existing.filter(
+        (item) =>
+          !(
+            item.chapterIndex === highlight.chapterIndex &&
+            item.paragraphIndex === highlight.paragraphIndex
+          )
+      );
+
+      const candidate: BookHighlight = {
+        id:
+          highlight.id ||
+          `hl_${highlight.chapterIndex}_${highlight.paragraphIndex}_${Date.now()}`,
+        chapterIndex: highlight.chapterIndex,
+        chapterTitle: highlight.chapterTitle,
+        paragraphIndex: highlight.paragraphIndex,
+        excerpt: highlight.excerpt,
+        color: highlight.color,
+        note: highlight.note,
+        createdAt: highlight.createdAt || Date.now()
+      };
+
+      nextHighlights = normalizeHighlights([...filtered, candidate], book.totalChapters);
+      book.highlights = nextHighlights;
+      store.put(normalizeBook(book));
+    };
+    getReq.onerror = () => reject(getReq.error);
+
+    tx.oncomplete = () => resolve(nextHighlights);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('Yer imi kaydedilemedi.'));
+  });
+}
+
+export async function removeBookHighlight(
+  bookId: string,
+  chapterIndex: number,
+  paragraphIndex: number
+): Promise<BookHighlight[]> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('books', 'readwrite');
+    const store = tx.objectStore('books');
+    const getReq = store.get(bookId);
+    let nextHighlights: BookHighlight[] = [];
+
+    getReq.onsuccess = () => {
+      const book = getReq.result as Book | undefined;
+      if (!book) return;
+
+      const existing = normalizeHighlights(book.highlights, book.totalChapters);
+      nextHighlights = existing.filter(
+        (item) =>
+          !(item.chapterIndex === chapterIndex && item.paragraphIndex === paragraphIndex)
+      );
+      book.highlights = nextHighlights;
+      store.put(normalizeBook(book));
+    };
+    getReq.onerror = () => reject(getReq.error);
+
+    tx.oncomplete = () => resolve(nextHighlights);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('Yer imi kaldırılamadı.'));
+  });
+}
+
+export async function appendChaptersToBook(
+  bookId: string,
+  newChapters: Array<{ title: string; content: string }>,
+  options?: {
+    lastScrapedChapterUrl?: string | null;
+    embeddedImages?: EmbeddedImageAsset[];
+  }
+): Promise<{
+  bookId: string;
+  addedCount: number;
+  totalChapters: number;
+  addedMetas: ChapterMeta[];
+} | null> {
+  if (!Array.isArray(newChapters) || newChapters.length === 0) {
+    throw new Error('Eklenecek yeni bölüm bulunamadı.');
+  }
+
+  const preparedEmbedded = await prepareEmbeddedImagesWithBytes(options?.embeddedImages);
+  const now = Date.now();
+  return runWithDbRetry(
+    (db) =>
+      new Promise((resolve, reject) => {
+        const tx = db.transaction(
+          ['books', 'chapterMeta', 'chapterBodies', 'images'],
+          'readwrite'
+        );
+        const bookStore = tx.objectStore('books');
+        const metaStore = tx.objectStore('chapterMeta');
+        const bodyStore = tx.objectStore('chapterBodies');
+        const imgStore = tx.objectStore('images');
+        const compoundIndex = metaStore.index('book_index');
+
+        let resultInfo: {
+          bookId: string;
+          addedCount: number;
+          totalChapters: number;
+          addedMetas: ChapterMeta[];
+        } | null = null;
+        const bookReq = bookStore.get(bookId);
+
+        bookReq.onsuccess = () => {
+          const book = bookReq.result as Book | undefined;
+          if (!book) return;
+
+          const range = IDBKeyRange.bound(
+            [bookId, -1],
+            [bookId, Number.MAX_SAFE_INTEGER]
+          );
+          const lastReq = compoundIndex.openCursor(range, 'prev');
+
+          lastReq.onsuccess = (event) => {
+            const cursor = (event.target as IDBRequest<IDBCursorWithValue | null>).result;
+            const maxIndex =
+              cursor && typeof cursor.value.index === 'number' ? cursor.value.index : -1;
+            const startIndex = maxIndex + 1;
+            const existingTotal = Math.max(book.totalChapters || 0, maxIndex + 1);
+            const addedMetas: ChapterMeta[] = [];
+
+            for (const asset of preparedEmbedded) {
+              imgStore.put({
+                id: asset.id,
+                bookId,
+                kind: 'epub_image',
+                bytes: asset.bytes,
+                mimeType: asset.mimeType,
+                createdAt: now
+              } satisfies ImageRecord);
+            }
+
+            let inlineImgSeq = 0;
+            newChapters.forEach((ch, offset) => {
+              const idx = startIndex + offset;
+              const chId = `${bookId}_${idx}`;
+              const extracted = extractEmbeddedImagesFromHtml(
+                bookId,
+                ch.content || '',
+                inlineImgSeq
+              );
+              inlineImgSeq += extracted.images.length;
+
+              for (const asset of extracted.images) {
+                imgStore.put({
+                  id: asset.id,
+                  bookId,
+                  kind: 'epub_image',
+                  bytes: asset.bytes,
+                  blob: asset.bytes ? undefined : asset.blob,
+                  mimeType: asset.mimeType,
+                  createdAt: now
+                } satisfies ImageRecord);
+              }
+
+          const metaRow: ChapterMeta = {
+            id: chId,
+            bookId,
+            index: idx,
+            title: ch.title || `Bölüm ${idx + 1}`,
+            status: 'pending',
+            translationStatus: 'pending',
+            wordCount: countWordsFromHtml(extracted.html),
+            isTranslated: false,
+            hasOriginal: false,
+            translationRepairAttempts: 0
+          };
+          metaStore.put(metaRow);
+          bodyStore.put({
+            id: chId,
+            bookId,
+            content: extracted.html
+          } satisfies ChapterBodyRecord);
+          addedMetas.push(metaRow);
+        });
+
+        book.totalChapters = existingTotal + newChapters.length;
+        if (options?.lastScrapedChapterUrl) {
+          book.lastScrapedChapterUrl = options.lastScrapedChapterUrl;
+        }
+        bookStore.put(normalizeBook(book));
+        resultInfo = {
+          bookId,
+          addedCount: newChapters.length,
+          totalChapters: book.totalChapters,
+          addedMetas
+        };
+      };
+      lastReq.onerror = () => reject(lastReq.error);
+    };
+    bookReq.onerror = () => reject(bookReq.error);
+
+        tx.oncomplete = () => resolve(resultInfo);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error || new Error('Bölüm ekleme işlemi iptal edildi.'));
+      })
+  );
+}
+
+export async function getAllBookChapters(bookId: string): Promise<ChapterContent[]> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(['chapterMeta', 'chapterBodies'], 'readonly');
+    const metaStore = tx.objectStore('chapterMeta');
+    const bodyStore = tx.objectStore('chapterBodies');
+
+    const metaReq = metaStore.index('bookId').getAll(IDBKeyRange.only(bookId));
+    const bodyReq = bodyStore.index('bookId').getAll(IDBKeyRange.only(bookId));
+
+    let metas: ChapterMeta[] = [];
+    let bodies: ChapterBodyRecord[] = [];
+
+    metaReq.onsuccess = () => {
+      metas = (metaReq.result || []) as ChapterMeta[];
+    };
+    bodyReq.onsuccess = () => {
+      bodies = (bodyReq.result || []) as ChapterBodyRecord[];
+    };
+
+    tx.oncomplete = () => {
+      const bodyMap = new Map<string, string>();
+      for (const b of bodies) {
+        bodyMap.set(b.id, b.content);
+      }
+
+      const chapters: ChapterContent[] = metas.map((rawMeta) => {
+        const meta = normalizeChapterMetaRecord(rawMeta);
+        const chId = meta.id || `${bookId}_${meta.index}`;
+        const content = bodyMap.get(chId) ?? '';
+        return {
+          id: chId,
+          bookId,
+          index: meta.index,
+          title: meta.title,
+          content,
+          status: meta.status,
+          translationStatus: meta.translationStatus,
+          wordCount: meta.wordCount || countWordsFromHtml(content),
+          isTranslated: meta.isTranslated,
+          hasOriginalContent: Boolean(meta.hasOriginal),
+          translatedAt: meta.translatedAt,
+          translationRepairAttempts: meta.translationRepairAttempts,
+          translationIssueReason: meta.translationIssueReason,
+          originalWordCount: meta.originalWordCount
+        };
+      });
+
+      chapters.sort((a, b) => a.index - b.index);
+      resolve(chapters);
+    };
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function replaceBookChapters(
+  bookId: string,
+  chapters: Array<{ title: string; content: string; previousIndex?: number }>
+): Promise<Book | null> {
+  if (!Array.isArray(chapters) || chapters.length === 0) {
+    throw new Error('Kitapta en az bir bölüm kalmalıdır.');
+  }
+
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(
+      ['books', 'chapterMeta', 'chapterBodies', 'chapterOriginals'],
+      'readwrite'
+    );
+    const bookStore = tx.objectStore('books');
+    const metaStore = tx.objectStore('chapterMeta');
+    const bodyStore = tx.objectStore('chapterBodies');
+    const origStore = tx.objectStore('chapterOriginals');
+
+    let updatedBook: Book | null = null;
+    const bookReq = bookStore.get(bookId);
+
+    bookReq.onsuccess = () => {
+      const book = bookReq.result as Book | undefined;
+      if (!book) return;
+
+      const oldMetaReq = metaStore.index('bookId').getAll(IDBKeyRange.only(bookId));
+      const oldOrigReq = origStore.index('bookId').getAll(IDBKeyRange.only(bookId));
+
+      let oldMetas: ChapterMeta[] = [];
+      let oldOrigs: ChapterOriginalRecord[] = [];
+      let readsDone = 0;
+
+      const finishReplace = () => {
+        readsDone++;
+        if (readsDone < 2) return;
+
+        const oldMetaByIndex = new Map<number, ChapterMeta>();
+        for (const m of oldMetas) {
+          oldMetaByIndex.set(m.index, normalizeChapterMetaRecord(m));
+        }
+
+        const oldOrigByChId = new Map<string, ChapterOriginalRecord>();
+        for (const o of oldOrigs) {
+          oldOrigByChId.set(o.id, o);
+        }
+
+        // Delete existing chapter rows for bookId
+        deleteByBookIdIndex(metaStore, bookId);
+        deleteByBookIdIndex(bodyStore, bookId);
+        deleteByBookIdIndex(origStore, bookId);
+
+        const prevReadSet = new Set(normalizeReadChapters(book.readChapters, book.totalChapters));
+        const nextReadChapters: number[] = [];
+        let nextCurrentChapterIndex = Math.min(
+          Math.max(0, book.currentChapterIndex || 0),
+          chapters.length - 1
+        );
+        let remappedCurrent = false;
+
+        chapters.forEach((ch, idx) => {
+          const chId = `${bookId}_${idx}`;
+          const prevMeta =
+            typeof ch.previousIndex === 'number'
+              ? oldMetaByIndex.get(ch.previousIndex)
+              : undefined;
+          const prevOrig =
+            typeof ch.previousIndex === 'number'
+              ? oldOrigByChId.get(`${bookId}_${ch.previousIndex}`)
+              : undefined;
+
+          if (prevOrig) {
+            origStore.put({
+              ...prevOrig,
+              id: chId,
+              bookId
+            } satisfies ChapterOriginalRecord);
+          }
+
+          metaStore.put({
+            id: chId,
+            bookId,
+            index: idx,
+            title: ch.title || `Bölüm ${idx + 1}`,
+            status: prevMeta?.status || 'pending',
+            translationStatus: prevMeta?.translationStatus || 'pending',
+            wordCount: countWordsFromHtml(ch.content || ''),
+            isTranslated: Boolean(prevMeta?.isTranslated),
+            hasOriginal: Boolean(prevOrig),
+            translatedAt: prevMeta?.translatedAt,
+            translationRepairAttempts: prevMeta?.translationRepairAttempts || 0,
+            translationIssueReason: prevMeta?.translationIssueReason,
+            originalWordCount: prevMeta?.originalWordCount
+          } satisfies ChapterMeta);
+
+          bodyStore.put({
+            id: chId,
+            bookId,
+            content: ch.content || '<p></p>'
+          } satisfies ChapterBodyRecord);
+
+          if (typeof ch.previousIndex === 'number') {
+            if (prevReadSet.has(ch.previousIndex)) {
+              nextReadChapters.push(idx);
+            }
+            if (!remappedCurrent && ch.previousIndex === book.currentChapterIndex) {
+              nextCurrentChapterIndex = idx;
+              remappedCurrent = true;
+            }
+          }
+        });
+
+        book.totalChapters = chapters.length;
+        book.currentChapterIndex = nextCurrentChapterIndex;
+        book.readChapters = nextReadChapters;
+        updatedBook = normalizeBook(book);
+        bookStore.put(updatedBook);
+      };
+
+      oldMetaReq.onsuccess = () => {
+        oldMetas = (oldMetaReq.result || []) as ChapterMeta[];
+        finishReplace();
+      };
+      oldOrigReq.onsuccess = () => {
+        oldOrigs = (oldOrigReq.result || []) as ChapterOriginalRecord[];
+        finishReplace();
+      };
+    };
+    bookReq.onerror = () => reject(bookReq.error);
+
+    tx.oncomplete = () => resolve(updatedBook);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('Bölüm değişiklikleri kaydedilemedi.'));
+  });
+}
+
+function deleteBookInlineImagesOnly(
+  store: IDBObjectStore,
+  bookId: string,
+  preserveCoverId: string | null
+): void {
+  const index = store.index('bookId');
+  const req = index.openCursor(IDBKeyRange.only(bookId));
+  req.onsuccess = (event) => {
+    const cursor = (event.target as IDBRequest<IDBCursorWithValue | null>).result;
+    if (cursor) {
+      const val = cursor.value as ImageRecord | undefined;
+      if (!preserveCoverId || (val?.id !== preserveCoverId && val?.kind !== 'cover')) {
+        cursor.delete();
+      }
+      cursor.continue();
+    }
+  };
+}
+
+export async function restoreBookEntry(
+  book: Book,
+  chapters: Array<{ index: number; title: string; content: string }>,
+  targetBookIdOverride?: string
+): Promise<'added' | 'updated'> {
+  if (!book || !book.id) {
+    throw new Error('Yedekte geçersiz kitap kaydı var.');
+  }
+  if (!Array.isArray(chapters) || chapters.length === 0) {
+    throw new Error(`"${book.title}" için bölüm verisi bulunamadı.`);
+  }
+
+  const effectiveId = targetBookIdOverride || book.id;
+  const sortedChapters = [...chapters].sort((a, b) => a.index - b.index);
+
+  const coverResolved = await prepareCoverForStorage({
+    ...book,
+    id: effectiveId
+  });
+  const backupHasCover = Boolean(coverResolved.coverRecord || coverResolved.coverUrl);
+
+  const now = Date.now();
+  const outcome = await runWithDbRetry(
+    (db) =>
+      new Promise<'added' | 'updated'>((resolve, reject) => {
+        const tx = db.transaction(
+          ['books', 'chapterMeta', 'chapterBodies', 'chapterOriginals', 'images'],
+          'readwrite'
+        );
+        const bookStore = tx.objectStore('books');
+        const metaStore = tx.objectStore('chapterMeta');
+        const bodyStore = tx.objectStore('chapterBodies');
+        const origStore = tx.objectStore('chapterOriginals');
+        const imgStore = tx.objectStore('images');
+
+        let resultOutcome: 'added' | 'updated' = 'added';
+        const existingReq = bookStore.get(effectiveId);
+
+        existingReq.onsuccess = () => {
+          const existingBook = existingReq.result as Book | undefined;
+          const exists = Boolean(existingBook);
+          resultOutcome = exists ? 'updated' : 'added';
+
+          const preserveExistingCover =
+            exists &&
+            !backupHasCover &&
+            Boolean(existingBook?.coverImageId || existingBook?.cover);
+
+          if (exists) {
+            deleteByBookIdIndex(metaStore, effectiveId);
+            deleteByBookIdIndex(bodyStore, effectiveId);
+            deleteByBookIdIndex(origStore, effectiveId);
+            deleteBookInlineImagesOnly(
+              imgStore,
+              effectiveId,
+              preserveExistingCover ? existingBook?.coverImageId || `cover_${effectiveId}` : null
+            );
+          }
+
+          if (coverResolved.coverRecord) {
+            imgStore.put(coverResolved.coverRecord);
+          }
+
+          const finalCoverUrl = backupHasCover
+            ? coverResolved.coverUrl
+            : preserveExistingCover
+            ? existingBook?.cover ?? null
+            : null;
+          const finalCoverImageId = coverResolved.coverRecord
+            ? coverResolved.coverImageId
+            : preserveExistingCover
+            ? existingBook?.coverImageId ?? null
+            : null;
+
+          const normalizedBook = normalizeBook({
+            ...book,
+            id: effectiveId,
+            cover: finalCoverUrl,
+            coverImage: undefined,
+            coverImageId: finalCoverImageId,
+            totalChapters: sortedChapters.length
+          });
+
+          let inlineImgSeq = 0;
+          sortedChapters.forEach((ch, idx) => {
+            const chRec = ch as {
+              index: number;
+              title: string;
+              content: string;
+              translationStatus?: 'pending' | 'translated' | 'faulty';
+              translatedAt?: number;
+              translationRepairAttempts?: number;
+              translationIssueReason?: string;
+              originalWordCount?: number;
+            };
+            const chId = `${effectiveId}_${idx}`;
+            const extracted = extractEmbeddedImagesFromHtml(
+              effectiveId,
+              chRec.content || '<p></p>',
+              inlineImgSeq
+            );
+            inlineImgSeq += extracted.images.length;
+
+            for (const asset of extracted.images) {
+              imgStore.put({
+                id: asset.id,
+                bookId: effectiveId,
+                kind: 'epub_image',
+                bytes: asset.bytes,
+                blob: asset.bytes ? undefined : asset.blob,
+                mimeType: asset.mimeType,
+                createdAt: now
+              } satisfies ImageRecord);
+            }
+
+            const status: ChapterTranslationStatus =
+              chRec.translationStatus === 'translated'
+                ? 'translated'
+                : chRec.translationStatus === 'faulty'
+                ? 'faulty'
+                : 'pending';
+
+            metaStore.put({
+              id: chId,
+              bookId: effectiveId,
+              index: idx,
+              title: chRec.title || `Bölüm ${idx + 1}`,
+              status,
+              translationStatus: status,
+              wordCount: countWordsFromHtml(extracted.html),
+              isTranslated: status === 'translated',
+              hasOriginal: false,
+              translatedAt: chRec.translatedAt,
+              translationRepairAttempts: chRec.translationRepairAttempts || 0,
+              translationIssueReason: chRec.translationIssueReason,
+              originalWordCount: chRec.originalWordCount
+            } satisfies ChapterMeta);
+
+            bodyStore.put({
+              id: chId,
+              bookId: effectiveId,
+              content: extracted.html
+            } satisfies ChapterBodyRecord);
+          });
+
+          bookStore.put(normalizedBook);
+        };
+        existingReq.onerror = () => reject(existingReq.error);
+
+        tx.oncomplete = () => resolve(resultOutcome);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error || new Error('Yedek geri yükleme işlemi iptal edildi.'));
+      })
+  );
+
+  notifyBookCoverChanged(effectiveId);
+  return outcome;
+}
+
+export async function requestPersistentStorage(): Promise<boolean> {
+  if (typeof navigator === 'undefined' || !navigator.storage) {
+    return false;
+  }
+  try {
+    if (typeof navigator.storage.persisted === 'function') {
+      const already = await navigator.storage.persisted();
+      if (already) return true;
+    }
+    if (typeof navigator.storage.persist === 'function') {
+      return await navigator.storage.persist();
+    }
+  } catch {
+    // Ignore unsupported environments
+  }
+  return false;
+}
+
+export async function getStorageOverview(): Promise<StorageOverview> {
+  let persisted: boolean | null = null;
+  let usageBytes: number | null = null;
+  let quotaBytes: number | null = null;
+  const supported = typeof navigator !== 'undefined' && Boolean(navigator.storage);
+
+  if (supported) {
+    try {
+      if (typeof navigator.storage.persisted === 'function') {
+        persisted = await navigator.storage.persisted();
+      }
+    } catch {
+      persisted = null;
+    }
+
+    try {
+      if (typeof navigator.storage.estimate === 'function') {
+        const est = await navigator.storage.estimate();
+        usageBytes = typeof est.usage === 'number' ? est.usage : null;
+        quotaBytes = typeof est.quota === 'number' ? est.quota : null;
+      }
+    } catch {
+      // Ignore estimate errors
+    }
+  }
+
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(
+      ['books', 'chapterMeta', 'chapterBodies', 'chapterOriginals', 'images'],
+      'readonly'
+    );
+
+    const bookMap = new Map<string, BookStorageBreakdown>();
+
+    const ensureEntry = (bookId: string): BookStorageBreakdown => {
+      let existing = bookMap.get(bookId);
+      if (!existing) {
+        existing = {
+          bookId,
+          title: 'Bilinmeyen Kitap',
+          chapterCount: 0,
+          totalBytes: 0,
+          metaBytes: 0,
+          bodyBytes: 0,
+          originalBytes: 0,
+          imageBytes: 0
+        };
+        bookMap.set(bookId, existing);
+      }
+      return existing;
+    };
+
+    const bookCursor = tx.objectStore('books').openCursor();
+    bookCursor.onsuccess = (ev) => {
+      const cursor = (ev.target as IDBRequest<IDBCursorWithValue | null>).result;
+      if (!cursor) return;
+      const b = cursor.value as Book;
+      const entry = ensureEntry(b.id);
+      entry.title = b.title || 'Adsız Kitap';
+      entry.metaBytes += getUtf8ByteLength(JSON.stringify(b));
+      cursor.continue();
+    };
+
+    const metaCursor = tx.objectStore('chapterMeta').openCursor();
+    metaCursor.onsuccess = (ev) => {
+      const cursor = (ev.target as IDBRequest<IDBCursorWithValue | null>).result;
+      if (!cursor) return;
+      const m = cursor.value as ChapterMeta;
+      if (m.bookId) {
+        const entry = ensureEntry(m.bookId);
+        entry.chapterCount += 1;
+        entry.metaBytes += getUtf8ByteLength(JSON.stringify(m));
+      }
+      cursor.continue();
+    };
+
+    const bodyCursor = tx.objectStore('chapterBodies').openCursor();
+    bodyCursor.onsuccess = (ev) => {
+      const cursor = (ev.target as IDBRequest<IDBCursorWithValue | null>).result;
+      if (!cursor) return;
+      const b = cursor.value as ChapterBodyRecord;
+      if (b.bookId) {
+        const entry = ensureEntry(b.bookId);
+        entry.bodyBytes += getUtf8ByteLength(b.content || '');
+      }
+      cursor.continue();
+    };
+
+    const origCursor = tx.objectStore('chapterOriginals').openCursor();
+    origCursor.onsuccess = (ev) => {
+      const cursor = (ev.target as IDBRequest<IDBCursorWithValue | null>).result;
+      if (!cursor) return;
+      const o = cursor.value as ChapterOriginalRecord;
+      if (o.bookId) {
+        const entry = ensureEntry(o.bookId);
+        entry.originalBytes +=
+          getUtf8ByteLength(o.originalContent || '') + getUtf8ByteLength(o.originalTitle || '');
+      }
+      cursor.continue();
+    };
+
+    const imgCursor = tx.objectStore('images').openCursor();
+    imgCursor.onsuccess = (ev) => {
+      const cursor = (ev.target as IDBRequest<IDBCursorWithValue | null>).result;
+      if (!cursor) return;
+      const img = cursor.value as ImageRecord;
+      if (img.bookId) {
+        const entry = ensureEntry(img.bookId);
+        entry.imageBytes += img.bytes?.byteLength || img.blob?.size || 0;
+      }
+      cursor.continue();
+    };
+
+    tx.oncomplete = () => {
+      let appCalculatedBytes = 0;
+      const perBook: BookStorageBreakdown[] = [];
+      for (const entry of bookMap.values()) {
+        entry.totalBytes =
+          entry.metaBytes + entry.bodyBytes + entry.originalBytes + entry.imageBytes;
+        appCalculatedBytes += entry.totalBytes;
+        perBook.push(entry);
+      }
+      perBook.sort((a, b) => b.totalBytes - a.totalBytes);
+      resolve({
+        supported,
+        persisted,
+        usageBytes,
+        quotaBytes,
+        appCalculatedBytes,
+        perBook
+      });
+    };
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export interface SavedBackupDirectoryRecord {
+  id: 'primary_backup_dir';
+  handle: FileSystemDirectoryHandleLike;
+  folderName: string;
+  updatedAt: number;
+}
+
+export async function saveBackupDirectoryHandle(
+  handle: FileSystemDirectoryHandleLike,
+  folderName: string
+): Promise<void> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('backupTargets', 'readwrite');
+    tx.objectStore('backupTargets').put({
+      id: 'primary_backup_dir',
+      handle,
+      folderName: folderName || handle.name || 'Yedek Klasörü',
+      updatedAt: Date.now()
+    } satisfies SavedBackupDirectoryRecord);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function getBackupDirectoryHandle(): Promise<SavedBackupDirectoryRecord | null> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('backupTargets', 'readonly');
+    const req = tx.objectStore('backupTargets').get('primary_backup_dir');
+    req.onsuccess = () => {
+      resolve((req.result as SavedBackupDirectoryRecord | undefined) || null);
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function clearBackupDirectoryHandle(): Promise<void> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('backupTargets', 'readwrite');
+    tx.objectStore('backupTargets').delete('primary_backup_dir');
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function saveDownloadJob(job: DownloadJobRecord): Promise<void> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('jobs', 'readwrite');
+    tx.objectStore('jobs').put(job);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function getDownloadJob(jobId: string): Promise<DownloadJobRecord | undefined> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('jobs', 'readonly');
+    const req = tx.objectStore('jobs').get(jobId);
+    req.onsuccess = () => resolve(req.result as DownloadJobRecord | undefined);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function getAllDownloadJobs(): Promise<DownloadJobRecord[]> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('jobs', 'readonly');
+    const req = tx.objectStore('jobs').getAll();
+    req.onsuccess = () => {
+      const list = (req.result || []) as DownloadJobRecord[];
+      list.sort((a, b) => (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt));
+      resolve(list);
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function getDownloadJobsByBookId(bookId: string): Promise<DownloadJobRecord[]> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('jobs', 'readonly');
+    const req = tx.objectStore('jobs').index('bookId').getAll(IDBKeyRange.only(bookId));
+    req.onsuccess = () => {
+      const list = (req.result || []) as DownloadJobRecord[];
+      list.sort((a, b) => (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt));
+      resolve(list);
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function deleteDownloadJob(jobId: string): Promise<void> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('jobs', 'readwrite');
+    tx.objectStore('jobs').delete(jobId);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function upsertScrapedChapterAtIndex(params: {
+  bookId: string;
+  chapterIndex: number;
+  title: string;
+  content: string;
+  sourceUrl?: string | null;
+  ensureBook?: Book;
+}): Promise<{
+  bookId: string;
+  created: boolean;
+  totalChapters: number;
+  addedMeta: ChapterMeta;
+} | null> {
+  const coverResolved = params.ensureBook
+    ? await prepareCoverForStorage(params.ensureBook)
+    : null;
+  const now = Date.now();
+  const chId = `${params.bookId}_${params.chapterIndex}`;
+
+  const result = await runWithDbRetry(
+    (db) =>
+      new Promise<{
+        bookId: string;
+        created: boolean;
+        totalChapters: number;
+        addedMeta: ChapterMeta;
+      } | null>((resolve, reject) => {
+        const tx = db.transaction(
+          ['books', 'chapterMeta', 'chapterBodies', 'chapterOriginals', 'images'],
+          'readwrite'
+        );
+        const bookStore = tx.objectStore('books');
+        const metaStore = tx.objectStore('chapterMeta');
+        const bodyStore = tx.objectStore('chapterBodies');
+        const origStore = tx.objectStore('chapterOriginals');
+        const imgStore = tx.objectStore('images');
+
+        let resultInfo: {
+          bookId: string;
+          created: boolean;
+          totalChapters: number;
+          addedMeta: ChapterMeta;
+        } | null = null;
+
+        const bookReq = bookStore.get(params.bookId);
+        bookReq.onsuccess = () => {
+          const existingBook = bookReq.result as Book | undefined;
+          let targetBook: Book | undefined = existingBook;
+          let created = false;
+
+          if (!targetBook) {
+            if (!params.ensureBook || !coverResolved) {
+              return;
+            }
+            created = true;
+            if (coverResolved.coverRecord) {
+              imgStore.put(coverResolved.coverRecord);
+            }
+            targetBook = normalizeBook({
+              ...params.ensureBook,
+              cover: coverResolved.coverUrl,
+              coverImage: undefined,
+              coverImageId: coverResolved.coverImageId
+            });
+          }
+
+          const extracted = extractEmbeddedImagesFromHtml(
+            params.bookId,
+            params.content || '',
+            params.chapterIndex * 10
+          );
+          for (const asset of extracted.images) {
+            imgStore.put({
+              id: asset.id,
+              bookId: params.bookId,
+              kind: 'epub_image',
+              bytes: asset.bytes,
+              blob: asset.bytes ? undefined : asset.blob,
+              mimeType: asset.mimeType,
+              createdAt: now
+            } satisfies ImageRecord);
+          }
+
+          const metaRow: ChapterMeta = {
+            id: chId,
+            bookId: params.bookId,
+            index: params.chapterIndex,
+            title: params.title || `Bölüm ${params.chapterIndex + 1}`,
+            status: 'pending',
+            translationStatus: 'pending',
+            wordCount: countWordsFromHtml(extracted.html),
+            isTranslated: false,
+            hasOriginal: false,
+            translationRepairAttempts: 0
+          };
+
+          metaStore.put(metaRow);
+          bodyStore.put({
+            id: chId,
+            bookId: params.bookId,
+            content: extracted.html
+          } satisfies ChapterBodyRecord);
+          origStore.delete(chId);
+
+          const countReq = metaStore.index('bookId').count(IDBKeyRange.only(params.bookId));
+          countReq.onsuccess = () => {
+            if (!targetBook) return;
+            const actualCount = Math.max(1, Number(countReq.result) || 1);
+            targetBook.totalChapters = actualCount;
+            if (params.sourceUrl) {
+              targetBook.lastScrapedChapterUrl = params.sourceUrl;
+            }
+            bookStore.put(normalizeBook(targetBook));
+            resultInfo = {
+              bookId: params.bookId,
+              created,
+              totalChapters: actualCount,
+              addedMeta: metaRow
+            };
+          };
+          countReq.onerror = () => reject(countReq.error);
+        };
+        bookReq.onerror = () => reject(bookReq.error);
+
+        tx.oncomplete = () => resolve(resultInfo);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error || new Error('Bölüm kaydedilemedi.'));
+      })
+  );
+
+  if (result?.created) {
+    notifyBookCoverChanged(params.bookId);
+  }
+  return result;
+}
+
+export async function getBookMissingDownloadSummary(
+  bookId: string
+): Promise<BookMissingDownloadSummary> {
+  const jobs = await getDownloadJobsByBookId(bookId);
+  const byChapterIndex = new Map<
+    number,
+    {
+      jobId: string;
+      itemIndex: number;
+      bookChapterIndex: number;
+      url: string;
+      title: string;
+      isGeneratedPlaceholder?: boolean;
+      status: 'failed' | 'pending';
+    }
+  >();
+
+  let hasActiveJob = false;
+  // Traverse oldest -> newest so latest status per bookChapterIndex wins
+  const chronological = [...jobs].sort((a, b) => a.createdAt - b.createdAt);
+  for (const job of chronological) {
+    if (job.status === 'running' || job.status === 'queued') {
+      hasActiveJob = true;
+    }
+    for (const item of job.chapters) {
+      if (item.status === 'saved') {
+        byChapterIndex.delete(item.bookChapterIndex);
+      } else if (item.status === 'failed') {
+        byChapterIndex.set(item.bookChapterIndex, {
+          jobId: job.id,
+          itemIndex: item.index,
+          bookChapterIndex: item.bookChapterIndex,
+          url: item.url,
+          title: item.title,
+          isGeneratedPlaceholder: item.isGeneratedPlaceholder,
+          status: 'failed'
+        });
+      } else if (
+        (item.status === 'pending' || item.status === 'fetching') &&
+        job.status !== 'running' &&
+        job.status !== 'queued'
+      ) {
+        byChapterIndex.set(item.bookChapterIndex, {
+          jobId: job.id,
+          itemIndex: item.index,
+          bookChapterIndex: item.bookChapterIndex,
+          url: item.url,
+          title: item.title,
+          isGeneratedPlaceholder: item.isGeneratedPlaceholder,
+          status: 'pending'
+        });
+      }
+    }
+  }
+
+  const allMissing = Array.from(byChapterIndex.values()).sort(
+    (a, b) => a.bookChapterIndex - b.bookChapterIndex
+  );
+  const failedCount = allMissing.filter((m) => m.status === 'failed').length;
+  const pendingCount = allMissing.filter((m) => m.status === 'pending').length;
+
+  return {
+    bookId,
+    failedCount,
+    pendingCount,
+    hasActiveJob,
+    retryableChapters: allMissing.map(({ status: _s, ...rest }) => rest)
+  };
+}
+
+
