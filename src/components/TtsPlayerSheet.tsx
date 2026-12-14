@@ -23,6 +23,8 @@ import {
 } from 'lucide-react';
 import {
   AI_TURKISH_VOICES,
+  FREE_CLOUD_VOICE_ID,
+  FREE_CLOUD_VOICE_LABEL,
   PITCH_PROFILES,
   SUPPORTED_RATES
 } from '../services/tts';
@@ -848,6 +850,16 @@ export function TtsPlayerSheet({
                 onChange={(e) => onChangeVoice(e.target.value)}
                 className="w-full min-h-[42px] bg-[#09080E] text-[#E2E8F0] border border-[#2A2442] focus:border-[#8B5CF6] rounded-xl px-3 py-2 text-xs outline-none"
               >
+                <optgroup label="Önerilen · Kilit Ekranı Uyumlu (Ücretsiz)">
+                  <option value={FREE_CLOUD_VOICE_ID}>{FREE_CLOUD_VOICE_LABEL}</option>
+                </optgroup>
+                <optgroup label="Doğal Türkçe Sesler (Gemini AI)">
+                  {AI_TURKISH_VOICES.map((voice) => (
+                    <option key={voice.id} value={voice.id}>
+                      {voice.label}
+                    </option>
+                  ))}
+                </optgroup>
                 <optgroup label="Cihaz / Tarayıcı Türkçe Sesleri">
                   {ttsVoices.length === 0 ? (
                     <option value="browser:default">Tarayıcı Varsayılan (TR)</option>
@@ -859,14 +871,12 @@ export function TtsPlayerSheet({
                     ))
                   )}
                 </optgroup>
-                <optgroup label="Doğal Türkçe Sesler (AI)">
-                  {AI_TURKISH_VOICES.map((voice) => (
-                    <option key={voice.id} value={voice.id}>
-                      {voice.label}
-                    </option>
-                  ))}
-                </optgroup>
               </select>
+              <p className="text-[11px] text-[#94A3B8] leading-snug">
+                {ttsVoiceURI === FREE_CLOUD_VOICE_ID
+                  ? 'Ücretsiz Bulut Sesi kotasızdır ve kilit ekranında kesintisiz arka plan dinlemesi için önerilir.'
+                  : 'Kilit ekranında kesintisiz arka plan dinlemesi için Ücretsiz Bulut Sesi (Kilit Ekranı Uyumlu) önerilir.'}
+              </p>
             </div>
 
             {/* Pitch Profile */}
@@ -930,14 +940,15 @@ export function TtsPlayerSheet({
                     className="w-full min-h-[38px] bg-[#12101E] text-[#E2E8F0] border border-[#2A2442] focus:border-[#8B5CF6] rounded-xl px-2.5 py-1.5 text-xs outline-none"
                   >
                     <option value="auto">Otomatik Ton / Eşleştirilmiş Ses</option>
-                    {ttsVoices.map((voice) => (
-                      <option key={`dlg_${voice.voiceURI}`} value={voice.voiceURI}>
-                        {voice.name} {voice.lang ? `(${voice.lang})` : ''}
-                      </option>
-                    ))}
+                    <option value={FREE_CLOUD_VOICE_ID}>{FREE_CLOUD_VOICE_LABEL}</option>
                     {AI_TURKISH_VOICES.map((voice) => (
                       <option key={`dlg_${voice.id}`} value={voice.id}>
                         {voice.label}
+                      </option>
+                    ))}
+                    {ttsVoices.map((voice) => (
+                      <option key={`dlg_${voice.voiceURI}`} value={voice.voiceURI}>
+                        {voice.name} {voice.lang ? `(${voice.lang})` : ''}
                       </option>
                     ))}
                   </select>

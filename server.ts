@@ -557,6 +557,11 @@ async function startServer() {
     windowMs: 60_000,
     maxRequests: 60
   });
+  const freeTtsRateLimiter = createIpRateLimiter({
+    name: 'tts-free',
+    windowMs: 60_000,
+    maxRequests: 240
+  });
   const poolRateLimiter = createIpRateLimiter({
     name: 'pool',
     windowMs: 60_000,
@@ -1432,6 +1437,195 @@ async function startServer() {
       res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
     }
   });
+
+  const FREE_TTS_MAX_CHUNK_CHARS = 180;
+  const FREE_TTS_MAX_INPUT_CHARS = 4000;
+  const FREE_TTS_USER_AGENT =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+  const splitTextForFreeTts = (rawInput: string, maxLen = FREE_TTS_MAX_CHUNK_CHARS): string[] => {
+    const cleaned = rawInput.replace(/\s+/g, ' ').trim();
+    if (!cleaned) return [];
+
+    const sentences = cleaned
+      .split(/(?<=[.!?…]["”»'’)]*)\s+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const chunks: string[] = [];
+
+    const pushBoundedPiece = (piece: string) => {
+      let remaining = piece.trim();
+      while (remaining.length > maxLen) {
+        const windowSlice = remaining.slice(0, maxLen + 1);
+        let splitIdx = -1;
+
+        for (const sep of ['; ', ', ', ': ', ' — ', ' – ', ' - ']) {
+          const idx = windowSlice.lastIndexOf(sep);
+          if (idx >= Math.floor(maxLen * 0.35)) {
+            splitIdx = Math.max(splitIdx, idx + sep.length - 1);
+          }
+        }
+        if (splitIdx === -1) {
+          const spaceIdx = windowSlice.lastIndexOf(' ');
+          if (spaceIdx >= Math.floor(maxLen * 0.25)) {
+            splitIdx = spaceIdx;
+          }
+        }
+        if (splitIdx <= 0) {
+          splitIdx = maxLen;
+        }
+
+        const head = remaining.slice(0, splitIdx).trim();
+        if (head) chunks.push(head);
+        remaining = remaining.slice(splitIdx).trim();
+      }
+      if (remaining) {
+        chunks.push(remaining);
+      }
+    };
+
+    let current = '';
+    for (const sentence of sentences) {
+      if (sentence.length > maxLen) {
+        if (current) {
+          chunks.push(current);
+          current = '';
+        }
+        pushBoundedPiece(sentence);
+        continue;
+      }
+
+      if (!current) {
+        current = sentence;
+      } else if (current.length + 1 + sentence.length <= maxLen) {
+        current = `${current} ${sentence}`;
+      } else {
+        chunks.push(current);
+        current = sentence;
+      }
+    }
+    if (current) {
+      chunks.push(current);
+    }
+
+    return chunks.filter((c) => /[\p{L}\p{N}]/u.test(c));
+  };
+
+  const stripLeadingId3v2 = (buf: Buffer): Buffer => {
+    if (buf.length > 10 && buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33) {
+      const size =
+        ((buf[6] & 0x7f) << 21) |
+        ((buf[7] & 0x7f) << 14) |
+        ((buf[8] & 0x7f) << 7) |
+        (buf[9] & 0x7f);
+      const offset = 10 + size;
+      if (offset < buf.length) {
+        return buf.subarray(offset);
+      }
+    }
+    return buf;
+  };
+
+  const fetchFreeTtsChunkMp3 = async (chunk: string, lang: string): Promise<Buffer> => {
+    const url = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(
+      lang
+    )}&q=${encodeURIComponent(chunk)}`;
+
+    const upstream = await fetch(url, {
+      method: 'GET',
+      headers: {
+        'User-Agent': FREE_TTS_USER_AGENT,
+        Accept: 'audio/mpeg,audio/*;q=0.9,*/*;q=0.8',
+        Referer: 'https://translate.google.com/',
+      },
+      signal: AbortSignal.timeout(12_000),
+    });
+
+    if (!upstream.ok) {
+      throw new Error(`Ücretsiz TTS servisi HTTP ${upstream.status} döndürdü.`);
+    }
+
+    const arrayBuf = await upstream.arrayBuffer();
+    const buffer = Buffer.from(arrayBuf);
+    if (buffer.length === 0) {
+      throw new Error('Ücretsiz TTS servisinden boş ses verisi döndü.');
+    }
+    return buffer;
+  };
+
+  const handleFreeTtsRequest: express.RequestHandler = async (req, res) => {
+    try {
+      const rawText =
+        req.method === 'GET'
+          ? typeof req.query.q === 'string'
+            ? req.query.q
+            : typeof req.query.text === 'string'
+            ? req.query.text
+            : ''
+          : typeof req.body?.text === 'string'
+          ? req.body.text
+          : typeof req.body?.q === 'string'
+          ? req.body.q
+          : '';
+
+      const trimmed = rawText.trim().slice(0, FREE_TTS_MAX_INPUT_CHARS);
+      if (!trimmed) {
+        res.status(400).json({ error: 'Seslendirilecek metin boş olamaz.' });
+        return;
+      }
+
+      const rawLang =
+        req.method === 'GET'
+          ? typeof req.query.tl === 'string'
+            ? req.query.tl
+            : 'tr'
+          : typeof req.body?.tl === 'string'
+          ? req.body.tl
+          : 'tr';
+      const lang = /^[a-z]{2}(?:-[A-Z]{2})?$/i.test(rawLang.trim()) ? rawLang.trim() : 'tr';
+
+      const chunks = splitTextForFreeTts(trimmed, FREE_TTS_MAX_CHUNK_CHARS);
+      if (chunks.length === 0) {
+        res.status(400).json({ error: 'Seslendirilebilir metin bulunamadı.' });
+        return;
+      }
+
+      const buffers: Buffer[] = new Array(chunks.length);
+      const concurrency = 3;
+      for (let start = 0; start < chunks.length; start += concurrency) {
+        const slice = chunks.slice(start, start + concurrency);
+        const fetched = await Promise.all(
+          slice.map((chunk) => fetchFreeTtsChunkMp3(chunk, lang))
+        );
+        fetched.forEach((buf, offset) => {
+          const idx = start + offset;
+          buffers[idx] = idx === 0 ? buf : stripLeadingId3v2(buf);
+        });
+      }
+
+      const mergedMp3 = Buffer.concat(buffers);
+      res.setHeader('Content-Type', 'audio/mpeg');
+      res.setHeader('Content-Length', String(mergedMp3.length));
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.status(200).send(mergedMp3);
+    } catch (err: unknown) {
+      console.error('Free TTS API error:', err);
+      const status =
+        err instanceof Error && /HTTP\s+429/i.test(err.message)
+          ? 429
+          : 502;
+      res.status(status).json({
+        error:
+          status === 429
+            ? 'Ücretsiz seslendirme servisi geçici hız sınırına ulaştı. Lütfen kısa bir süre bekleyin.'
+            : 'Ücretsiz bulut seslendirme verisi alınamadı.',
+      });
+    }
+  };
+
+  app.get('/api/tts/free', freeTtsRateLimiter, requireOptionalAccessPin, handleFreeTtsRequest);
+  app.post('/api/tts/free', freeTtsRateLimiter, requireOptionalAccessPin, handleFreeTtsRequest);
 
   app.post(
     '/api/scraper/inspect',

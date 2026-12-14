@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from 'react';
 import { RefreshCw, Replace, Square, Volume2 } from 'lucide-react';
 import {
   AI_TURKISH_VOICES,
+  FREE_CLOUD_VOICE_ID,
+  FREE_CLOUD_VOICE_LABEL,
   FenrirTTS,
   PITCH_PROFILES,
   SUPPORTED_RATES
@@ -262,6 +264,16 @@ export function TermReplacerPanel({
             aria-label="Önizleme sesi"
             className="min-h-[38px] flex-1 min-w-[160px] bg-[#09080E] text-[#E2E8F0] border border-[#2A2442] focus:border-[#8B5CF6] rounded-lg px-2.5 py-1.5 text-xs outline-none truncate"
           >
+            <optgroup label="Önerilen · Kilit Ekranı Uyumlu (Ücretsiz)">
+              <option value={FREE_CLOUD_VOICE_ID}>{FREE_CLOUD_VOICE_LABEL}</option>
+            </optgroup>
+            <optgroup label="Doğal Türkçe Sesler (Gemini AI)">
+              {AI_TURKISH_VOICES.map((voice) => (
+                <option key={voice.id} value={voice.id}>
+                  {voice.label}
+                </option>
+              ))}
+            </optgroup>
             <optgroup label="Cihaz / Tarayıcı Türkçe Sesleri">
               {ttsVoices.length === 0 ? (
                 <option value="browser:default">Tarayıcı Varsayılan (TR)</option>
@@ -272,13 +284,6 @@ export function TermReplacerPanel({
                   </option>
                 ))
               )}
-            </optgroup>
-            <optgroup label="Doğal Türkçe Sesler">
-              {AI_TURKISH_VOICES.map((voice) => (
-                <option key={voice.id} value={voice.id}>
-                  {voice.label}
-                </option>
-              ))}
             </optgroup>
           </select>
 

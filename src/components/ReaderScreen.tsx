@@ -1199,8 +1199,9 @@ export function ReaderScreen({
       remainingWords = Math.max(0, Math.round(totalWords * (1 - scrollRatioState)));
     }
 
-    const isAiVoice = ttsVoiceURI.startsWith('ai:');
-    const baseWpm = isAiVoice ? 150 : 165;
+    const isCloudOrAiVoice =
+      ttsVoiceURI.startsWith('ai:') || ttsVoiceURI === 'cloud:free-tr';
+    const baseWpm = isCloudOrAiVoice ? 150 : 165;
     const effectiveWpm = Math.max(60, baseWpm * (ttsRate || 1));
     const minutesExact = remainingWords / effectiveWpm;
 

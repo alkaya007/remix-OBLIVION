@@ -27,6 +27,9 @@ export const PITCH_PROFILES: PitchProfile[] = [
   { id: 'bulut', label: 'Bulut (Pes)', pitch: 0.9 }
 ];
 
+export const FREE_CLOUD_VOICE_ID = 'cloud:free-tr';
+export const FREE_CLOUD_VOICE_LABEL = 'Ücretsiz Bulut Sesi (Kilit Ekranı Uyumlu)';
+
 export interface AiTurkishVoice {
   id: string;
   voiceName: string;
@@ -170,9 +173,10 @@ function loadSavedRate(): number {
 
 function loadSavedVoice(): string {
   try {
-    return localStorage.getItem(VOICE_STORAGE_KEY) || '';
+    const saved = localStorage.getItem(VOICE_STORAGE_KEY);
+    return saved && saved.trim() ? saved : FREE_CLOUD_VOICE_ID;
   } catch {
-    return '';
+    return FREE_CLOUD_VOICE_ID;
   }
 }
 
@@ -227,8 +231,16 @@ function isGoogleVoice(voice: SpeechSynthesisVoice): boolean {
   return (voice.name || '').toLowerCase().includes('google');
 }
 
-function isAiVoiceId(voiceURI: string): boolean {
+export function isFreeCloudVoiceId(voiceURI: string): boolean {
+  return voiceURI === FREE_CLOUD_VOICE_ID;
+}
+
+export function isAiVoiceId(voiceURI: string): boolean {
   return voiceURI.startsWith('ai:');
+}
+
+export function isPersistentAudioVoiceId(voiceURI: string): boolean {
+  return isAiVoiceId(voiceURI) || isFreeCloudVoiceId(voiceURI);
 }
 
 /**
@@ -567,14 +579,14 @@ class FenrirTTSEngine {
     });
     this.voices = sorted;
 
-    if (!isAiVoiceId(this.voiceURI)) {
+    if (!isPersistentAudioVoiceId(this.voiceURI)) {
       if (sorted.length > 0) {
         const exists = sorted.some((v) => v.voiceURI === this.voiceURI);
         if (!exists && this.voiceURI !== 'browser:default') {
-          this.voiceURI = sorted[0].voiceURI;
+          this.voiceURI = FREE_CLOUD_VOICE_ID;
         }
       } else if (!this.voiceURI) {
-        this.voiceURI = AI_TURKISH_VOICES[0].id;
+        this.voiceURI = FREE_CLOUD_VOICE_ID;
       }
     }
 
@@ -630,7 +642,7 @@ class FenrirTTSEngine {
   private runBackgroundPlaybackTick(): void {
     if (this.status !== 'playing') return;
 
-    if (isAiVoiceId(this.voiceURI) || !synth) return;
+    if (isPersistentAudioVoiceId(this.voiceURI) || !synth) return;
 
     if (synth.paused) {
       try {
@@ -721,7 +733,7 @@ class FenrirTTSEngine {
     this.visibilityListenerBound = true;
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') {
-        if (this.status === 'playing' && isAiVoiceId(this.voiceURI)) {
+        if (this.status === 'playing' && isPersistentAudioVoiceId(this.voiceURI)) {
           const fromEnd =
             this.activeAudioBatchEndIndex >= this.currentIndex
               ? this.activeAudioBatchEndIndex
@@ -733,7 +745,7 @@ class FenrirTTSEngine {
 
       // Page became visible again: re-sync audio playback, UI progress, and prefetch depth
       if (this.status === 'playing') {
-        if (isAiVoiceId(this.voiceURI)) {
+        if (isPersistentAudioVoiceId(this.voiceURI)) {
           const audio = this.persistentAudio;
           if (audio) {
             this.syncPersistentAudioRate(audio);
@@ -795,7 +807,7 @@ class FenrirTTSEngine {
     if (this.status !== 'playing') return;
     // Do not pretend browser speechSynthesis holds a real background media session when hidden
     if (
-      !isAiVoiceId(this.voiceURI) &&
+      !isPersistentAudioVoiceId(this.voiceURI) &&
       typeof document !== 'undefined' &&
       document.visibilityState === 'hidden'
     ) {
@@ -1080,18 +1092,18 @@ class FenrirTTSEngine {
   primePlayback(): void {
     FenrirMediaSession.primePlayback();
     const audio = this.ensurePersistentAudio();
-    if (audio && isAiVoiceId(this.voiceURI)) {
+    if (audio && isPersistentAudioVoiceId(this.voiceURI)) {
       this.switchToSilentBridge(this.activePlaybackId || 'prime');
     }
   }
 
   isBrowserSpeechActive(): boolean {
-    return Boolean(!isAiVoiceId(this.voiceURI) && this.status === 'playing' && synth && (synth.speaking || synth.pending));
+    return Boolean(!isPersistentAudioVoiceId(this.voiceURI) && this.status === 'playing' && synth && (synth.speaking || synth.pending));
   }
 
   isPlaybackProtectedFromPause(): boolean {
     if (this.status !== 'playing') return false;
-    if (!isAiVoiceId(this.voiceURI)) {
+    if (!isPersistentAudioVoiceId(this.voiceURI)) {
       return this.isBrowserSpeechActive();
     }
     return (
@@ -1379,7 +1391,7 @@ class FenrirTTSEngine {
     if (resetPrefetch) {
       this.clearPrefetchPipeline();
     }
-    if (preserveAiBridge && isAiVoiceId(this.voiceURI)) {
+    if (preserveAiBridge && isPersistentAudioVoiceId(this.voiceURI)) {
       this.switchToSilentBridge('transition');
     } else {
       this.pausePersistentAudioToIdle();
@@ -1445,22 +1457,44 @@ class FenrirTTSEngine {
     this.flushRetiredBlobUrls();
   }
 
-  private resolveEffectiveAiVoice(isDialogue: boolean): AiTurkishVoice {
+  private resolveEffectiveAiVoice(
+    isDialogue: boolean
+  ): { id: string; voiceName: string; engine: 'ai' | 'free_cloud' } {
     if (this.dialogueSeparationEnabled && isDialogue) {
+      if (isFreeCloudVoiceId(this.dialogueVoiceURI)) {
+        return {
+          id: FREE_CLOUD_VOICE_ID,
+          voiceName: FREE_CLOUD_VOICE_ID,
+          engine: 'free_cloud'
+        };
+      }
       if (this.dialogueVoiceURI && isAiVoiceId(this.dialogueVoiceURI)) {
         const chosen = AI_TURKISH_VOICES.find((v) => v.id === this.dialogueVoiceURI);
-        if (chosen) return chosen;
+        if (chosen) return { ...chosen, engine: 'ai' };
       }
-      const pairedId = COMPLEMENTARY_AI_VOICE[this.voiceURI];
-      if (pairedId) {
-        const paired = AI_TURKISH_VOICES.find((v) => v.id === pairedId);
-        if (paired) return paired;
+      if (isAiVoiceId(this.voiceURI)) {
+        const pairedId = COMPLEMENTARY_AI_VOICE[this.voiceURI];
+        if (pairedId) {
+          const paired = AI_TURKISH_VOICES.find((v) => v.id === pairedId);
+          if (paired) return { ...paired, engine: 'ai' };
+        }
       }
     }
-    return AI_TURKISH_VOICES.find((v) => v.id === this.voiceURI) || AI_TURKISH_VOICES[0];
+    if (isFreeCloudVoiceId(this.voiceURI)) {
+      return {
+        id: FREE_CLOUD_VOICE_ID,
+        voiceName: FREE_CLOUD_VOICE_ID,
+        engine: 'free_cloud'
+      };
+    }
+    const found = AI_TURKISH_VOICES.find((v) => v.id === this.voiceURI) || AI_TURKISH_VOICES[0];
+    return { ...found, engine: 'ai' };
   }
 
   private buildAiCacheKey(text: string, voiceName: string): string {
+    if (voiceName === FREE_CLOUD_VOICE_ID) {
+      return `${FREE_CLOUD_VOICE_ID}|${text}`;
+    }
     return `${voiceName}|${this.pitchProfile}|${text}`;
   }
 
@@ -1488,6 +1522,22 @@ class FenrirTTSEngine {
         cacheKey: this.buildAiCacheKey(safeText, firstVoice.voiceName),
         sentences: first ? [first] : [],
         slices: first ? [{ sentence: first, startFrac: 0, endFrac: 1 }] : []
+      };
+    }
+
+    // For Free Cloud TTS, keep 1 sentence per request so prefetching & sentence highlighting stay exact and snappy
+    if (firstVoice.engine === 'free_cloud') {
+      return {
+        startIndex,
+        endIndex: startIndex,
+        voiceName: firstVoice.voiceName,
+        spokenText: firstSpoken.slice(0, SERVER_MAX_TTS_CHARS),
+        cacheKey: this.buildAiCacheKey(
+          firstSpoken.slice(0, SERVER_MAX_TTS_CHARS),
+          firstVoice.voiceName
+        ),
+        sentences: [first],
+        slices: [{ sentence: first, startFrac: 0, endFrac: 1 }]
       };
     }
 
@@ -1560,6 +1610,35 @@ class FenrirTTSEngine {
     }
 
     const fetchPromise = (async () => {
+      if (voiceName === FREE_CLOUD_VOICE_ID) {
+        const res = await apiFetch('/api/tts/free', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text, tl: 'tr' }),
+          signal
+        });
+
+        if (!res.ok) {
+          const errPayload = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(
+            errPayload.error || 'Ücretsiz bulut seslendirme verisi alınamadı.'
+          );
+        }
+
+        const rawBlob = await res.blob();
+        if (!rawBlob || rawBlob.size === 0) {
+          throw new Error('Ücretsiz bulut seslendirme boş ses döndürdü.');
+        }
+
+        const mp3Blob =
+          rawBlob.type && rawBlob.type.includes('audio/')
+            ? rawBlob
+            : new Blob([rawBlob], { type: 'audio/mpeg' });
+        const blobUrl = URL.createObjectURL(mp3Blob);
+        this.setCacheEntry(cacheKey, blobUrl);
+        return blobUrl;
+      }
+
       const res = await apiFetch('/api/tts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1629,7 +1708,7 @@ class FenrirTTSEngine {
   }
 
   private pumpPrefetchQueue(): void {
-    if (!isAiVoiceId(this.voiceURI)) return;
+    if (!isPersistentAudioVoiceId(this.voiceURI)) return;
     if (!this.prefetchAbortController) {
       this.prefetchAbortController = new AbortController();
     }
@@ -1660,7 +1739,7 @@ class FenrirTTSEngine {
   }
 
   private prefetchNextAiSegments(fromEndIndex: number): void {
-    if (!isAiVoiceId(this.voiceURI) || this.sentences.length === 0) return;
+    if (!isPersistentAudioVoiceId(this.voiceURI) || this.sentences.length === 0) return;
 
     const upcomingBatches: AiSpeechBatch[] = [];
     let cursor = fromEndIndex + 1;
@@ -1969,7 +2048,7 @@ class FenrirTTSEngine {
       if (
         this.dialogueVoiceURI &&
         this.dialogueVoiceURI !== 'auto' &&
-        !isAiVoiceId(this.dialogueVoiceURI)
+        !isPersistentAudioVoiceId(this.dialogueVoiceURI)
       ) {
         voiceOverrideUri = this.dialogueVoiceURI;
       } else {
@@ -2093,7 +2172,7 @@ class FenrirTTSEngine {
     const playbackId = `pb_${Date.now()}_${++this.playbackCounter}`;
     this.activePlaybackId = playbackId;
 
-    if (isAiVoiceId(this.voiceURI)) {
+    if (isPersistentAudioVoiceId(this.voiceURI)) {
       void this.speakWithAi(sentence, spokenText, playbackId);
     } else {
       this.speakWithBrowser(sentence, spokenText, playbackId, delayBeforeSpeak);
@@ -2101,7 +2180,7 @@ class FenrirTTSEngine {
   }
 
   private getEffectiveBaseWpm(): number {
-    return isAiVoiceId(this.voiceURI) ? 150 : 165;
+    return isPersistentAudioVoiceId(this.voiceURI) ? 150 : 165;
   }
 
   setChapterParagraphs(
@@ -2415,9 +2494,11 @@ class FenrirTTSEngine {
     const playbackId = `prev_${Date.now()}_${++this.playbackCounter}`;
     this.activePlaybackId = playbackId;
 
-    if (isAiVoiceId(this.voiceURI)) {
-      const aiVoice =
-        AI_TURKISH_VOICES.find((v) => v.id === this.voiceURI) || AI_TURKISH_VOICES[0];
+    if (isPersistentAudioVoiceId(this.voiceURI)) {
+      const voiceName = isFreeCloudVoiceId(this.voiceURI)
+        ? FREE_CLOUD_VOICE_ID
+        : (AI_TURKISH_VOICES.find((v) => v.id === this.voiceURI) || AI_TURKISH_VOICES[0])
+            .voiceName;
       const controller = new AbortController();
       this.activeAbortController = controller;
 
@@ -2429,7 +2510,7 @@ class FenrirTTSEngine {
           }
           const objectUrl = await this.fetchAiAudioUrl(
             spokenText,
-            aiVoice.voiceName,
+            voiceName,
             controller.signal
           );
           if (playbackId !== this.activePlaybackId || !this.isPreview) return;
@@ -2437,7 +2518,7 @@ class FenrirTTSEngine {
             mode: 'preview',
             loop: false,
             playbackRate: this.rate,
-            volume: this.computeEffectiveAudioVolume(aiVoice.voiceName),
+            volume: this.computeEffectiveAudioVolume(voiceName),
             playbackId,
             sentence: null
           });
@@ -2541,7 +2622,7 @@ class FenrirTTSEngine {
     if (this.status === 'playing' || this.status === 'paused') {
       this.syncMediaSessionPosition();
     }
-    if (isAiVoiceId(this.voiceURI)) {
+    if (isPersistentAudioVoiceId(this.voiceURI)) {
       if (
         this.persistentAudio &&
         (this.audioMode === 'speech' || this.audioMode === 'preview')
@@ -2565,7 +2646,7 @@ class FenrirTTSEngine {
     }
     this.clearPrefetchPipeline();
     if (this.status === 'playing') {
-      const hadActiveSynth = this.cancelSpeechInternal(isAiVoiceId(this.voiceURI), true);
+      const hadActiveSynth = this.cancelSpeechInternal(isPersistentAudioVoiceId(this.voiceURI), true);
       this.speakCurrent(hadActiveSynth);
     }
     return this.voiceURI;
@@ -2583,7 +2664,7 @@ class FenrirTTSEngine {
     }
     this.clearPrefetchPipeline();
     if (this.status === 'playing') {
-      const hadActiveSynth = this.cancelSpeechInternal(isAiVoiceId(this.voiceURI), true);
+      const hadActiveSynth = this.cancelSpeechInternal(isPersistentAudioVoiceId(this.voiceURI), true);
       this.speakCurrent(hadActiveSynth);
     }
     return this.pitchProfile;
@@ -2598,7 +2679,7 @@ class FenrirTTSEngine {
     }
     this.clearPrefetchPipeline();
     if (this.status === 'playing') {
-      const hadActiveSynth = this.cancelSpeechInternal(isAiVoiceId(this.voiceURI), true);
+      const hadActiveSynth = this.cancelSpeechInternal(isPersistentAudioVoiceId(this.voiceURI), true);
       this.speakCurrent(hadActiveSynth);
     }
     return this.dialogueSeparationEnabled;
@@ -2612,7 +2693,7 @@ class FenrirTTSEngine {
       // Ignore
     }
     if (this.status === 'playing' && this.dialogueSeparationEnabled) {
-      const hadActiveSynth = this.cancelSpeechInternal(isAiVoiceId(this.voiceURI));
+      const hadActiveSynth = this.cancelSpeechInternal(isPersistentAudioVoiceId(this.voiceURI));
       this.speakCurrent(hadActiveSynth);
     }
     return this.dialogueVoiceURI;
