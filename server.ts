@@ -1591,18 +1591,12 @@ async function startServer() {
         return;
       }
 
-      const buffers: Buffer[] = new Array(chunks.length);
-      const concurrency = 3;
-      for (let start = 0; start < chunks.length; start += concurrency) {
-        const slice = chunks.slice(start, start + concurrency);
-        const fetched = await Promise.all(
-          slice.map((chunk) => fetchFreeTtsChunkMp3(chunk, lang))
-        );
-        fetched.forEach((buf, offset) => {
-          const idx = start + offset;
-          buffers[idx] = idx === 0 ? buf : stripLeadingId3v2(buf);
-        });
-      }
+      const rawBuffers = await Promise.all(
+        chunks.map((chunk) => fetchFreeTtsChunkMp3(chunk, lang))
+      );
+      const buffers = rawBuffers.map((buf, idx) =>
+        idx === 0 ? buf : stripLeadingId3v2(buf)
+      );
 
       const mergedMp3 = Buffer.concat(buffers);
       res.setHeader('Content-Type', 'audio/mpeg');

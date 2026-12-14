@@ -436,12 +436,12 @@ export function splitParagraphsIntoSentences(
 }
 
 const MAX_CACHE_ENTRIES = 32;
-const PREFETCH_BATCH_DEPTH = 5;
-const PREFETCH_CONCURRENCY = 2;
+const PREFETCH_BATCH_DEPTH = 4;
+const PREFETCH_CONCURRENCY = 3;
 const AI_FETCH_TIMEOUT_MS = 20_000;
-const BATCH_TARGET_MIN_CHARS = 300;
-const BATCH_TARGET_MAX_CHARS = 500;
-const BATCH_MAX_SENTENCES = 3;
+const BLOCK_TARGET_MIN_CHARS = 700;
+const BLOCK_TARGET_MAX_CHARS = 900;
+const BLOCK_HARD_MAX_CHARS = 980;
 const SERVER_MAX_TTS_CHARS = 3900;
 
 interface AiBatchSlice {
@@ -453,6 +453,8 @@ interface AiBatchSlice {
 interface AiSpeechBatch {
   startIndex: number;
   endIndex: number;
+  startParagraphIndex: number;
+  endParagraphIndex: number;
   voiceName: string;
   spokenText: string;
   cacheKey: string;
@@ -509,6 +511,8 @@ class FenrirTTSEngine {
   private activeAudioPlaybackId = '';
   private activeAudioSentence: SpeechSentence | null = null;
   private activeAudioBatchEndIndex = -1;
+  private activeAudioBatchStartParagraphIndex = -1;
+  private activeAudioBatchEndParagraphIndex = -1;
   private activeAudioBatchSlices: AiBatchSlice[] = [];
   private isSwappingAudioSrc = false;
   private lastAudioSrcSwapAt = 0;
@@ -639,10 +643,44 @@ class FenrirTTSEngine {
     }
   }
 
+  private scaleDelayByRate(baseDelayMs: number, minDelayMs = 0): number {
+    const effectiveRate = Number.isFinite(this.rate) && this.rate > 0 ? this.rate : 1;
+    return Math.max(minDelayMs, Math.round(baseDelayMs / effectiveRate));
+  }
+
+  private syncProgressFromActiveAudioTime(audio: HTMLAudioElement): void {
+    if (
+      this.audioMode !== 'speech' ||
+      this.status !== 'playing' ||
+      this.activeAudioPlaybackId !== this.activePlaybackId ||
+      this.activeAudioBatchSlices.length <= 1
+    ) {
+      return;
+    }
+    const duration = audio.duration;
+    if (!Number.isFinite(duration) || duration <= 0) return;
+    const frac = Math.max(0, Math.min(0.9999, audio.currentTime / duration));
+    const matched =
+      this.activeAudioBatchSlices.find((s) => frac >= s.startFrac && frac < s.endFrac) ||
+      this.activeAudioBatchSlices[this.activeAudioBatchSlices.length - 1];
+    if (matched && matched.sentence.index !== this.currentIndex) {
+      this.currentIndex = matched.sentence.index;
+      this.activeAudioSentence = matched.sentence;
+      this.emitSentenceProgress(matched.sentence);
+    }
+  }
+
   private runBackgroundPlaybackTick(): void {
     if (this.status !== 'playing') return;
 
-    if (isPersistentAudioVoiceId(this.voiceURI) || !synth) return;
+    if (isPersistentAudioVoiceId(this.voiceURI)) {
+      if (this.persistentAudio && !this.persistentAudio.paused) {
+        this.syncProgressFromActiveAudioTime(this.persistentAudio);
+      }
+      return;
+    }
+
+    if (!synth) return;
 
     if (synth.paused) {
       try {
@@ -978,25 +1016,7 @@ class FenrirTTSEngine {
     });
 
     audio.addEventListener('timeupdate', () => {
-      if (
-        this.audioMode !== 'speech' ||
-        this.status !== 'playing' ||
-        this.activeAudioPlaybackId !== this.activePlaybackId ||
-        this.activeAudioBatchSlices.length <= 1
-      ) {
-        return;
-      }
-      const duration = audio.duration;
-      if (!Number.isFinite(duration) || duration <= 0) return;
-      const frac = Math.max(0, Math.min(0.9999, audio.currentTime / duration));
-      const matched =
-        this.activeAudioBatchSlices.find((s) => frac >= s.startFrac && frac < s.endFrac) ||
-        this.activeAudioBatchSlices[this.activeAudioBatchSlices.length - 1];
-      if (matched && matched.sentence.index !== this.currentIndex) {
-        this.currentIndex = matched.sentence.index;
-        this.activeAudioSentence = matched.sentence;
-        this.emitSentenceProgress(matched.sentence);
-      }
+      this.syncProgressFromActiveAudioTime(audio);
     });
 
     audio.addEventListener('pause', () => {
@@ -1257,6 +1277,8 @@ class FenrirTTSEngine {
       playbackId: string;
       sentence: SpeechSentence | null;
       batchEndIndex?: number;
+      batchStartParagraphIndex?: number;
+      batchEndParagraphIndex?: number;
       batchSlices?: AiBatchSlice[];
     }
   ): void {
@@ -1273,6 +1295,18 @@ class FenrirTTSEngine {
         ? options.batchEndIndex
         : options.sentence
         ? options.sentence.index
+        : -1;
+    this.activeAudioBatchStartParagraphIndex =
+      typeof options.batchStartParagraphIndex === 'number'
+        ? options.batchStartParagraphIndex
+        : options.sentence
+        ? options.sentence.paragraphIndex
+        : -1;
+    this.activeAudioBatchEndParagraphIndex =
+      typeof options.batchEndParagraphIndex === 'number'
+        ? options.batchEndParagraphIndex
+        : options.sentence
+        ? options.sentence.paragraphIndex
         : -1;
     this.activeAudioBatchSlices = options.batchSlices ? options.batchSlices.slice() : [];
     this.currentSpeechUrl = options.mode === 'bridge' ? null : nextSrc;
@@ -1315,6 +1349,8 @@ class FenrirTTSEngine {
       this.activeAudioPlaybackId = playbackId;
       this.activeAudioSentence = null;
       this.activeAudioBatchEndIndex = -1;
+      this.activeAudioBatchStartParagraphIndex = -1;
+      this.activeAudioBatchEndParagraphIndex = -1;
       this.activeAudioBatchSlices = [];
       audio.loop = true;
       this.applyAudioRate(audio, 1);
@@ -1335,6 +1371,8 @@ class FenrirTTSEngine {
     this.activeAudioPlaybackId = '';
     this.activeAudioSentence = null;
     this.activeAudioBatchEndIndex = -1;
+    this.activeAudioBatchStartParagraphIndex = -1;
+    this.activeAudioBatchEndParagraphIndex = -1;
     this.activeAudioBatchSlices = [];
 
     if (this.persistentAudio) {
@@ -1514,9 +1552,12 @@ class FenrirTTSEngine {
 
     if (!first || !firstSpoken) {
       const safeText = firstSpoken || '';
+      const fallbackParagraph = first?.paragraphIndex ?? 0;
       return {
         startIndex,
         endIndex: startIndex,
+        startParagraphIndex: fallbackParagraph,
+        endParagraphIndex: fallbackParagraph,
         voiceName: firstVoice.voiceName,
         spokenText: safeText,
         cacheKey: this.buildAiCacheKey(safeText, firstVoice.voiceName),
@@ -1525,66 +1566,82 @@ class FenrirTTSEngine {
       };
     }
 
-    // For Free Cloud TTS, keep 1 sentence per request so prefetching & sentence highlighting stay exact and snappy
-    if (firstVoice.engine === 'free_cloud') {
-      return {
-        startIndex,
-        endIndex: startIndex,
-        voiceName: firstVoice.voiceName,
-        spokenText: firstSpoken.slice(0, SERVER_MAX_TTS_CHARS),
-        cacheKey: this.buildAiCacheKey(
-          firstSpoken.slice(0, SERVER_MAX_TTS_CHARS),
-          firstVoice.voiceName
-        ),
-        sentences: [first],
-        slices: [{ sentence: first, startFrac: 0, endFrac: 1 }]
-      };
-    }
-
     const picked: Array<{ sentence: SpeechSentence; spoken: string }> = [
       { sentence: first, spoken: firstSpoken }
     ];
     let combinedLength = firstSpoken.length;
+    let lastParagraphIdx = first.paragraphIndex;
 
-    // Combine 2-3 consecutive short sentences (~300-500 chars) sharing the same AI voice
-    // to minimize transitions while keeping sentence->paragraph highlighting exact.
-    for (
-      let idx = startIndex + 1;
-      idx < this.sentences.length && picked.length < BATCH_MAX_SENTENCES;
-      idx++
-    ) {
+    // Combine consecutive short paragraphs & sentences into continuous 700-900 char blocks
+    // with natural punctuation transitions so 2x-3x playback sounds like a seamless stream.
+    for (let idx = startIndex + 1; idx < this.sentences.length; idx++) {
       const candidate = this.sentences[idx];
       if (!candidate) break;
       const spoken = this.formatForSpeech(candidate.text);
-      if (!spoken) break;
+      if (!spoken) continue;
 
       const candidateVoice = this.resolveEffectiveAiVoice(candidate.isDialogue);
       if (candidateVoice.voiceName !== firstVoice.voiceName) break;
 
-      const projectedLen = combinedLength + 1 + spoken.length;
-      if (projectedLen > SERVER_MAX_TTS_CHARS) break;
-      if (combinedLength >= BATCH_TARGET_MIN_CHARS && projectedLen > BATCH_TARGET_MAX_CHARS) {
+      const isParagraphTransition = candidate.paragraphIndex !== lastParagraphIdx;
+      const prevPiece = picked[picked.length - 1].spoken;
+      const needsNaturalStop =
+        isParagraphTransition && !/[.!?…,:;]["”»'’)]*$/u.test(prevPiece);
+      const separatorOverhead = needsNaturalStop ? 2 : 1; // ". " or " "
+      const projectedLen = combinedLength + separatorOverhead + spoken.length;
+
+      if (projectedLen > SERVER_MAX_TTS_CHARS || projectedLen > BLOCK_HARD_MAX_CHARS) break;
+      if (combinedLength >= BLOCK_TARGET_MIN_CHARS && projectedLen > BLOCK_TARGET_MAX_CHARS) {
         break;
       }
 
       picked.push({ sentence: candidate, spoken });
       combinedLength = projectedLen;
-      if (combinedLength >= BATCH_TARGET_MAX_CHARS) break;
+      lastParagraphIdx = candidate.paragraphIndex;
+      if (combinedLength >= BLOCK_TARGET_MAX_CHARS) break;
     }
 
-    const combinedText = picked.map((p) => p.spoken).join(' ').slice(0, SERVER_MAX_TTS_CHARS);
-    const totalWeight = picked.reduce((sum, item) => sum + Math.max(1, item.spoken.length), 0);
+    const formattedSegments = picked.map((item, idx) => {
+      let segmentText = item.spoken.trim();
+      const nextItem = picked[idx + 1];
+      const isParagraphBreak = Boolean(
+        nextItem && nextItem.sentence.paragraphIndex !== item.sentence.paragraphIndex
+      );
+      if (isParagraphBreak && !/[.!?…,:;]["”»'’)]*$/u.test(segmentText)) {
+        segmentText = `${segmentText}.`;
+      }
+      const pauseWeight =
+        (/[!?…]["”»'’)]*$/u.test(segmentText) ? 8 : /[.]["”»'’)]*$/u.test(segmentText) ? 6 : /[,;:]["”»'’)]*$/u.test(segmentText) ? 3 : 0) +
+        (isParagraphBreak ? 6 : 0);
+      return {
+        sentence: item.sentence,
+        segmentText,
+        weight: Math.max(1, segmentText.length + pauseWeight)
+      };
+    });
+
+    const combinedText = formattedSegments
+      .map((s) => s.segmentText)
+      .join(' ')
+      .slice(0, SERVER_MAX_TTS_CHARS);
+
+    const totalWeight = formattedSegments.reduce((sum, item) => sum + item.weight, 0);
     let cursorWeight = 0;
-    const slices: AiBatchSlice[] = picked.map((item, idx) => {
+    const slices: AiBatchSlice[] = formattedSegments.map((item, idx) => {
       const startFrac = cursorWeight / totalWeight;
-      cursorWeight += Math.max(1, item.spoken.length);
-      const endFrac = idx === picked.length - 1 ? 1 : cursorWeight / totalWeight;
+      cursorWeight += item.weight;
+      const endFrac = idx === formattedSegments.length - 1 ? 1 : cursorWeight / totalWeight;
       return { sentence: item.sentence, startFrac, endFrac };
     });
 
+    const firstSentence = picked[0].sentence;
+    const lastSentence = picked[picked.length - 1].sentence;
+
     return {
       startIndex,
-      endIndex: picked[picked.length - 1].sentence.index,
+      endIndex: lastSentence.index,
+      startParagraphIndex: firstSentence.paragraphIndex,
+      endParagraphIndex: lastSentence.paragraphIndex,
       voiceName: firstVoice.voiceName,
       spokenText: combinedText,
       cacheKey: this.buildAiCacheKey(combinedText, firstVoice.voiceName),
@@ -1743,33 +1800,27 @@ class FenrirTTSEngine {
 
     const upcomingBatches: AiSpeechBatch[] = [];
     let cursor = fromEndIndex + 1;
-    let coveredSentences = 0;
 
-    while (
-      upcomingBatches.length < PREFETCH_BATCH_DEPTH ||
-      coveredSentences < PREFETCH_BATCH_DEPTH
-    ) {
+    // Keep at least 3-4 upcoming 700-900 char blocks queued & prefetched in parallel
+    while (upcomingBatches.length < PREFETCH_BATCH_DEPTH) {
       const nextIdx = this.findNextNonEmptyIndex(cursor);
       if (nextIdx === -1) break;
       const batch = this.buildAiBatchStartingAt(nextIdx);
       upcomingBatches.push(batch);
-      coveredSentences += batch.sentences.length;
       cursor = batch.endIndex + 1;
-      if (upcomingBatches.length >= PREFETCH_BATCH_DEPTH + 2) break;
     }
 
     if (upcomingBatches.length === 0) return;
 
-    // Prioritize nearest upcoming batches first in the queue
-    const pendingKeys = new Set(this.prefetchQueue.map((b) => b.cacheKey));
+    const upcomingKeys = new Set(upcomingBatches.map((b) => b.cacheKey));
     const missing = upcomingBatches.filter(
       (b) =>
         !this.getCachedAiAudioUrl(b.cacheKey) &&
-        !this.pendingFetches.has(b.cacheKey) &&
-        !pendingKeys.has(b.cacheKey)
+        !this.pendingFetches.has(b.cacheKey)
     );
     if (missing.length > 0) {
-      this.prefetchQueue = [...missing, ...this.prefetchQueue].slice(0, PREFETCH_BATCH_DEPTH + 4);
+      const remainingQueue = this.prefetchQueue.filter((b) => !upcomingKeys.has(b.cacheKey));
+      this.prefetchQueue = [...missing, ...remainingQueue].slice(0, PREFETCH_BATCH_DEPTH + 3);
     }
     this.pumpPrefetchQueue();
   }
@@ -1813,7 +1864,9 @@ class FenrirTTSEngine {
       if (err instanceof DOMException && err.name === 'AbortError' && !audio.paused) {
         return;
       }
-      await new Promise<void>((resolve) => window.setTimeout(resolve, 180));
+      await new Promise<void>((resolve) =>
+        window.setTimeout(resolve, this.scaleDelayByRate(180, 40))
+      );
       if (playbackId !== this.activePlaybackId || this.status !== 'playing') {
         throw new DOMException('Playback aborted', 'AbortError');
       }
@@ -1868,6 +1921,8 @@ class FenrirTTSEngine {
         playbackId,
         sentence: nextBatch.sentences[0],
         batchEndIndex: nextBatch.endIndex,
+        batchStartParagraphIndex: nextBatch.startParagraphIndex,
+        batchEndParagraphIndex: nextBatch.endParagraphIndex,
         batchSlices: nextBatch.slices
       });
       this.applyAudioRate(audio, this.rate);
@@ -1933,6 +1988,8 @@ class FenrirTTSEngine {
         playbackId,
         sentence: batch.sentences[0],
         batchEndIndex: batch.endIndex,
+        batchStartParagraphIndex: batch.startParagraphIndex,
+        batchEndParagraphIndex: batch.endParagraphIndex,
         batchSlices: batch.slices
       });
 
@@ -1988,6 +2045,8 @@ class FenrirTTSEngine {
         playbackId,
         sentence: batch.sentences[0],
         batchEndIndex: batch.endIndex,
+        batchStartParagraphIndex: batch.startParagraphIndex,
+        batchEndParagraphIndex: batch.endParagraphIndex,
         batchSlices: batch.slices
       });
 
@@ -2113,7 +2172,7 @@ class FenrirTTSEngine {
             this.speechDispatchTimer = null;
             if (playbackId !== this.activePlaybackId || this.status !== 'playing') return;
             this.speakWithBrowser(sentence, spokenText, playbackId, false);
-          }, 260);
+          }, this.scaleDelayByRate(260, 45));
         }
         return;
       }
@@ -2143,11 +2202,12 @@ class FenrirTTSEngine {
     };
 
     const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
-    if (delayBeforeSpeak && !isHidden && typeof window !== 'undefined') {
+    const scaledDelayMs = this.scaleDelayByRate(35, 0);
+    if (delayBeforeSpeak && !isHidden && scaledDelayMs > 0 && typeof window !== 'undefined') {
       this.speechDispatchTimer = window.setTimeout(() => {
         this.speechDispatchTimer = null;
         dispatchSpeak();
-      }, 35);
+      }, scaledDelayMs);
     } else {
       dispatchSpeak();
     }
@@ -2244,6 +2304,22 @@ class FenrirTTSEngine {
   // Returns paragraph index of current sentence for legacy callers
   getCurrentIndex(): number {
     return this.sentences[this.currentIndex]?.paragraphIndex ?? 0;
+  }
+
+  getActiveAudioParagraphRange(): {
+    startParagraphIndex: number;
+    endParagraphIndex: number;
+  } | null {
+    if (
+      this.activeAudioBatchStartParagraphIndex < 0 ||
+      this.activeAudioBatchEndParagraphIndex < 0
+    ) {
+      return null;
+    }
+    return {
+      startParagraphIndex: this.activeAudioBatchStartParagraphIndex,
+      endParagraphIndex: this.activeAudioBatchEndParagraphIndex
+    };
   }
 
   getSentenceIndexForParagraph(paragraphIndex: number): number {
@@ -2598,11 +2674,12 @@ class FenrirTTSEngine {
       }
     };
 
-    if (hadActiveSynth && typeof window !== 'undefined') {
+    const previewDelayMs = this.scaleDelayByRate(35, 0);
+    if (hadActiveSynth && previewDelayMs > 0 && typeof window !== 'undefined') {
       this.speechDispatchTimer = window.setTimeout(() => {
         this.speechDispatchTimer = null;
         runPreview();
-      }, 35);
+      }, previewDelayMs);
     } else {
       runPreview();
     }
