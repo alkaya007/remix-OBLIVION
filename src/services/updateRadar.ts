@@ -127,7 +127,7 @@ export function getCachedNewChaptersForBook(bookId: string): CachedNewChaptersEn
 export async function clearBookPendingUpdates(bookId: string): Promise<void> {
   setCachedNewChaptersForBook(bookId, null);
   try {
-    await FenrirDB.updateBookDetails(bookId, { pendingNewCount: 0 });
+    await FenrirDB.updateBookPartial(bookId, { pendingNewCount: 0 });
   } catch {
     // Ignore DB update error
   }
@@ -163,7 +163,7 @@ export async function checkSingleBookUpdates(book: Book): Promise<{
     setCachedNewChaptersForBook(book.id, null);
   }
 
-  await FenrirDB.updateBookDetails(book.id, {
+  await FenrirDB.updateBookPartial(book.id, {
     pendingNewCount: detection.newLinks.length,
     lastUpdateCheckAt: Date.now()
   });

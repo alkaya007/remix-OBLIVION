@@ -43,7 +43,8 @@ export interface BackupChapterPayload {
 }
 
 export interface LibraryBackupBookEntry {
-  book: Book;
+  book: Book & { coverBase64?: string | null };
+  coverBase64?: string | null;
   chapters: BackupChapterPayload[];
 }
 
@@ -168,13 +169,18 @@ export async function exportLibraryBackupBlob(
     }
     totalChapters += chapters.length;
 
-    const exportBook: Book = {
+    const coverBase64 =
+      coverDataUrl && coverDataUrl.startsWith('data:') ? coverDataUrl : null;
+
+    const exportBook: Book & { coverBase64?: string | null } = {
       ...book,
-      cover: coverDataUrl
+      cover: coverDataUrl,
+      coverBase64
     };
 
     const entryJson = JSON.stringify({
       book: exportBook,
+      coverBase64,
       chapters
     });
     parts.push(i > 0 ? `,${entryJson}` : entryJson);
@@ -253,14 +259,24 @@ export async function parseLibraryBackupFile(file: File): Promise<ParsedLibraryB
 
     if (cleanChapters.length === 0) continue;
 
-    const sanitizedCover = sanitizeCoverImageReference(rawBook.coverImage ?? rawBook.cover);
-    const cleanBook: Book = {
+    const rawBookWithCover = rawBook as Partial<Book> & { coverBase64?: unknown };
+    const rawCoverCandidate =
+      typeof entry.coverBase64 === 'string' && entry.coverBase64.trim()
+        ? entry.coverBase64
+        : typeof rawBookWithCover.coverBase64 === 'string' && rawBookWithCover.coverBase64.trim()
+        ? rawBookWithCover.coverBase64
+        : rawBook.coverImage ?? rawBook.cover;
+    const sanitizedCover = sanitizeCoverImageReference(rawCoverCandidate);
+    const sanitizedCoverBase64 =
+      sanitizedCover && sanitizedCover.startsWith('data:') ? sanitizedCover : null;
+    const cleanBook: Book & { coverBase64?: string | null } = {
       id: rawBook.id,
       title: String(rawBook.title),
       author: typeof rawBook.author === 'string' ? rawBook.author : 'Bilinmeyen Yazar',
       format: rawBook.format === 'epub' ? 'epub' : 'txt',
       cover: sanitizedCover,
       coverImage: sanitizedCover,
+      coverBase64: sanitizedCoverBase64,
       rating: typeof rawBook.rating === 'number' ? rawBook.rating : 0,
       notes: typeof rawBook.notes === 'string' ? rawBook.notes : '',
       totalChapters: cleanChapters.length,
@@ -310,6 +326,7 @@ export async function parseLibraryBackupFile(file: File): Promise<ParsedLibraryB
 
     validEntries.push({
       book: cleanBook,
+      coverBase64: sanitizedCoverBase64,
       chapters: cleanChapters
     });
   }
@@ -589,7 +606,10 @@ export async function applyLibraryBackupRestore(
   }
 
   for (const entry of analysis.newEntries) {
-    await FenrirDB.restoreBookEntry(entry.book, entry.chapters);
+    const entryCoverBase64 = entry.coverBase64 ?? entry.book.coverBase64 ?? null;
+    await FenrirDB.restoreBookEntry(entry.book, entry.chapters, undefined, {
+      coverBase64: entryCoverBase64
+    });
     await FenrirDB.restoreProgressFromBackupForBook({
       targetBookId: entry.book.id,
       isExistingBook: false,
@@ -607,7 +627,10 @@ export async function applyLibraryBackupRestore(
       skippedCount++;
       continue;
     }
-    await FenrirDB.restoreBookEntry(entry.book, entry.chapters, existingBook.id);
+    const entryCoverBase64 = entry.coverBase64 ?? entry.book.coverBase64 ?? null;
+    await FenrirDB.restoreBookEntry(entry.book, entry.chapters, existingBook.id, {
+      coverBase64: entryCoverBase64
+    });
     await FenrirDB.restoreProgressFromBackupForBook({
       targetBookId: existingBook.id,
       isExistingBook: true,

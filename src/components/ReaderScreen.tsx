@@ -543,7 +543,18 @@ export function ReaderScreen({
       }
 
       const chapterMeta = list[chapterIndex];
-      const chapterData = await FenrirDB.getChapter(book.id, chapterMeta.index);
+      let chapterData: Awaited<ReturnType<typeof FenrirDB.getChapter>> | undefined;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        try {
+          chapterData = await FenrirDB.getChapter(book.id, chapterMeta.index);
+          if (chapterData) break;
+        } catch {
+          // Retry transient busy IndexedDB error
+        }
+        if (attempt < 3) {
+          await new Promise((resolve) => window.setTimeout(resolve, 120 * (attempt + 1)));
+        }
+      }
       if (!chapterData) {
         onShowToast('Bölüm içeriği yüklenemedi.', true);
         return;

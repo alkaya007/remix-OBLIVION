@@ -536,6 +536,39 @@ class GlobalTtsController {
     }
   }
 
+  private async readChaptersListWithRetry(bookId: string): Promise<ChapterMeta[]> {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        const list = await FenrirDB.getBookChaptersList(bookId);
+        if (list.length > 0) return list;
+      } catch {
+        // Retry busy IDB read
+      }
+      if (attempt < 3) {
+        await new Promise((resolve) => window.setTimeout(resolve, 110 * (attempt + 1)));
+      }
+    }
+    return [];
+  }
+
+  private async readChapterWithRetry(
+    bookId: string,
+    index: number
+  ): Promise<Awaited<ReturnType<typeof FenrirDB.getChapter>> | undefined> {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        const ch = await FenrirDB.getChapter(bookId, index);
+        if (ch) return ch;
+      } catch {
+        // Retry busy IDB read
+      }
+      if (attempt < 3) {
+        await new Promise((resolve) => window.setTimeout(resolve, 110 * (attempt + 1)));
+      }
+    }
+    return undefined;
+  }
+
   async openOrStartBookChapter(params: StartTtsChapterParams): Promise<void> {
     this.ensureInitialized();
     const shouldAutoPlay = params.autoPlay !== false;
@@ -549,7 +582,7 @@ class GlobalTtsController {
     const chaptersList =
       params.chaptersList && params.chaptersList.length > 0
         ? params.chaptersList
-        : await FenrirDB.getBookChaptersList(params.book.id);
+        : await this.readChaptersListWithRetry(params.book.id);
 
     if (loadToken !== this.chapterLoadCounter) return;
     if (chaptersList.length === 0) {
@@ -564,7 +597,7 @@ class GlobalTtsController {
     let resolvedChapterTitle = params.chapterTitle || chapterMeta.title || `Bölüm ${safeIdx + 1}`;
 
     if (!paragraphs || paragraphs.length === 0) {
-      const chapterData = await FenrirDB.getChapter(params.book.id, chapterMeta.index);
+      const chapterData = await this.readChapterWithRetry(params.book.id, chapterMeta.index);
       if (loadToken !== this.chapterLoadCounter) return;
       if (!chapterData) {
         if (shouldAutoPlay) FenrirTTS.stop();
@@ -660,7 +693,7 @@ class GlobalTtsController {
 
     const loadToken = ++this.chapterLoadCounter;
     const chapterMeta = chaptersList[targetChapterIndex];
-    const chapterData = await FenrirDB.getChapter(bookId, chapterMeta.index);
+    const chapterData = await this.readChapterWithRetry(bookId, chapterMeta.index);
 
     if (loadToken !== this.chapterLoadCounter || !this.session || this.session.bookId !== bookId) {
       return false;

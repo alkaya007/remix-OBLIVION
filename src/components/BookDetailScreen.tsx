@@ -1,15 +1,17 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
   Bookmark,
   BookOpen,
+  Check,
   ChevronLeft,
   Download,
   FilePlus2,
   History,
   ImagePlus,
   Languages,
+  ListOrdered,
   Loader2,
   Pause,
   Play,
@@ -19,7 +21,8 @@ import {
   Sparkles,
   Star,
   Trash2,
-  Wrench
+  Wrench,
+  X
 } from 'lucide-react';
 import {
   buildAndDownloadBookEpub,
@@ -44,6 +47,7 @@ import {
 import type {
   Book,
   BookMissingDownloadSummary,
+  ChapterMeta,
   DownloadJobRecord,
   HighlightColor,
   ProgressHistoryEntry,
@@ -214,10 +218,15 @@ export function BookDetailScreen({
   }>({ done: 0, total: book.totalChapters || 0, faulty: 0 });
   const [missingSummary, setMissingSummary] = useState<BookMissingDownloadSummary | null>(null);
   const [retryingMissing, setRetryingMissing] = useState(false);
+  const [chaptersList, setChaptersList] = useState<ChapterMeta[]>([]);
+  const [chaptersLoading, setChaptersLoading] = useState(true);
+  const [chapterSearchQuery, setChapterSearchQuery] = useState('');
 
   const coverInputRef = useRef<HTMLInputElement>(null);
   const appendInputRef = useRef<HTMLInputElement>(null);
   const saveTimerRef = useRef<number | null>(null);
+  const chaptersContainerRef = useRef<HTMLDivElement>(null);
+  const chapterRowRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
 
   useBackHistory('detail-search', searchOpen, () => setSearchOpen(false));
   useBackHistory('detail-history', historyModalOpen, () => setHistoryModalOpen(false));
@@ -267,6 +276,40 @@ export function BookDetailScreen({
     };
   }, [book.id, book.totalChapters, backgroundJob, backgroundJobs, interruptedJobs]);
 
+  useEffect(() => {
+    let active = true;
+    setChaptersLoading((prev) => (chaptersList.length === 0 ? true : prev));
+    void FenrirDB.getBookChaptersList(book.id)
+      .then((list) => {
+        if (active) {
+          setChaptersList(list);
+          setChaptersLoading(false);
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setChaptersLoading(false);
+        }
+      });
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    book.id,
+    book.totalChapters,
+    translationJob?.done,
+    translationJob?.status,
+    backgroundJob,
+    backgroundJobs,
+    interruptedJobs
+  ]);
+
+  useEffect(() => {
+    setChapterSearchQuery('');
+    chapterRowRefs.current.clear();
+  }, [book.id]);
+
   const handleOpenRecap = async (forceRefresh = false) => {
     setRecapOpen(true);
     setRecapLoading(true);
@@ -304,6 +347,39 @@ export function BookDetailScreen({
       await onUpdateDetails({ title, notes });
     }
     onContinueReading();
+  };
+
+  const handleOpenChapterFromList = async (listIndex: number) => {
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+      await onUpdateDetails({ title, notes });
+    }
+    onJumpToReaderTarget({
+      chapterIndex: listIndex,
+      paragraphIndex: 0
+    });
+  };
+
+  const scrollChapterRowIntoContainer = (targetListIndex: number) => {
+    if (chapterSearchQuery.trim()) {
+      setChapterSearchQuery('');
+    }
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        const container = chaptersContainerRef.current;
+        const rowEl = chapterRowRefs.current.get(targetListIndex);
+        if (!container || !rowEl) return;
+        const containerRect = container.getBoundingClientRect();
+        const rowRect = rowEl.getBoundingClientRect();
+        const relativeTop = rowRect.top - containerRect.top + container.scrollTop;
+        const nextTop = Math.max(
+          0,
+          relativeTop - container.clientHeight / 2 + rowEl.clientHeight / 2
+        );
+        container.scrollTo({ top: nextTop, behavior: 'smooth' });
+      });
+    });
   };
 
   const handleCoverSelect = async (file: File) => {
@@ -347,7 +423,7 @@ export function BookDetailScreen({
       ? generateAutoCoverDataUrl(title || book.title, book.author || 'Bilinmeyen Yazar')
       : null);
   const shelfStatus: ReadingShelfStatus = book.shelfStatus || 'reading';
-  const total = Math.max(1, book.totalChapters || 1);
+  const total = Math.max(1, book.totalChapters || chaptersList.length || 1);
   const current = Math.min(total, (book.currentChapterIndex || 0) + 1);
   const readCount = book.readChapters?.length ?? 0;
   const highlights = book.highlights || [];
@@ -359,6 +435,27 @@ export function BookDetailScreen({
       Math.round(((book.currentChapterIndex || 0) + (book.scrollProgress || 0)) / total * 100)
     )
   );
+  const readChapterSet = useMemo(() => new Set(book.readChapters || []), [book.readChapters]);
+  const activeChapterPos = Math.min(
+    Math.max(0, chaptersList.length - 1),
+    Math.max(0, book.currentChapterIndex || 0)
+  );
+  const filteredChapters = useMemo(() => {
+    const trimmed = chapterSearchQuery.trim().toLocaleLowerCase('tr');
+    const items = chaptersList.map((ch, listIndex) => ({ ch, listIndex }));
+    if (!trimmed) return items;
+    const numericQuery = trimmed.replace(/^#/, '');
+    return items.filter(({ ch, listIndex }) => {
+      const displayNo = String(listIndex + 1);
+      const rawNo = String(ch.index + 1);
+      const titleLower = (ch.title || '').toLocaleLowerCase('tr');
+      return (
+        displayNo.includes(numericQuery) ||
+        rawNo.includes(numericQuery) ||
+        titleLower.includes(trimmed)
+      );
+    });
+  }, [chapterSearchQuery, chaptersList]);
 
   return (
     <section
@@ -933,6 +1030,168 @@ export function BookDetailScreen({
                 Bölüm {current}/{total} · {readCount} okundu · %{pct}
               </span>
             </button>
+          </div>
+
+          {/* Direct Chapter List Section */}
+          <div className="pt-1 space-y-2.5">
+            <div className="rounded-xl bg-[#12101E]/85 border border-[#2A2442] overflow-hidden">
+              <div className="px-3.5 py-3 border-b border-[#2A2442] bg-[#0D0B16]/75 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-[#E2E8F0]">
+                    <ListOrdered className="w-4 h-4 text-[#A855F7] shrink-0" aria-hidden="true" />
+                    <span>Bölümler</span>
+                  </div>
+                  <span className="text-xs text-[#C4B5FD] font-medium tabular-nums">
+                    {chaptersList.length > 0 ? chaptersList.length : total} bölüm · {readCount} okundu
+                  </span>
+                </div>
+
+                <div className="relative">
+                  <Search
+                    className="w-3.5 h-3.5 text-[#64748B] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="text"
+                    value={chapterSearchQuery}
+                    onChange={(e) => setChapterSearchQuery(e.target.value)}
+                    placeholder="Bölüm no veya başlık ara..."
+                    aria-label="Bölüm listesinde ara"
+                    className="w-full min-h-[38px] bg-[#09080E] text-[#E2E8F0] placeholder:text-[#64748B] border border-[#2A2442] focus:border-[#8B5CF6] rounded-lg pl-8 pr-8 py-1.5 text-xs outline-none transition-colors"
+                  />
+                  {chapterSearchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setChapterSearchQuery('')}
+                      aria-label="Bölüm aramasını temizle"
+                      className="w-7 h-7 rounded-md flex items-center justify-center text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#1A172B] absolute right-1 top-1/2 -translate-y-1/2 transition-colors"
+                    >
+                      <X className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+
+                {chaptersList.length > 0 && (
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => scrollChapterRowIntoContainer(activeChapterPos)}
+                      className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-[#8B5CF6]/15 hover:bg-[#8B5CF6]/25 border border-[#8B5CF6]/40 text-[11px] font-semibold text-[#C4B5FD] truncate transition-colors"
+                    >
+                      Kaldığım Yere Git (Bölüm {activeChapterPos + 1})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => scrollChapterRowIntoContainer(chaptersList.length - 1)}
+                      className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-[#1A172B]/80 hover:bg-[#241F3A] border border-[#2A2442] text-[11px] font-semibold text-[#CBD5E1] truncate transition-colors"
+                    >
+                      En Sona Git (Bölüm {chaptersList.length})
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div
+                ref={chaptersContainerRef}
+                className="max-h-[380px] overflow-y-auto divide-y divide-[#2A2442]/60"
+              >
+                {chaptersLoading && chaptersList.length === 0 ? (
+                  <div className="px-4 py-8 flex items-center justify-center gap-2 text-xs text-[#94A3B8]">
+                    <Loader2 className="w-4 h-4 animate-spin text-[#A855F7]" aria-hidden="true" />
+                    <span>Bölüm listesi yükleniyor...</span>
+                  </div>
+                ) : filteredChapters.length === 0 ? (
+                  <div className="px-4 py-6 text-center text-xs text-[#94A3B8]">
+                    {chapterSearchQuery.trim()
+                      ? `"${chapterSearchQuery.trim()}" ile eşleşen bölüm bulunamadı.`
+                      : 'Bu kitapta henüz bölüm bulunmuyor.'}
+                  </div>
+                ) : (
+                  filteredChapters.map(({ ch, listIndex }) => {
+                    const isActive = listIndex === activeChapterPos;
+                    const isRead = readChapterSet.has(listIndex) || readChapterSet.has(ch.index);
+                    const status = ch.status || ch.translationStatus;
+                    const isTranslated = status === 'translated' || ch.isTranslated;
+                    const isFaulty = status === 'faulty';
+
+                    return (
+                      <button
+                        key={ch.id || `${book.id}_${listIndex}`}
+                        ref={(el) => {
+                          if (el) {
+                            chapterRowRefs.current.set(listIndex, el);
+                          } else {
+                            chapterRowRefs.current.delete(listIndex);
+                          }
+                        }}
+                        type="button"
+                        onClick={() => void handleOpenChapterFromList(listIndex)}
+                        className={`w-full min-h-[48px] px-3.5 py-2.5 text-left flex items-center justify-between gap-2.5 transition-colors ${
+                          isActive
+                            ? 'bg-[#8B5CF6]/18 hover:bg-[#8B5CF6]/25 border-l-2 border-l-[#A855F7]'
+                            : 'hover:bg-[#1A172B]/70'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1 flex items-center gap-2.5">
+                          <span
+                            className={`min-w-[44px] h-7 px-1.5 rounded-lg text-[11px] font-bold tabular-nums inline-flex items-center justify-center shrink-0 border ${
+                              isActive
+                                ? 'bg-[#8B5CF6]/25 border-[#A855F7]/60 text-[#F3E8FF]'
+                                : isRead
+                                ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300'
+                                : 'bg-[#09080E]/80 border-[#2A2442] text-[#94A3B8]'
+                            }`}
+                          >
+                            {listIndex + 1}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div
+                              className={`text-xs sm:text-[13px] font-medium truncate ${
+                                isActive
+                                  ? 'text-[#F3E8FF] font-semibold'
+                                  : isRead
+                                  ? 'text-[#CBD5E1]'
+                                  : 'text-[#E2E8F0]'
+                              }`}
+                            >
+                              {ch.title || `Bölüm ${listIndex + 1}`}
+                            </div>
+                            {isActive && (
+                              <div className="text-[10px] font-medium text-[#C4B5FD]">
+                                Kaldığın bölüm
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {isRead && (
+                            <span
+                              title="Okundu"
+                              aria-label="Okundu"
+                              className="w-5 h-5 rounded-md bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center text-emerald-400"
+                            >
+                              <Check className="w-3 h-3" aria-hidden="true" />
+                            </span>
+                          )}
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border ${
+                              isTranslated
+                                ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300'
+                                : isFaulty
+                                ? 'bg-amber-500/12 border-amber-500/40 text-amber-300'
+                                : 'bg-[#09080E]/80 border-[#2A2442] text-[#94A3B8]'
+                            }`}
+                          >
+                            {isTranslated ? 'Çevrildi' : isFaulty ? 'Sorunlu' : 'Bekliyor'}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
           </div>
 
           {/* Paragraph Highlights Section */}

@@ -303,7 +303,8 @@ export default function App() {
         }
         const mergedList = [...prev.chaptersList, ...newMetas].sort((a, b) => a.index - b.index);
         return {
-          book: { ...prev.book, totalChapters: event.totalChapters },
+          ...prev,
+          book: { ...prev.book, totalChapters: Math.max(prev.book.totalChapters || 0, event.totalChapters) },
           chaptersList: mergedList
         };
       });
@@ -557,7 +558,7 @@ export default function App() {
   const handleChangeShelfStatus = useCallback(
     async (bookId: string, shelfStatus: ReadingShelfStatus) => {
       try {
-        const updated = await FenrirDB.updateBookDetails(bookId, { shelfStatus });
+        const updated = await FenrirDB.updateBookPartial(bookId, { shelfStatus });
         if (updated) {
           setBooks((prev) => prev.map((b) => (b.id === bookId ? updated : b)));
           setDetailBook((prev) => (prev && prev.id === bookId ? updated : prev));
@@ -606,7 +607,7 @@ export default function App() {
     }) => {
       if (!detailBook) return;
       try {
-        const updated = await FenrirDB.updateBookDetails(detailBook.id, updates);
+        const updated = await FenrirDB.updateBookPartial(detailBook.id, updates);
         if (updated) {
           setDetailBook(updated);
           setBooks((prev) => prev.map((b) => (b.id === updated.id ? updated : b)));
@@ -701,7 +702,7 @@ export default function App() {
       ]);
       const detection = detectNewChaptersAfterExisting(inspectData, detailBook, existingChapters);
 
-      await FenrirDB.updateBookDetails(detailBook.id, {
+      await FenrirDB.updateBookPartial(detailBook.id, {
         pendingNewCount: detection.newLinks.length,
         lastUpdateCheckAt: Date.now()
       });
@@ -896,12 +897,35 @@ export default function App() {
     async (bookId: string, initialTarget: ReaderJumpTarget | null = null) => {
       setLoadingMessage('Kitap açılıyor...');
       try {
-        const [book, chaptersList] = await Promise.all([
-          FenrirDB.getBook(bookId),
-          FenrirDB.getBookChaptersList(bookId)
-        ]);
+        let book: Book | undefined;
+        let chaptersList: ChapterMeta[] = [];
+        let lastErr: unknown = null;
+
+        for (let attempt = 0; attempt < 4; attempt++) {
+          try {
+            const [fetchedBook, fetchedChapters] = await Promise.all([
+              FenrirDB.getBook(bookId),
+              FenrirDB.getBookChaptersList(bookId)
+            ]);
+            if (fetchedBook && fetchedChapters && fetchedChapters.length > 0) {
+              book = fetchedBook;
+              chaptersList = fetchedChapters;
+              break;
+            }
+            book = fetchedBook;
+            chaptersList = fetchedChapters || [];
+          } catch (err) {
+            lastErr = err;
+          }
+          if (attempt < 3) {
+            await new Promise((resolve) => window.setTimeout(resolve, 120 * (attempt + 1)));
+          }
+        }
 
         if (!book || !chaptersList || chaptersList.length === 0) {
+          if (lastErr instanceof Error) {
+            throw lastErr;
+          }
           throw new Error('Kitap verisi bulunamadı.');
         }
 
@@ -912,7 +936,6 @@ export default function App() {
         setScreen('reader');
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Kitap açılamadı.', true);
-        setScreen('library');
       } finally {
         setLoadingMessage(null);
       }

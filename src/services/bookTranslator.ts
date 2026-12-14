@@ -754,7 +754,7 @@ async function postTranslateJson<T>(
 
 async function persistBookTranslationState(bookId: string, state: BookTranslationState) {
   try {
-    await FenrirDB.updateBookDetails(bookId, { translationState: state });
+    await FenrirDB.updateBookPartial(bookId, { translationState: state });
     emitTranslated({ bookId, metadataUpdated: true });
   } catch {
     // Ignore persistence failure for secondary state
@@ -955,7 +955,7 @@ async function runTranslationForBook(
     return;
   }
 
-  const updatesNeeded: Parameters<typeof FenrirDB.updateBookDetails>[1] = {};
+  const updatesNeeded: Parameters<typeof FenrirDB.updateBookPartial>[1] = {};
   if (options?.styleOverride && options.styleOverride !== book.translationStyle) {
     updatesNeeded.translationStyle = options.styleOverride;
   }
@@ -970,7 +970,7 @@ async function runTranslationForBook(
   }
 
   if (Object.keys(updatesNeeded).length > 0) {
-    const updated = await FenrirDB.updateBookDetails(bookId, updatesNeeded);
+    const updated = await FenrirDB.updateBookPartial(bookId, updatesNeeded);
     if (updated) {
       book = updated;
     }
@@ -1596,7 +1596,7 @@ export function startBookTranslation(
   options?: { autoDownloadTranslatedEpub?: boolean }
 ): 'started' | 'queued' | 'already_running' {
   ensureGlobalListeners();
-  const pendingMetaUpdates: Parameters<typeof FenrirDB.updateBookDetails>[1] = {};
+  const pendingMetaUpdates: Parameters<typeof FenrirDB.updateBookPartial>[1] = {};
   if (styleOverride) {
     pendingMetaUpdates.translationStyle = styleOverride;
   }
@@ -1604,7 +1604,7 @@ export function startBookTranslation(
     pendingMetaUpdates.autoDownloadTranslatedEpub = options.autoDownloadTranslatedEpub;
   }
   if (Object.keys(pendingMetaUpdates).length > 0) {
-    void FenrirDB.updateBookDetails(bookId, pendingMetaUpdates).catch(() => {});
+    void FenrirDB.updateBookPartial(bookId, pendingMetaUpdates).catch(() => {});
   }
 
   if (currentJob?.status === 'translating') {

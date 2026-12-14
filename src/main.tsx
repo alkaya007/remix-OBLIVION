@@ -12,7 +12,22 @@ import '@fontsource/plus-jakarta-sans/700.css';
 import { createRoot } from 'react-dom/client';
 import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
+import { requestPersistentStorage } from './services/db';
 import './index.css';
+
+if (typeof window !== 'undefined') {
+  void requestPersistentStorage().then((granted) => {
+    if (!granted) {
+      window.addEventListener(
+        'pointerdown',
+        () => {
+          void requestPersistentStorage();
+        },
+        { once: true, passive: true }
+      );
+    }
+  });
+}
 
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
   if (import.meta.env.DEV) {
