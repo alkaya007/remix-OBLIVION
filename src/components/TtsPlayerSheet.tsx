@@ -59,6 +59,7 @@ interface TtsPlayerSheetProps {
   sleepTimerMode: SleepTimerMode;
   sleepRemainingSec: number;
   chapterEndSleepCheckEnabled: boolean;
+  chapterEndChimeEnabled: boolean;
   wakeCheckActive: boolean;
   wakeCheckRemainingSec: number;
   wakeCheckNextChapterTitle: string | null;
@@ -85,6 +86,7 @@ interface TtsPlayerSheetProps {
   onToggleNotificationPanel: () => void;
   onChangeSleepTimer: (mode: SleepTimerMode) => void;
   onToggleChapterEndSleepCheck: () => void;
+  onToggleChapterEndChime: () => void;
   onConfirmWakeCheck: () => void;
   onCancelWakeCheck: () => void;
   onOpenActiveBook?: () => void;
@@ -129,6 +131,7 @@ export function TtsPlayerSheet({
   sleepTimerMode,
   sleepRemainingSec,
   chapterEndSleepCheckEnabled,
+  chapterEndChimeEnabled,
   wakeCheckActive,
   wakeCheckRemainingSec,
   wakeCheckNextChapterTitle,
@@ -155,6 +158,7 @@ export function TtsPlayerSheet({
   onToggleNotificationPanel,
   onChangeSleepTimer,
   onToggleChapterEndSleepCheck,
+  onToggleChapterEndChime,
   onConfirmWakeCheck,
   onOpenActiveBook,
   onSwitchToViewingBook,
@@ -330,6 +334,9 @@ export function TtsPlayerSheet({
                 </p>
                 <p className="text-xs sm:text-sm text-[#867E9E] leading-relaxed">
                   Sonraki bölüm: {wakeCheckNextChapterTitle || 'Sonraki Bölüm'}
+                </p>
+                <p className="text-[11px] text-[#6E6785] leading-snug">
+                  Kulaklık veya kilit ekranındaki Oynat / Sonraki tuşuyla da onaylayabilirsiniz
                 </p>
               </div>
             </div>
@@ -1005,6 +1012,39 @@ export function TtsPlayerSheet({
                   <span
                     className={`block w-4 h-4 rounded-full bg-white transition-transform ${
                       chapterEndSleepCheckEnabled ? 'translate-x-4' : 'translate-x-0'
+                    }`}
+                  />
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={chapterEndChimeEnabled}
+                onClick={onToggleChapterEndChime}
+                className={`w-full min-h-[46px] px-3.5 py-2 rounded-xl border text-xs font-medium flex items-center justify-between gap-2 transition-colors ${
+                  chapterEndChimeEnabled
+                    ? 'bg-[#8B5CF6]/15 border-[#8B5CF6]/45 text-[#E2E8F0]'
+                    : 'bg-[#09080E] border-[#2A2442] text-[#94A3B8]'
+                }`}
+              >
+                <span className="flex items-center gap-2 min-w-0 text-left">
+                  <Volume2 className="w-4 h-4 text-[#A855F7] shrink-0" />
+                  <span className="min-w-0">
+                    <span className="block truncate">Bölüm Sonu Uyarı Sesi</span>
+                    <span className="block text-[10px] text-[#94A3B8] leading-snug">
+                      Sayaç başlarken yumuşak iki tonlu uyarı sinyali çalar
+                    </span>
+                  </span>
+                </span>
+                <span
+                  className={`w-9 h-5 rounded-full p-0.5 transition-colors shrink-0 ${
+                    chapterEndChimeEnabled ? 'bg-[#8B5CF6]' : 'bg-[#2A2442]'
+                  }`}
+                >
+                  <span
+                    className={`block w-4 h-4 rounded-full bg-white transition-transform ${
+                      chapterEndChimeEnabled ? 'translate-x-4' : 'translate-x-0'
                     }`}
                   />
                 </span>

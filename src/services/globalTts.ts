@@ -20,6 +20,7 @@ import {
 } from './tts';
 
 const CHAPTER_END_SLEEP_CHECK_KEY = 'oblivion_tts_chapter_end_sleep_check';
+const CHAPTER_END_CHIME_KEY = 'oblivion_tts_chapter_end_chime';
 const WAKE_CHECK_DURATION_MS = 20_000;
 const DEFAULT_WORD_SEEK_STEP = 12;
 
@@ -56,6 +57,7 @@ export interface GlobalTtsSnapshot {
   sleepTimerMode: SleepTimerMode;
   sleepRemainingSec: number;
   chapterEndSleepCheckEnabled: boolean;
+  chapterEndChimeEnabled: boolean;
   wakeCheckActive: boolean;
   wakeCheckRemainingSec: number;
   wakeCheckNextChapterTitle: string | null;
@@ -90,20 +92,61 @@ function loadChapterEndSleepCheckEnabled(): boolean {
   }
 }
 
-function playSoftWakeCheckChime(): void {
-  if (typeof window === 'undefined') return;
+function loadChapterEndChimeEnabled(): boolean {
   try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
+    const raw = localStorage.getItem(CHAPTER_END_CHIME_KEY);
+    return raw === null ? true : raw === 'true';
+  } catch {
+    return true;
+  }
+}
 
-    const ctx = new AudioCtx();
+let sharedWakeAudioCtx: AudioContext | null = null;
+
+function getOrCreateWakeAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return null;
+
+  if (!sharedWakeAudioCtx || sharedWakeAudioCtx.state === 'closed') {
+    sharedWakeAudioCtx = new AudioCtx();
+  }
+  return sharedWakeAudioCtx;
+}
+
+function primeWakeAudioContext(): void {
+  try {
+    const ctx = getOrCreateWakeAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
+    // Play a 1-sample zero-gain buffer on user gesture so OscillatorNode stays unlocked when screen locks
+    const silentBuffer = ctx.createBuffer(1, 1, 22050);
+    const source = ctx.createBufferSource();
+    const gain = ctx.createGain();
+    gain.gain.value = 0;
+    source.buffer = silentBuffer;
+    source.connect(gain);
+    gain.connect(ctx.destination);
+    source.start(0);
+  } catch {
+    // Ignore audio context errors in restricted environments
+  }
+}
+
+function playSoftWakeCheckChime(): void {
+  try {
+    const ctx = getOrCreateWakeAudioContext();
+    if (!ctx) return;
     if (ctx.state === 'suspended') {
       void ctx.resume().catch(() => {});
     }
 
-    const now = ctx.currentTime;
+    const startOffsetBase = 0.02;
+    const now = ctx.currentTime + startOffsetBase;
     const playTone = (freq: number, startOffset: number, duration: number, peakGain: number) => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
@@ -111,7 +154,7 @@ function playSoftWakeCheckChime(): void {
       osc.frequency.setValueAtTime(freq, now + startOffset);
 
       gain.gain.setValueAtTime(0.0001, now + startOffset);
-      gain.gain.exponentialRampToValueAtTime(peakGain, now + startOffset + 0.03);
+      gain.gain.exponentialRampToValueAtTime(peakGain, now + startOffset + 0.035);
       gain.gain.exponentialRampToValueAtTime(0.0001, now + startOffset + duration);
 
       osc.connect(gain);
@@ -120,32 +163,23 @@ function playSoftWakeCheckChime(): void {
       osc.stop(now + startOffset + duration + 0.02);
     };
 
-    // Soft two-note chime (C5 -> E5) at gentle volume
-    playTone(523.25, 0.0, 0.28, 0.09);
-    playTone(659.25, 0.22, 0.45, 0.1);
-
-    window.setTimeout(() => {
-      void ctx.close().catch(() => {});
-    }, 1000);
+    // Soft, sleep-friendly two-tone chime (C5 -> E5)
+    playTone(523.25, 0.0, 0.28, 0.085);
+    playTone(659.25, 0.22, 0.44, 0.095);
   } catch {
     // Ignore audio context errors in restricted environments
   }
 }
 
 function playSoftWakeConfirmChime(): void {
-  if (typeof window === 'undefined') return;
   try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-
-    const ctx = new AudioCtx();
+    const ctx = getOrCreateWakeAudioContext();
+    if (!ctx) return;
     if (ctx.state === 'suspended') {
       void ctx.resume().catch(() => {});
     }
 
-    const now = ctx.currentTime;
+    const now = ctx.currentTime + 0.01;
     const playTone = (freq: number, startOffset: number, duration: number, peakGain: number) => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
@@ -153,7 +187,7 @@ function playSoftWakeConfirmChime(): void {
       osc.frequency.setValueAtTime(freq, now + startOffset);
 
       gain.gain.setValueAtTime(0.0001, now + startOffset);
-      gain.gain.exponentialRampToValueAtTime(peakGain, now + startOffset + 0.02);
+      gain.gain.exponentialRampToValueAtTime(peakGain, now + startOffset + 0.015);
       gain.gain.exponentialRampToValueAtTime(0.0001, now + startOffset + duration);
 
       osc.connect(gain);
@@ -162,13 +196,9 @@ function playSoftWakeConfirmChime(): void {
       osc.stop(now + startOffset + duration + 0.02);
     };
 
-    // Gentle soft confirmation chime (E5 -> G5)
-    playTone(659.25, 0.0, 0.16, 0.075);
-    playTone(783.99, 0.1, 0.28, 0.085);
-
-    window.setTimeout(() => {
-      void ctx.close().catch(() => {});
-    }, 650);
+    // Crisp, gentle confirmation tick (A5 -> C6)
+    playTone(880.0, 0.0, 0.08, 0.065);
+    playTone(1046.5, 0.065, 0.14, 0.075);
   } catch {
     // Ignore audio context errors in restricted environments
   }
@@ -191,6 +221,7 @@ class GlobalTtsController {
   private sleepIntervalId: number | null = null;
 
   private chapterEndSleepCheckEnabled = loadChapterEndSleepCheckEnabled();
+  private chapterEndChimeEnabled = loadChapterEndChimeEnabled();
   private wakeCheckActive = false;
   private wakeCheckDeadline: number | null = null;
   private wakeCheckRemainingSec = 0;
@@ -198,6 +229,8 @@ class GlobalTtsController {
   private wakeCheckNextChapterTitle: string | null = null;
   private wakeCheckStartedAt = 0;
   private wakeCheckIntervalId: number | null = null;
+  private wakeCheckTimeoutId: number | null = null;
+  private wakeCheckBridgeReleaseTimer: number | null = null;
   private wakeActivityCleanup: (() => void) | null = null;
 
   private notificationPanelEnabled = isNotificationPanelEnabled();
@@ -234,6 +267,7 @@ class GlobalTtsController {
       sleepTimerMode: this.sleepTimerMode,
       sleepRemainingSec: this.sleepRemainingSec,
       chapterEndSleepCheckEnabled: this.chapterEndSleepCheckEnabled,
+      chapterEndChimeEnabled: this.chapterEndChimeEnabled,
       wakeCheckActive: this.wakeCheckActive,
       wakeCheckRemainingSec: this.wakeCheckRemainingSec,
       wakeCheckNextChapterTitle: this.wakeCheckNextChapterTitle,
@@ -343,6 +377,10 @@ class GlobalTtsController {
       },
       onPause: () => {
         if (this.wakeCheckActive) {
+          if (Date.now() - this.wakeCheckStartedAt < 1200) {
+            this.confirmWakeCheckAndContinue();
+            return;
+          }
           this.cancelWakeCheckAndStop();
           return;
         }
@@ -356,15 +394,31 @@ class GlobalTtsController {
         this.stop();
       },
       onNextTrack: () => {
+        if (this.wakeCheckActive) {
+          this.confirmWakeCheckAndContinue();
+          return;
+        }
         void this.goToChapterOffset(1);
       },
       onPreviousTrack: () => {
+        if (this.wakeCheckActive) {
+          this.confirmWakeCheckAndContinue();
+          return;
+        }
         void this.goToChapterOffset(-1);
       },
       onSeekForward: () => {
+        if (this.wakeCheckActive) {
+          this.confirmWakeCheckAndContinue();
+          return;
+        }
         this.seekByWords(DEFAULT_WORD_SEEK_STEP);
       },
       onSeekBackward: () => {
+        if (this.wakeCheckActive) {
+          this.confirmWakeCheckAndContinue();
+          return;
+        }
         this.seekByWords(-DEFAULT_WORD_SEEK_STEP);
       },
       onSeekTo: (seekTimeSec) => {
@@ -573,6 +627,7 @@ class GlobalTtsController {
     this.ensureInitialized();
     const shouldAutoPlay = params.autoPlay !== false;
     if (shouldAutoPlay) {
+      primeWakeAudioContext();
       FenrirTTS.primePlayback();
     }
 
@@ -788,7 +843,6 @@ class GlobalTtsController {
     }
 
     if (this.chapterEndSleepCheckEnabled) {
-      FenrirTTS.pause();
       this.beginEndOfChapterWakeCheck(nextIdx);
       return;
     }
@@ -807,6 +861,14 @@ class GlobalTtsController {
       window.clearInterval(this.wakeCheckIntervalId);
       this.wakeCheckIntervalId = null;
     }
+    if (this.wakeCheckTimeoutId !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.wakeCheckTimeoutId);
+      this.wakeCheckTimeoutId = null;
+    }
+    if (this.wakeCheckBridgeReleaseTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.wakeCheckBridgeReleaseTimer);
+      this.wakeCheckBridgeReleaseTimer = null;
+    }
     if (this.wakeActivityCleanup) {
       this.wakeActivityCleanup();
       this.wakeActivityCleanup = null;
@@ -817,7 +879,8 @@ class GlobalTtsController {
     if (!this.session) return;
     this.clearWakeCheckState();
 
-    const nextMeta = this.session.chaptersList[nextChapterIndex];
+    const activeSession = this.session;
+    const nextMeta = activeSession.chaptersList[nextChapterIndex];
     this.wakeCheckActive = true;
     this.wakeCheckStartedAt = Date.now();
     this.wakeCheckDeadline = this.wakeCheckStartedAt + WAKE_CHECK_DURATION_MS;
@@ -826,10 +889,34 @@ class GlobalTtsController {
     this.wakeCheckNextChapterTitle = nextMeta?.title || `Bölüm ${nextChapterIndex + 1}`;
     this.playerVisible = true;
 
-    // Put MediaSession into 'paused' state so lock-screen / headset Play button triggers onPlay
-    FenrirMediaSession.endChapterTransition(false);
-    FenrirMediaSession.setPlaybackState('paused');
-    playSoftWakeCheckChime();
+    FenrirMediaSession.updateMetadata({
+      title: `Uyanık mısınız? · ${this.wakeCheckNextChapterTitle}`,
+      artist: `${activeSession.bookTitle} · Devam: Oynat / Sonraki`,
+      album: activeSession.bookAuthor || 'OBLIVION',
+      coverSrc: activeSession.coverSrc
+    });
+
+    if (this.chapterEndChimeEnabled) {
+      // Play soft two-tone Web Audio chime while the silent bridge still holds Android audio focus active
+      playSoftWakeCheckChime();
+    }
+
+    const finalizePausedWakeState = () => {
+      if (!this.wakeCheckActive) return;
+      FenrirTTS.pause();
+      FenrirMediaSession.endChapterTransition(false);
+      // Put MediaSession into 'paused' state so lock-screen Play/Next/Prev & headset actions confirm continuation
+      FenrirMediaSession.setPlaybackState('paused');
+    };
+
+    if (this.chapterEndChimeEnabled && typeof window !== 'undefined') {
+      this.wakeCheckBridgeReleaseTimer = window.setTimeout(() => {
+        this.wakeCheckBridgeReleaseTimer = null;
+        finalizePausedWakeState();
+      }, 780);
+    } else {
+      finalizePausedWakeState();
+    }
 
     if (typeof window !== 'undefined') {
       const onUserActivity = (event: Event) => {
@@ -859,6 +946,11 @@ class GlobalTtsController {
       this.wakeCheckIntervalId = window.setInterval(() => {
         this.checkWakeDeadlineTick();
       }, 500);
+
+      this.wakeCheckTimeoutId = window.setTimeout(() => {
+        this.wakeCheckTimeoutId = null;
+        this.checkWakeDeadlineTick();
+      }, WAKE_CHECK_DURATION_MS + 150);
     }
 
     this.emit();
@@ -882,6 +974,7 @@ class GlobalTtsController {
     if (!this.wakeCheckActive || this.wakeCheckNextChapterIndex === null) return;
     const nextIdx = this.wakeCheckNextChapterIndex;
     this.clearWakeCheckState();
+    primeWakeAudioContext();
     playSoftWakeConfirmChime();
     FenrirTTS.primePlayback();
     FenrirMediaSession.beginChapterTransition();
@@ -898,6 +991,7 @@ class GlobalTtsController {
     FenrirTTS.stop();
     if (this.session) {
       this.session = { ...this.session, status: 'stopped' };
+      this.updateMediaSessionMetadata(this.session);
     }
     void closeNotificationPanel();
     this.emit();
@@ -910,6 +1004,7 @@ class GlobalTtsController {
     FenrirTTS.stop();
     if (this.session) {
       this.session = { ...this.session, status: 'stopped' };
+      this.updateMediaSessionMetadata(this.session);
     }
     void closeNotificationPanel();
     this.uiHooks.onShowToast?.(
@@ -920,6 +1015,7 @@ class GlobalTtsController {
 
   playOrResume(): void {
     this.ensureInitialized();
+    primeWakeAudioContext();
     if (this.wakeCheckActive) {
       this.confirmWakeCheckAndContinue();
       return;
@@ -1262,6 +1358,27 @@ class GlobalTtsController {
       next
         ? 'Bölüm sonu akıllı uyku kontrolü açıldı (20 sn bekleme).'
         : 'Bölüm sonu uyku kontrolü kapatıldı.'
+    );
+    this.emit();
+    return next;
+  }
+
+  toggleChapterEndChime(): boolean {
+    const next = !this.chapterEndChimeEnabled;
+    this.chapterEndChimeEnabled = next;
+    try {
+      localStorage.setItem(CHAPTER_END_CHIME_KEY, next ? 'true' : 'false');
+    } catch {
+      // Ignore
+    }
+    if (next) {
+      primeWakeAudioContext();
+      playSoftWakeConfirmChime();
+    }
+    this.uiHooks.onShowToast?.(
+      next
+        ? 'Bölüm sonu uyarı sesi açıldı.'
+        : 'Bölüm sonu uyarı sesi kapatıldı.'
     );
     this.emit();
     return next;

@@ -1449,6 +1449,7 @@ export default function App() {
           sleepTimerMode={ttsSnapshot.sleepTimerMode}
           sleepRemainingSec={ttsSnapshot.sleepRemainingSec}
           chapterEndSleepCheckEnabled={ttsSnapshot.chapterEndSleepCheckEnabled}
+          chapterEndChimeEnabled={ttsSnapshot.chapterEndChimeEnabled}
           wakeCheckActive={ttsSnapshot.wakeCheckActive}
           wakeCheckRemainingSec={ttsSnapshot.wakeCheckRemainingSec}
           wakeCheckNextChapterTitle={ttsSnapshot.wakeCheckNextChapterTitle}
@@ -1483,6 +1484,7 @@ export default function App() {
           onToggleNotificationPanel={() => GlobalTts.toggleNotificationPanel()}
           onChangeSleepTimer={(mode) => GlobalTts.setSleepTimerMode(mode)}
           onToggleChapterEndSleepCheck={() => GlobalTts.toggleChapterEndSleepCheck()}
+          onToggleChapterEndChime={() => GlobalTts.toggleChapterEndChime()}
           onConfirmWakeCheck={() => GlobalTts.confirmWakeCheckAndContinue()}
           onCancelWakeCheck={() => GlobalTts.cancelWakeCheckAndStop()}
           onOpenActiveBook={() => {

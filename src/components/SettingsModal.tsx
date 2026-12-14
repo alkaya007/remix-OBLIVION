@@ -38,6 +38,7 @@ import {
   saveRecapIntroEnabled,
   saveRecapSettingEnabled
 } from '../services/recapService';
+import { getGlobalTtsSnapshot, GlobalTts, subscribeGlobalTts } from '../services/globalTts';
 import { FenrirTTS } from '../services/tts';
 import {
   getDownloadNotificationPermission,
@@ -136,6 +137,9 @@ export function SettingsModal({
   );
   const [volumeNormalize, setVolumeNormalize] = useState<boolean>(() =>
     FenrirTTS.getVolumeNormalizeEnabled()
+  );
+  const [chapterEndChime, setChapterEndChime] = useState<boolean>(
+    () => getGlobalTtsSnapshot().chapterEndChimeEnabled
   );
   const [downloadNotifsEnabled, setDownloadNotifsEnabled] = useState<boolean>(() =>
     isDownloadNotificationsEnabled()
@@ -276,6 +280,17 @@ export function SettingsModal({
   const handleToggleVolumeNormalize = () => {
     const next = FenrirTTS.setVolumeNormalizeEnabled(!volumeNormalize);
     setVolumeNormalize(next);
+  };
+
+  useEffect(() => {
+    return subscribeGlobalTts(() => {
+      setChapterEndChime(getGlobalTtsSnapshot().chapterEndChimeEnabled);
+    });
+  }, []);
+
+  const handleToggleChapterEndChime = () => {
+    const next = GlobalTts.toggleChapterEndChime();
+    setChapterEndChime(next);
   };
 
   const handleToggleDownloadNotifs = async () => {
@@ -694,6 +709,33 @@ export function SettingsModal({
                     <span
                       className={`block w-5 h-5 rounded-full bg-white shadow transition-transform ${
                         volumeNormalize ? 'translate-x-5' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="pt-2.5 border-t border-[#2A2442]/70 flex items-center justify-between gap-3">
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-[#E2E8F0]">
+                      <Bell className="w-3.5 h-3.5 text-[#A855F7] shrink-0" aria-hidden="true" />
+                      <span>Bölüm Sonu Uyarı Sesi</span>
+                    </div>
+                    <p className="text-[11px] text-[#94A3B8] leading-snug">
+                      20 sn uyku kontrolü başlarken kilit ekranında da duyulan yumuşak iki tonlu sinyal çalar.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={chapterEndChime}
+                    onClick={handleToggleChapterEndChime}
+                    className={`w-11 h-6 rounded-full p-0.5 transition-colors shrink-0 ${
+                      chapterEndChime ? 'bg-[#8B5CF6]' : 'bg-[#2A2442]'
+                    }`}
+                  >
+                    <span
+                      className={`block w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                        chapterEndChime ? 'translate-x-5' : 'translate-x-0'
                       }`}
                     />
                   </button>
