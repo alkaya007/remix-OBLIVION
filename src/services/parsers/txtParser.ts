@@ -136,9 +136,11 @@ export async function parseTxtFile(file: File): Promise<ParsedBookResult> {
     throw new Error('Metin dosyasında okunabilir içerik bulunamadı.');
   }
 
+  const now = Date.now();
+
   return {
     book: {
-      id: 'book_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8),
+      id: 'book_' + now + '_' + Math.random().toString(36).slice(2, 8),
       title: fileName,
       author: 'Bilinmeyen Yazar',
       format: 'txt',
@@ -150,8 +152,10 @@ export async function parseTxtFile(file: File): Promise<ParsedBookResult> {
       currentChapterIndex: 0,
       scrollProgress: 0,
       readChapters: [],
-      lastReadTime: Date.now(),
-      createdAt: Date.now()
+      lastReadTime: now,
+      addedAt: now,
+      lastActivityAt: now,
+      createdAt: now
     },
     chapters
   };

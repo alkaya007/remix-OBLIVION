@@ -52,6 +52,8 @@ export interface Book {
   readChapters: number[];
   lastReadTime: number;
   lastReadAt?: number;
+  addedAt?: number;
+  lastActivityAt?: number;
   createdAt: number;
   sourceUrl?: string | null;
   lastScrapedChapterUrl?: string | null;

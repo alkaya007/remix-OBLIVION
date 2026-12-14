@@ -239,6 +239,8 @@ export async function parseBookmarkletJsonPackage(
     scrollProgress: 0,
     readChapters: [],
     lastReadTime: now,
+    addedAt: now,
+    lastActivityAt: now,
     createdAt: now,
     sourceUrl,
     lastScrapedChapterUrl,

@@ -62,6 +62,8 @@ export function createSampleNovel(): ParsedBookResult {
       scrollProgress: 0,
       readChapters: [],
       lastReadTime: now,
+      addedAt: now,
+      lastActivityAt: now,
       createdAt: now
     },
     chapters

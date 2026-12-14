@@ -474,6 +474,8 @@ export async function parseEpubFile(file: File): Promise<ParsedBookResult> {
     warnings.push(`${corruptedSkipped} bozuk veya okunamayan EPUB bölümü güvenli şekilde atlandı.`);
   }
 
+  const now = Date.now();
+
   return {
     book: {
       id: bookId,
@@ -488,8 +490,10 @@ export async function parseEpubFile(file: File): Promise<ParsedBookResult> {
       currentChapterIndex: 0,
       scrollProgress: 0,
       readChapters: [],
-      lastReadTime: Date.now(),
-      createdAt: Date.now()
+      lastReadTime: now,
+      addedAt: now,
+      lastActivityAt: now,
+      createdAt: now
     },
     coverBlob,
     embeddedImages,

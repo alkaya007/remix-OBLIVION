@@ -296,6 +296,14 @@ export async function parseLibraryBackupFile(file: File): Promise<ParsedLibraryB
           ? rawBook.lastReadTime
           : Date.now(),
       createdAt: typeof rawBook.createdAt === 'number' ? rawBook.createdAt : Date.now(),
+      addedAt:
+        typeof rawBook.addedAt === 'number'
+          ? rawBook.addedAt
+          : typeof rawBook.createdAt === 'number'
+          ? rawBook.createdAt
+          : Date.now(),
+      lastActivityAt:
+        typeof rawBook.lastActivityAt === 'number' ? rawBook.lastActivityAt : undefined,
       sourceUrl: typeof rawBook.sourceUrl === 'string' ? rawBook.sourceUrl : null,
       lastScrapedChapterUrl:
         typeof rawBook.lastScrapedChapterUrl === 'string'

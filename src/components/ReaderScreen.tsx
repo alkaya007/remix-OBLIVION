@@ -749,6 +749,7 @@ export function ReaderScreen({
       }
       if (cancelled || unmountedRef.current) return;
       authoritativeProgressRef.current = storedProgress;
+      FenrirDB.touchBookActivity(book.id);
 
       const snap = GlobalTts.getSnapshot();
       const activeSameBook =
@@ -866,6 +867,7 @@ export function ReaderScreen({
 
       const ratio = getCurrentScrollRatio();
       setScrollRatioState(ratio);
+      FenrirDB.touchBookActivity(book.id, { throttleMs: 4000 });
       if (ratio >= 0.72) {
         void markChapterAsRead(currentChapterIndexRef.current, true);
       }
@@ -955,6 +957,7 @@ export function ReaderScreen({
       snap.session && snap.session.bookId === book.id && snap.session.status === 'playing'
     );
     await markChapterAsRead(currentChapterIndex, true);
+    FenrirDB.touchBookActivity(book.id);
     void saveCurrentProgress(0, 0, {
       chapterIndexOverride: nextIdx,
       chapterTitleOverride: chaptersListRef.current[nextIdx]?.title || `Bölüm ${nextIdx + 1}`
@@ -973,6 +976,7 @@ export function ReaderScreen({
     const keepPlaying = Boolean(
       snap.session && snap.session.bookId === book.id && snap.session.status === 'playing'
     );
+    FenrirDB.touchBookActivity(book.id);
     void saveCurrentProgress(0, 0, {
       chapterIndexOverride: prevIdx,
       chapterTitleOverride: chaptersListRef.current[prevIdx]?.title || `Bölüm ${prevIdx + 1}`
@@ -1240,6 +1244,7 @@ export function ReaderScreen({
 
   const handleJumpToChapterParagraph = useCallback(
     (targetChapterIndex: number, targetParagraphIndex: number) => {
+      FenrirDB.touchBookActivity(book.id);
       if (targetChapterIndex === currentChapterIndex) {
         const el = paragraphElementsRef.current[targetParagraphIndex];
         if (el) {
@@ -1251,7 +1256,7 @@ export function ReaderScreen({
       }
       void loadChapter(targetChapterIndex, 0, targetParagraphIndex, false, true, true);
     },
-    [currentChapterIndex, flashParagraphElement, loadChapter, saveCurrentProgress]
+    [book.id, currentChapterIndex, flashParagraphElement, loadChapter, saveCurrentProgress]
   );
 
   const cancelLongPress = useCallback(() => {
@@ -1870,6 +1875,7 @@ export function ReaderScreen({
           const keepPlaying = Boolean(
             snap.session && snap.session.bookId === book.id && snap.session.status === 'playing'
           );
+          FenrirDB.touchBookActivity(book.id);
           void saveCurrentProgress(0, 0, {
             chapterIndexOverride: idx,
             chapterTitleOverride: chaptersListRef.current[idx]?.title || `Bölüm ${idx + 1}`

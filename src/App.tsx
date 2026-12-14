@@ -251,10 +251,19 @@ export default function App() {
       setBooks((prev) => prev.map((b) => (b.id === bookId ? patchBook(b) : b)));
       setDetailBook((prev) => (prev && prev.id === bookId ? patchBook(prev) : prev));
     });
+    const unsubActivity = FenrirDB.subscribeBookActivityChanges((bookId, lastActivityAt) => {
+      const patchActivity = (b: Book): Book => ({
+        ...b,
+        lastActivityAt: Math.max(b.lastActivityAt || 0, lastActivityAt)
+      });
+      setBooks((prev) => prev.map((b) => (b.id === bookId ? patchActivity(b) : b)));
+      setDetailBook((prev) => (prev && prev.id === bookId ? patchActivity(prev) : prev));
+    });
     return () => {
       unsubPinPrompt();
       unsubKeyPool();
       unsubProgress();
+      unsubActivity();
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     };
   }, [loadLibrary, showToast]);

@@ -308,6 +308,7 @@ export function BookDetailScreen({
   useEffect(() => {
     setChapterSearchQuery('');
     chapterRowRefs.current.clear();
+    FenrirDB.touchBookActivity(book.id);
   }, [book.id]);
 
   const handleOpenRecap = async (forceRefresh = false) => {
@@ -341,6 +342,7 @@ export function BookDetailScreen({
   };
 
   const handleContinue = async () => {
+    FenrirDB.touchBookActivity(book.id);
     if (saveTimerRef.current) {
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
@@ -350,6 +352,7 @@ export function BookDetailScreen({
   };
 
   const handleOpenChapterFromList = async (listIndex: number) => {
+    FenrirDB.touchBookActivity(book.id);
     if (saveTimerRef.current) {
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;

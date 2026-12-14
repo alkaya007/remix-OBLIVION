@@ -616,6 +616,8 @@ function buildEnsureBookPayload(record: DownloadJobRecord): Book | undefined {
     scrollProgress: 0,
     readChapters: [],
     lastReadTime: record.createdAt,
+    addedAt: record.createdAt,
+    lastActivityAt: record.createdAt,
     createdAt: record.createdAt,
     sourceUrl: record.sourceUrl,
     lastScrapedChapterUrl: null,

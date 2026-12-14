@@ -1,6 +1,10 @@
 import type { PitchProfile, PitchProfileId, TtsStatus } from '../types';
 import { apiFetch } from '../utils/apiAuth';
-import { isZeroOverwriteAttempt, readReadingProgressMirror } from './db';
+import {
+  isZeroOverwriteAttempt,
+  readReadingProgressMirror,
+  touchBookActivity
+} from './db';
 import { FenrirMediaSession } from './mediaSession';
 import { applyPronunciationRules, hasSpeakableSpeechText, sanitizeSpeechText } from './pronunciation';
 
@@ -2231,6 +2235,9 @@ class FenrirTTSEngine {
     const spokenText = this.formatForSpeech(sentence.text);
     const playbackId = `pb_${Date.now()}_${++this.playbackCounter}`;
     this.activePlaybackId = playbackId;
+    if (this.activeBookId) {
+      touchBookActivity(this.activeBookId, { throttleMs: 10000 });
+    }
 
     if (isPersistentAudioVoiceId(this.voiceURI)) {
       void this.speakWithAi(sentence, spokenText, playbackId);
@@ -2374,6 +2381,9 @@ class FenrirTTSEngine {
         Math.min(Math.max(0, this.sentences.length - 1), Math.floor(sentenceIndex))
       );
     }
+    if (this.activeBookId) {
+      touchBookActivity(this.activeBookId);
+    }
     void this.snapshotAudioOutputs();
     const hadActiveSynth = this.cancelSpeechInternal(true);
     this.speakCurrent(hadActiveSynth);
@@ -2392,6 +2402,9 @@ class FenrirTTSEngine {
       this.setChapterParagraphs(paragraphs, null, startParagraphIndex ?? 0);
     } else if (typeof startParagraphIndex === 'number' && !Number.isNaN(startParagraphIndex)) {
       this.currentIndex = this.getSentenceIndexForParagraph(startParagraphIndex);
+    }
+    if (this.activeBookId) {
+      touchBookActivity(this.activeBookId);
     }
     void this.snapshotAudioOutputs();
     const hadActiveSynth = this.cancelSpeechInternal(true);

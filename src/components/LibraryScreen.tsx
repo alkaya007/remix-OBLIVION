@@ -178,15 +178,11 @@ export function LibraryScreen({
         ? books
         : books.filter((b) => (b.shelfStatus || 'reading') === shelfFilter);
 
-    return [...base].sort((a, b) => {
-      const aHasNew = (a.pendingNewCount || 0) > 0 ? 1 : 0;
-      const bHasNew = (b.pendingNewCount || 0) > 0 ? 1 : 0;
-      if (aHasNew !== bHasNew) return bHasNew - aHasNew;
-      if (aHasNew && bHasNew && (b.pendingNewCount || 0) !== (a.pendingNewCount || 0)) {
-        return (b.pendingNewCount || 0) - (a.pendingNewCount || 0);
-      }
-      return 0;
-    });
+    return [...base].sort(
+      (a, b) =>
+        (b.lastActivityAt || b.lastReadAt || b.addedAt || 0) -
+        (a.lastActivityAt || a.lastReadAt || a.addedAt || 0)
+    );
   }, [books, shelfFilter]);
 
   const handleDragEnter = (e: React.DragEvent) => {

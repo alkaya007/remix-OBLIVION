@@ -364,6 +364,43 @@ function notifyBookCoverChanged(bookId: string): void {
   });
 }
 
+const bookActivityListeners = new Set<(bookId: string, lastActivityAt: number) => void>();
+const lastActivityTouchMap = new Map<string, number>();
+
+export function subscribeBookActivityChanges(
+  listener: (bookId: string, lastActivityAt: number) => void
+): () => void {
+  bookActivityListeners.add(listener);
+  return () => {
+    bookActivityListeners.delete(listener);
+  };
+}
+
+function notifyBookActivityChanged(bookId: string, lastActivityAt: number): void {
+  bookActivityListeners.forEach((fn) => {
+    try {
+      fn(bookId, lastActivityAt);
+    } catch {
+      // Ignore listener error
+    }
+  });
+}
+
+export function touchBookActivity(
+  bookId: string | null | undefined,
+  options?: { throttleMs?: number }
+): void {
+  if (!bookId) return;
+  const throttleMs = typeof options?.throttleMs === 'number' ? Math.max(0, options.throttleMs) : 0;
+  const now = Date.now();
+  const prevTouchedAt = lastActivityTouchMap.get(bookId) || 0;
+  if (throttleMs > 0 && now - prevTouchedAt < throttleMs) {
+    return;
+  }
+  lastActivityTouchMap.set(bookId, now);
+  void updateBookPartial(bookId, { lastActivityAt: now }).catch(() => {});
+}
+
 async function blobToArrayBufferSafe(blob: Blob | null | undefined): Promise<ArrayBuffer | null> {
   if (!blob || !(blob instanceof Blob) || blob.size <= 0) return null;
   try {
@@ -683,6 +720,16 @@ function normalizeBook(book: Book): Book {
     highlights: normalizeHighlights(book.highlights, book.totalChapters),
     shelfStatus: normalizeShelfStatus(book.shelfStatus, normalizedRead, book.totalChapters),
     lastReadAt: typeof book.lastReadAt === 'number' ? book.lastReadAt : book.lastReadTime,
+    addedAt:
+      typeof book.addedAt === 'number' && Number.isFinite(book.addedAt)
+        ? book.addedAt
+        : typeof book.createdAt === 'number' && Number.isFinite(book.createdAt)
+        ? book.createdAt
+        : undefined,
+    lastActivityAt:
+      typeof book.lastActivityAt === 'number' && Number.isFinite(book.lastActivityAt)
+        ? book.lastActivityAt
+        : undefined,
     metadataTranslated: Boolean(book.metadataTranslated),
     translationStyle: isValidTranslationStyle(book.translationStyle)
       ? book.translationStyle
@@ -1175,14 +1222,16 @@ export async function saveBook(
     prepareEmbeddedImagesWithBytes(options?.embeddedImages)
   ]);
 
+  const now = Date.now();
   const normalizedBook = normalizeBook({
     ...book,
+    addedAt: typeof book.addedAt === 'number' ? book.addedAt : book.createdAt || now,
+    lastActivityAt:
+      typeof book.lastActivityAt === 'number' ? book.lastActivityAt : now,
     cover: coverResolved.coverUrl,
     coverImage: undefined,
     coverImageId: coverResolved.coverImageId
   });
-
-  const now = Date.now();
 
   const savedId = await runWithDbRetry(
     (db) =>
@@ -1424,7 +1473,9 @@ export async function getAllBooks(): Promise<Book[]> {
   }
 
   books.sort(
-    (a, b) => (b.lastReadTime || b.createdAt || 0) - (a.lastReadTime || a.createdAt || 0)
+    (a, b) =>
+      (b.lastActivityAt || b.lastReadAt || b.addedAt || 0) -
+      (a.lastActivityAt || a.lastReadAt || a.addedAt || 0)
   );
   return books;
 }
@@ -2517,6 +2568,15 @@ export async function updateBookPartial(
             nextBook.lastReadAt = Math.max(existingBook.lastReadAt || 0, patch.lastReadAt);
             nextBook.lastReadTime = Math.max(existingBook.lastReadTime || 0, patch.lastReadAt);
           }
+          if (typeof patch.addedAt === 'number' && Number.isFinite(patch.addedAt)) {
+            nextBook.addedAt = existingBook.addedAt || patch.addedAt;
+          }
+          if (typeof patch.lastActivityAt === 'number' && Number.isFinite(patch.lastActivityAt)) {
+            nextBook.lastActivityAt = Math.max(
+              existingBook.lastActivityAt || 0,
+              patch.lastActivityAt
+            );
+          }
           if (patch.metadataTranslated !== undefined) {
             nextBook.metadataTranslated = Boolean(patch.metadataTranslated);
           }
@@ -2561,6 +2621,14 @@ export async function updateBookPartial(
 
   if (coverExplicitlyModified && result) {
     notifyBookCoverChanged(bookId);
+  }
+  if (
+    typeof patch.lastActivityAt === 'number' &&
+    Number.isFinite(patch.lastActivityAt) &&
+    result &&
+    typeof result.lastActivityAt === 'number'
+  ) {
+    notifyBookActivityChanged(bookId, result.lastActivityAt);
   }
   return result;
 }
@@ -3539,6 +3607,15 @@ export async function restoreBookEntry(
           const normalizedBook = normalizeBook({
             ...book,
             id: effectiveId,
+            addedAt: exists
+              ? existingBook?.addedAt ?? book.addedAt ?? book.createdAt ?? now
+              : book.addedAt ?? book.createdAt ?? now,
+            lastActivityAt: exists
+              ? Math.max(existingBook?.lastActivityAt || 0, book.lastActivityAt || 0) ||
+                undefined
+              : book.lastActivityAt ??
+                (typeof book.lastReadAt === 'number' ? book.lastReadAt : undefined) ??
+                now,
             cover: finalCoverUrl,
             coverImage: undefined,
             coverImageId: finalCoverImageId,
@@ -3966,6 +4043,8 @@ export async function upsertScrapedChapterAtIndex(params: {
             }
             targetBook = normalizeBook({
               ...params.ensureBook,
+              addedAt: params.ensureBook.addedAt ?? now,
+              lastActivityAt: params.ensureBook.lastActivityAt ?? now,
               cover: coverResolved.coverUrl,
               coverImage: undefined,
               coverImageId: coverResolved.coverImageId
