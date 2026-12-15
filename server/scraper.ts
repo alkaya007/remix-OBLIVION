@@ -1849,7 +1849,7 @@ async function tryWordPressAndFeedInspect(rawUrl: string): Promise<InspectNovelR
 }
 
 export async function inspectNovelUrl(rawUrl: string): Promise<InspectNovelResult> {
-  const direct = await safeFetchDirect(rawUrl, MAX_HTML_BYTES);
+  const direct = await safeFetchDirectWithRetry(rawUrl, MAX_HTML_BYTES, {}, FETCH_TIMEOUT_MS, 2);
 
   let finalUrl: string;
   let usedRelay = false;
@@ -2725,8 +2725,18 @@ async function safeFetchDirectWithRetry(
   throw lastErr instanceof Error ? lastErr : new ScraperError('Sayfa alınamadı.', 504);
 }
 
-export async function fetchChapterContent(rawUrl: string): Promise<ExtractedChapterResult> {
-  const direct = await safeFetchDirectWithRetry(rawUrl, MAX_HTML_BYTES, {}, FETCH_TIMEOUT_MS, 2);
+export async function fetchChapterContent(
+  rawUrl: string,
+  options?: { maxRetries?: number }
+): Promise<ExtractedChapterResult> {
+  const maxRetries = typeof options?.maxRetries === 'number' ? Math.max(0, options.maxRetries) : 2;
+  const direct = await safeFetchDirectWithRetry(
+    rawUrl,
+    MAX_HTML_BYTES,
+    {},
+    FETCH_TIMEOUT_MS,
+    maxRetries
+  );
 
   if (!direct.isBlocked) {
     const html = direct.buffer.toString('utf-8');

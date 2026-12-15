@@ -874,11 +874,16 @@ async function executeServerBackedJob(
               isPlaceholder: false
             });
 
-            // Flush immediately once the very first real chapter lands so "Şimdi Oku" activates right away
-            if (!bookInitializedInDb) {
+            // Flush immediately once the first chapter (index 0, or earliest available if 0 already finished) lands so "Şimdi Oku" activates right away
+            const hasPendingEarlierChapter = record.chapters.some(
+              (c) =>
+                c.index < item.index &&
+                (c.status === 'pending' || c.status === 'fetching')
+            );
+            if (!bookInitializedInDb && (!hasPendingEarlierChapter || bufferedChapters.length >= BATCH_PERSIST_SIZE)) {
               await flushBufferedChapters();
               bookInitializedInDb = true;
-            } else if (bufferedChapters.length >= BATCH_PERSIST_SIZE) {
+            } else if (bookInitializedInDb && bufferedChapters.length >= BATCH_PERSIST_SIZE) {
               await flushBufferedChapters();
             }
           } else {

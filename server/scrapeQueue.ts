@@ -119,7 +119,7 @@ async function fetchOneTargetWithRetry(
       throw new Error('İndirme durduruldu.');
     }
     try {
-      const result = await fetchChapterContent(targetUrl);
+      const result = await fetchChapterContent(targetUrl, { maxRetries: 0 });
       if (result.usedRelay && !job.usedRelay) {
         job.usedRelay = true;
       }
@@ -186,7 +186,7 @@ async function executeServerJob(job: ServerScrapeJob): Promise<void> {
         if (job.aborted) break;
         const isCfBlocked =
           err instanceof ScraperError &&
-          (err.isCloudflareBlocked || err.statusCode === 403 || err.statusCode === 503);
+          (err.isCloudflareBlocked || err.statusCode === 403);
         const safeMsg =
           err instanceof ScraperError
             ? err.message

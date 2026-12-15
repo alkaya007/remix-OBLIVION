@@ -162,7 +162,7 @@ interface ServerKeyEvent {
   reason?: string;
 }
 
-const VALID_GEMINI_KEY_RE = /^[A-Za-z0-9_-]{20,120}$/;
+const VALID_GEMINI_KEY_RE = /^[A-Za-z0-9._-]{25,512}$/;
 
 function parseClientApiKeysFromRequest(req: express.Request): ClientKeyCandidate[] {
   const raw = req.get('x-gemini-api-keys');

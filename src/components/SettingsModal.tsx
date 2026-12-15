@@ -495,7 +495,8 @@ export function SettingsModal({
       });
     } else {
       setKeyFeedback({
-        message: 'Metinde "AIza" ile başlayan bir API anahtarı bulunamadı.',
+        message:
+          'Geçerli bir Gemini API anahtarı bulunamadı (en az 25 karakter, AIza... veya AQ... formatında olmalıdır).',
         isError: true
       });
     }
@@ -1135,7 +1136,7 @@ export function SettingsModal({
                     placeholder={
                       safeLocalPool.totalKeys >= MAX_LOCAL_GEMINI_KEYS
                         ? 'Maksimum 15 anahtar sınırına ulaşıldı.'
-                        : 'AIzaSy... (Tek anahtar girin veya her satıra 1 anahtar yapıştırın)'
+                        : 'AIza... veya AQ... (Tek anahtar yapıştırın veya alt alta/virgüllü metin girin)'
                     }
                     aria-label="Gemini API anahtarı giriş alanı"
                     className="w-full bg-[#09080E] text-[#E2E8F0] placeholder:text-[#64748B] border border-[#2A2442] focus:border-[#8B5CF6] rounded-xl p-2.5 text-xs font-mono outline-none transition-colors resize-y disabled:opacity-55"

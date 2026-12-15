@@ -116,68 +116,56 @@ function sanitizeCandidateKey(raw: string): string {
     .replace(/^["'`<\s]+|["'`>,;\s]+$/g, '');
 }
 
+const GEMINI_KEY_RE = /^[A-Za-z0-9._-]{25,}$/;
+
 export function isValidGeminiKeyFormat(candidate: string): boolean {
   const cleaned = sanitizeCandidateKey(candidate);
   if (!cleaned) return false;
-  if (cleaned.startsWith('AIza')) {
-    return /^AIza[0-9A-Za-z_-]+$/.test(cleaned);
-  }
-  return /^[A-Za-z0-9_-]{20,200}$/.test(cleaned);
+  return GEMINI_KEY_RE.test(cleaned);
 }
 
-export function parseBulkGeminiKeysInput(rawInput: string): {
+export function parseBulkGeminiKeysInput(
+  rawInput: string,
+  options?: { allowLegacy?: boolean }
+): {
   validKeys: string[];
   invalidEntries: string[];
 } {
+  void options;
   const cleanedInput = stripInvisibleCharacters(rawInput || '').trim();
   if (!cleanedInput) {
     return { validKeys: [], invalidEntries: [] };
   }
 
   const validKeys: string[] = [];
+  const invalidEntries: string[] = [];
   const seen = new Set<string>();
-  const addUnique = (candidate: string) => {
-    const key = sanitizeCandidateKey(candidate);
+
+  const addUnique = (key: string) => {
     if (!key || seen.has(key)) return;
-    if (key.startsWith('AIza') && /^[A-Za-z0-9_-]+$/.test(key)) {
-      seen.add(key);
-      validKeys.push(key);
-    }
+    seen.add(key);
+    validKeys.push(key);
   };
 
-  // If the entire pasted input starts with "AIza" and has no second "AIza",
-  // strip accidental internal spaces/line breaks so wrapped single keys work regardless of length.
-  const firstAiZaIdx = cleanedInput.indexOf('AIza');
-  const secondAiZaIdx = firstAiZaIdx >= 0 ? cleanedInput.indexOf('AIza', firstAiZaIdx + 4) : -1;
-  if (cleanedInput.startsWith('AIza') && secondAiZaIdx === -1) {
-    const singleJoined = cleanedInput.replace(/[\s,;'"`<>]+/g, '');
-    if (/^AIza[0-9A-Za-z_-]*$/.test(singleJoined) && singleJoined.length > 4) {
-      addUnique(singleJoined);
-      return { validKeys, invalidEntries: [] };
-    }
-  }
-
-  // 1. Primary flexible extractor: capture all AIza... keys (>= 30 suffix chars) even inside mixed text/JSON/env
-  const standardMatches = cleanedInput.match(/AIza[0-9A-Za-z_-]{30,}/g) || [];
-  for (const match of standardMatches) {
-    addUnique(match);
-  }
-
-  // 2. Fallback token extractor: accept any token starting with AIza regardless of length
+  // Split by lines, commas, semicolons, whitespace, quotes, brackets, and '='
   const tokens = cleanedInput
-    .split(/[\s,;'"`<>()[\]{}=:|]+/)
-    .map((t) => t.trim())
+    .split(/[\r\n,\s;'"`<>()[\]{}=|]+/)
+    .map((t) => sanitizeCandidateKey(t))
     .filter(Boolean);
+
   for (const token of tokens) {
-    if (token.startsWith('AIza')) {
-      const m = token.match(/^AIza[0-9A-Za-z_-]+/);
-      if (m) addUnique(m[0]);
+    if (GEMINI_KEY_RE.test(token)) {
+      addUnique(token);
     }
+  }
+
+  if (validKeys.length === 0) {
+    invalidEntries.push(cleanedInput.slice(0, 32));
   }
 
   return {
     validKeys,
-    invalidEntries: validKeys.length === 0 ? [cleanedInput.slice(0, 18)] : []
+    invalidEntries
   };
 }
 
@@ -416,7 +404,10 @@ export function getEarliestCooldownWaitMs(): number | null {
   return earliest;
 }
 
-export function addLocalGeminiKeys(rawInput: string): {
+export function addLocalGeminiKeys(
+  rawInput: string,
+  options?: { allowLegacy?: boolean }
+): {
   addedCount: number;
   duplicateCount: number;
   skippedLimitCount: number;
@@ -424,7 +415,7 @@ export function addLocalGeminiKeys(rawInput: string): {
   totalKeys: number;
 } {
   const records = [...loadRecordsFromStorage()];
-  const { validKeys, invalidEntries } = parseBulkGeminiKeysInput(rawInput);
+  const { validKeys, invalidEntries } = parseBulkGeminiKeysInput(rawInput, options);
   const existingKeys = new Set(records.map((r) => r.key));
 
   let addedCount = 0;
@@ -502,7 +493,7 @@ export function resetLocalGeminiKeyStatuses(): number {
 
 export function importLocalGeminiKeysFromBackup(keys: string[]): number {
   if (!Array.isArray(keys) || keys.length === 0) return 0;
-  const res = addLocalGeminiKeys(keys.join('\n'));
+  const res = addLocalGeminiKeys(keys.join('\n'), { allowLegacy: true });
   return res.addedCount;
 }
 
