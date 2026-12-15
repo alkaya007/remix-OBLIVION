@@ -33,15 +33,18 @@ export interface ExtractedChapterResult {
 
 export class ScraperError extends Error {
   statusCode: number;
-  constructor(message: string, statusCode = 400) {
+  isCloudflareBlocked: boolean;
+  constructor(message: string, statusCode = 400, isCloudflareBlocked = false) {
     super(message);
     this.name = 'ScraperError';
     this.statusCode = statusCode;
+    this.isCloudflareBlocked = isCloudflareBlocked;
   }
 }
 
-const FETCH_TIMEOUT_MS = 6_500;
-const RELAY_TIMEOUT_MS = 14_000;
+const FETCH_TIMEOUT_MS = 5_500;
+const RELAY_TIMEOUT_MS = 10_000;
+const CLOUDFLARE_RELAY_TIMEOUT_MS = 4_500;
 const COVER_TIMEOUT_MS = 3_500;
 const MAX_HTML_BYTES = 6 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
@@ -436,6 +439,7 @@ async function safeFetchDirect(
   buffer: Buffer;
   contentType: string;
   isBlocked: boolean;
+  isCloudflare: boolean;
 }> {
   let currentUrl = rawUrl;
   let previousOrigin: string | null = null;
@@ -475,7 +479,8 @@ async function safeFetchDirect(
         status: 504,
         buffer: Buffer.alloc(0),
         contentType: '',
-        isBlocked: true
+        isBlocked: true,
+        isCloudflare: false
       };
     }
 
@@ -506,7 +511,19 @@ async function safeFetchDirect(
     }
 
     const contentType = String(response.headers['content-type'] || '').toLowerCase();
-    const cfMitigated = String(response.headers['cf-mitigated'] || '');
+    const cfMitigated = String(response.headers['cf-mitigated'] || '').toLowerCase();
+    const serverHeader = String(response.headers['server'] || '').toLowerCase();
+    const hasCfHeaders =
+      cfMitigated === 'challenge' ||
+      serverHeader.includes('cloudflare') ||
+      Boolean(response.headers['cf-ray']);
+
+    const previewText =
+      response.buffer.length > 0 &&
+      (contentType.includes('text') || contentType.includes('html') || !contentType)
+        ? response.buffer.toString('utf-8', 0, Math.min(response.buffer.length, 6000))
+        : '';
+    const hasChallengeBody = Boolean(previewText && isChallengeHtml(previewText));
 
     if (
       response.status === 403 ||
@@ -514,12 +531,18 @@ async function safeFetchDirect(
       response.status === 503 ||
       cfMitigated === 'challenge'
     ) {
+      const isCloudflare =
+        hasCfHeaders ||
+        hasChallengeBody ||
+        response.status === 403 ||
+        response.status === 503;
       return {
         finalUrl: validUrl.toString(),
         status: response.status,
         buffer: Buffer.alloc(0),
         contentType,
-        isBlocked: true
+        isBlocked: true,
+        isCloudflare
       };
     }
 
@@ -527,31 +550,30 @@ async function safeFetchDirect(
       throw new ScraperError(`Sayfa açılamadı (HTTP ${response.status}).`, response.status);
     }
 
-    const buffer = response.buffer;
-    const textPreview =
-      contentType.includes('text') || contentType.includes('html')
-        ? buffer.toString('utf-8', 0, Math.min(buffer.length, 6000))
-        : '';
-
     return {
       finalUrl: validUrl.toString(),
       status: response.status,
-      buffer,
+      buffer: response.buffer,
       contentType,
-      isBlocked: Boolean(textPreview && isChallengeHtml(textPreview))
+      isBlocked: hasChallengeBody,
+      isCloudflare: hasChallengeBody
     };
   }
 
   throw new ScraperError('Çok fazla yönlendirme algılandı.', 400);
 }
 
-async function fetchViaBrowserRelay(rawUrl: string): Promise<{
+async function fetchViaBrowserRelay(
+  rawUrl: string,
+  timeoutMs = RELAY_TIMEOUT_MS
+): Promise<{
   finalUrl: string;
   markdown: string;
 }> {
   const validUrl = await assertSafeExternalUrl(rawUrl);
   const relayUrl = `https://r.jina.ai/${validUrl.toString()}`;
   const relayTarget = await assertAndResolveSafeExternalUrl(relayUrl);
+  const xTimeoutSec = String(Math.max(3, Math.floor(timeoutMs / 1000) - 1));
 
   const response = await pinnedHttpGet(
     relayTarget,
@@ -559,23 +581,26 @@ async function fetchViaBrowserRelay(rawUrl: string): Promise<{
       'User-Agent': DESKTOP_CHROME_HEADERS['User-Agent'],
       Accept: 'text/plain',
       'Accept-Encoding': 'gzip, deflate, br',
-      'X-Timeout': '12'
+      'X-Timeout': xTimeoutSec
     },
     MAX_HTML_BYTES,
-    RELAY_TIMEOUT_MS
+    timeoutMs
   );
 
   if (response.status === 429) {
     throw new ScraperError(
       'Korumalı site için istek sınırına ulaşıldı. Kısa süre bekleyip yeniden deneniyor.',
-      429
+      429,
+      false
     );
   }
 
   if (response.status < 200 || response.status >= 300) {
+    const isCfStatus = response.status === 403 || response.status === 503;
     throw new ScraperError(
       `Sayfa koruma duvarını aşamadı (HTTP ${response.status}).`,
-      response.status
+      response.status,
+      isCfStatus
     );
   }
 
@@ -589,8 +614,9 @@ async function fetchViaBrowserRelay(rawUrl: string): Promise<{
     head.startsWith('<!doctype html')
   ) {
     throw new ScraperError(
-      'Bu site doğrulama duvarı (CAPTCHA) kullandığı için otomatik açılamadı.',
-      403
+      'Bu site Cloudflare / CAPTCHA doğrulama duvarı kullandığı için otomatik açılamadı.',
+      403,
+      true
     );
   }
 
@@ -1125,6 +1151,96 @@ async function parseInspectFromHtmlRaw(
       chapterNumber: classified.chapterNumber
     });
   });
+
+  // Fallback for Next.js / SPA pages whose chapter list lives inside __NEXT_DATA__
+  if (rawLinks.filter((l) => l.isLikelyChapter).length < 3) {
+    const nextRaw = $('script#__NEXT_DATA__').first().html() || '';
+    if (nextRaw && nextRaw.length < 3_000_000) {
+      try {
+        const nextJson = JSON.parse(nextRaw) as unknown;
+        const baseClean = `${baseUrl.origin}${baseUrl.pathname.replace(/\/+$/, '')}`;
+        const queue: Array<{ val: unknown; depth: number }> = [{ val: nextJson, depth: 0 }];
+        let visited = 0;
+
+        while (queue.length > 0 && visited < 2500) {
+          const current = queue.shift()!;
+          visited++;
+          if (current.depth > 7 || !current.val || typeof current.val !== 'object') continue;
+
+          if (Array.isArray(current.val)) {
+            if (current.val.length >= 2 && current.val.length <= 5000) {
+              for (const item of current.val) {
+                if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+                const rec = item as Record<string, unknown>;
+                const rawHref =
+                  (typeof rec.url === 'string' && rec.url) ||
+                  (typeof rec.href === 'string' && rec.href) ||
+                  (typeof rec.path === 'string' && rec.path) ||
+                  (typeof rec.slug === 'string' && rec.slug) ||
+                  '';
+                const rawItemTitle =
+                  (typeof rec.title === 'string' && rec.title) ||
+                  (typeof rec.name === 'string' && rec.name) ||
+                  (typeof rec.chapterTitle === 'string' && rec.chapterTitle) ||
+                  (typeof rec.number === 'number' || typeof rec.chapterNumber === 'number'
+                    ? `Bölüm ${rec.chapterNumber ?? rec.number}`
+                    : '');
+
+                if (rawHref && rawItemTitle) {
+                  let resolved: URL | null = null;
+                  try {
+                    if (/^https?:\/\//i.test(rawHref) || rawHref.startsWith('/')) {
+                      resolved = new URL(rawHref, baseUrl);
+                    } else if (!/\s/.test(rawHref)) {
+                      resolved = new URL(`${baseClean}/${rawHref.replace(/^\/+/, '')}`);
+                    }
+                  } catch {
+                    resolved = null;
+                  }
+                  if (resolved && resolved.origin === baseUrl.origin) {
+                    resolved.hash = '';
+                    const canonical = resolved.toString();
+                    if (canonical !== finalUrl && !seenUrls.has(canonical)) {
+                      const cleanItemTitle = cleanText(rawItemTitle);
+                      const classified = classifyDiscoveredLink(
+                        resolved,
+                        baseUrl,
+                        cleanItemTitle,
+                        false,
+                        true
+                      );
+                      if (classified.keep && classified.isLikelyChapter) {
+                        seenUrls.set(canonical, rawLinks.length);
+                        rawLinks.push({
+                          url: canonical,
+                          title: cleanItemTitle,
+                          isLikelyChapter: true,
+                          chapterNumber: classified.chapterNumber
+                        });
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            for (const item of current.val.slice(0, 60)) {
+              if (item && typeof item === 'object') {
+                queue.push({ val: item, depth: current.depth + 1 });
+              }
+            }
+          } else {
+            for (const val of Object.values(current.val as Record<string, unknown>)) {
+              if (val && typeof val === 'object') {
+                queue.push({ val, depth: current.depth + 1 });
+              }
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed __NEXT_DATA__
+      }
+    }
+  }
 
   return { title, author, rawCoverSrc, rawLinks };
 }
@@ -1733,21 +1849,27 @@ export async function inspectNovelUrl(rawUrl: string): Promise<InspectNovelResul
   } else {
     usedRelay = true;
     try {
-      const relay = await fetchViaBrowserRelay(direct.finalUrl);
+      const relayTimeout = direct.isCloudflare ? CLOUDFLARE_RELAY_TIMEOUT_MS : RELAY_TIMEOUT_MS;
+      const relay = await fetchViaBrowserRelay(direct.finalUrl, relayTimeout);
       finalUrl = relay.finalUrl;
       parsedRaw = await parseInspectFromMarkdownRaw(finalUrl, relay.markdown);
 
       const likelyChaptersCount = parsedRaw.rawLinks.filter((l) => l.isLikelyChapter).length;
-      if (parsedRaw.rawLinks.length === 0 || likelyChaptersCount === 0) {
+      if ((parsedRaw.rawLinks.length === 0 || likelyChaptersCount === 0) && !direct.isCloudflare) {
         const wpFallback = await tryWordPressAndFeedInspect(direct.finalUrl);
         if (wpFallback && wpFallback.links.length > 0) {
           return wpFallback;
         }
       }
     } catch (relayErr) {
-      const wpFallback = await tryWordPressAndFeedInspect(direct.finalUrl);
-      if (wpFallback && wpFallback.links.length > 0) {
-        return wpFallback;
+      if (!direct.isCloudflare) {
+        const wpFallback = await tryWordPressAndFeedInspect(direct.finalUrl);
+        if (wpFallback && wpFallback.links.length > 0) {
+          return wpFallback;
+        }
+      }
+      if (direct.isCloudflare && relayErr instanceof ScraperError) {
+        throw new ScraperError(relayErr.message, relayErr.statusCode, true);
       }
       throw relayErr;
     }
@@ -1911,10 +2033,266 @@ function serializeSafeInline(el: DomLikeNode): string {
 }
 
 const NAV_LINE_NOISE =
-  /^(?:önceki bölüm|sonraki bölüm|previous chapter|next chapter|içindekiler|ana sayfa|önceki|sonraki|prev|next|chapter list|bölüm listesi|table of contents)$/i;
+  /^(?:önceki bölüm|sonraki bölüm|previous chapter|next chapter|içindekiler|ana sayfa|önceki|sonraki|prev|next|chapter list|bölüm listesi|table of contents|yorum yap|yorum yaz|yorumlar|giriş yap|kayıt ol|tüm hakları saklıdır|gizlilik politikası|çerez politikası)$/i;
+
+const NEXT_CONTENT_KEY_SCORE: Record<string, number> = {
+  content: 5,
+  chaptercontent: 6,
+  body: 5,
+  html: 4,
+  text: 4,
+  rendered: 4,
+  paragraphs: 5,
+  contenthtml: 6,
+  contenttext: 5
+};
+
+function convertHtmlOrPlainStringToSafeBlocks(rawValue: string): {
+  blocks: string[];
+  wordCount: number;
+} {
+  const trimmed = rawValue.trim();
+  if (!trimmed) return { blocks: [], wordCount: 0 };
+
+  const blocks: string[] = [];
+  if (/<(?:p|div|br|h[1-4]|blockquote)\b/i.test(trimmed)) {
+    const frag = cheerio.load(`<div id="__obl_frag">${trimmed}</div>`);
+    frag('script, style, noscript, iframe, nav, footer, aside').remove();
+    const nodes = frag('#__obl_frag').find('p, h1, h2, h3, h4, blockquote, hr');
+    if (nodes.length > 0) {
+      nodes.each((_idx, node) => {
+        const domNode = node as unknown as DomLikeNode;
+        const tag = (domNode.tagName || '').toLowerCase();
+        if (tag === 'hr') {
+          blocks.push('<hr />');
+          return;
+        }
+        const plain = cleanText(frag(node).text());
+        if (!plain || NAV_LINE_NOISE.test(plain)) return;
+        const safeInner = (domNode.children || [])
+          .map((child) => serializeSafeInline(child))
+          .join('')
+          .trim();
+        if (!safeInner) return;
+        if (tag === 'h1' || tag === 'h2') blocks.push(`<h2>${safeInner}</h2>`);
+        else if (tag === 'h3' || tag === 'h4') blocks.push(`<h3>${safeInner}</h3>`);
+        else if (tag === 'blockquote') blocks.push(`<blockquote><p>${safeInner}</p></blockquote>`);
+        else blocks.push(`<p>${safeInner}</p>`);
+      });
+    }
+    if (blocks.length === 0) {
+      const withNewlines = trimmed
+        .replace(/<br\s*\/?>/gi, '\n')
+        .replace(/<\/(?:p|div|li|h[1-6])>/gi, '\n');
+      const stripped = cheerio.load(`<div>${withNewlines}</div>`)('div').text();
+      stripped
+        .split(/\n+/)
+        .map((line) => cleanText(line))
+        .filter((line) => line.length > 0 && !NAV_LINE_NOISE.test(line))
+        .forEach((line) => blocks.push(`<p>${escapeHtml(line)}</p>`));
+    }
+  } else {
+    const splitRegex = /\r?\n\s*\r?\n/.test(trimmed) ? /\r?\n\s*\r?\n/ : /\r?\n+/;
+    trimmed
+      .split(splitRegex)
+      .map((line) => cleanText(line))
+      .filter((line) => line.length > 0 && !NAV_LINE_NOISE.test(line))
+      .forEach((line) => blocks.push(`<p>${escapeHtml(line)}</p>`));
+  }
+
+  const plainJoined = cleanText(
+    cheerio.load(`<div>${blocks.join(' ')}</div>`)('div').text()
+  );
+  const wordCount = plainJoined.split(/\s+/).filter(Boolean).length;
+  return { blocks, wordCount };
+}
+
+function extractChapterFromNextData(
+  nextDataRaw: string,
+  fallbackTitle: string
+): { title: string; blocks: string[]; wordCount: number } | null {
+  if (!nextDataRaw || nextDataRaw.length > 4_000_000) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(nextDataRaw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+
+  const rootObj =
+    (parsed as { props?: { pageProps?: unknown } }).props?.pageProps ?? parsed;
+
+  let discoveredTitle = '';
+  let bestCandidate: { blocks: string[]; wordCount: number; score: number } | null = null;
+
+  const queue: Array<{ key: string; val: unknown; depth: number; inChapterHint: boolean }> = [
+    { key: 'pageProps', val: rootObj, depth: 0, inChapterHint: false }
+  ];
+  let visited = 0;
+
+  while (queue.length > 0 && visited < 2500) {
+    const { key, val, depth, inChapterHint } = queue.shift()!;
+    visited++;
+    if (depth > 8 || val === null || val === undefined) continue;
+
+    const lowerKey = key.toLowerCase();
+    const isChapterContext =
+      inChapterHint || /chapter|bolum|episode|article|post|story/.test(lowerKey);
+
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (
+        !discoveredTitle &&
+        isChapterContext &&
+        /^(?:chapter_?title|title|name|heading|chaptername|bolumadi|baslik)$/.test(lowerKey) &&
+        trimmed.length >= 2 &&
+        trimmed.length <= 180
+      ) {
+        discoveredTitle = cleanText(trimmed);
+      }
+
+      const keyBonus = NEXT_CONTENT_KEY_SCORE[lowerKey] || 0;
+      if (
+        trimmed.length >= 160 &&
+        !/^https?:\/\//i.test(trimmed) &&
+        !/^\s*[\[{]/.test(trimmed) &&
+        (keyBonus > 0 || trimmed.includes('\n') || /<p[\s>]/i.test(trimmed))
+      ) {
+        const converted = convertHtmlOrPlainStringToSafeBlocks(trimmed);
+        if (converted.wordCount >= 25 && converted.blocks.length >= 1) {
+          const score =
+            converted.wordCount +
+            converted.blocks.length * 12 +
+            keyBonus * 40 +
+            (isChapterContext ? 60 : 0);
+          if (!bestCandidate || score > bestCandidate.score) {
+            bestCandidate = { ...converted, score };
+          }
+        }
+      }
+      continue;
+    }
+
+    if (Array.isArray(val)) {
+      if (val.length >= 2 && val.length <= 2000) {
+        const stringParts: string[] = [];
+        for (const el of val) {
+          if (typeof el === 'string' && cleanText(el).length > 0) {
+            stringParts.push(cleanText(el));
+          } else if (el && typeof el === 'object' && !Array.isArray(el)) {
+            const rec = el as Record<string, unknown>;
+            const innerText =
+              (typeof rec.text === 'string' && rec.text) ||
+              (typeof rec.content === 'string' && rec.content) ||
+              (typeof rec.value === 'string' && rec.value) ||
+              '';
+            if (cleanText(innerText).length > 0) {
+              stringParts.push(cleanText(innerText));
+            }
+          }
+        }
+        if (stringParts.length >= Math.max(2, Math.floor(val.length * 0.5))) {
+          const joined = stringParts.join('\n\n');
+          if (joined.length >= 160) {
+            const converted = convertHtmlOrPlainStringToSafeBlocks(joined);
+            if (converted.wordCount >= 25) {
+              const keyBonus = NEXT_CONTENT_KEY_SCORE[lowerKey] || 2;
+              const score =
+                converted.wordCount +
+                converted.blocks.length * 15 +
+                keyBonus * 40 +
+                (isChapterContext ? 60 : 0);
+              if (!bestCandidate || score > bestCandidate.score) {
+                bestCandidate = { ...converted, score };
+              }
+            }
+          }
+        }
+      }
+      for (const item of val.slice(0, 40)) {
+        if (item && typeof item === 'object') {
+          queue.push({ key, val: item, depth: depth + 1, inChapterHint: isChapterContext });
+        }
+      }
+      continue;
+    }
+
+    if (typeof val === 'object') {
+      for (const [childKey, childVal] of Object.entries(val as Record<string, unknown>)) {
+        queue.push({
+          key: childKey,
+          val: childVal,
+          depth: depth + 1,
+          inChapterHint: isChapterContext
+        });
+      }
+    }
+  }
+
+  if (!bestCandidate) return null;
+  return {
+    title: discoveredTitle || fallbackTitle,
+    blocks: bestCandidate.blocks,
+    wordCount: bestCandidate.wordCount
+  };
+}
+
+function isLikelyUiNoiseNode($: cheerio.CheerioAPI, node: Parameters<cheerio.CheerioAPI>[0]): boolean {
+  const el = $(node);
+  if (
+    el.closest(
+      '[class*="comment"], [id*="comment"], [class*="disqus"], [id*="disqus"], [class*="cookie"], [id*="cookie"], [class*="sidebar"], [id*="sidebar"], [class*="navbar"], [class*="footer"], [id*="footer"], [class*="header"], [id*="header"], [class*="share"], [class*="social"], [class*="related"]'
+    ).length > 0
+  ) {
+    return true;
+  }
+  const plain = cleanText(el.text());
+  if (!plain || NAV_LINE_NOISE.test(plain)) return true;
+  const linkTextLen = cleanText(el.find('a').text()).length;
+  if (linkTextLen > 0 && linkTextLen >= plain.length * 0.6) {
+    return true;
+  }
+  return false;
+}
+
+function extractMeaningfulParagraphFallback($: cheerio.CheerioAPI): {
+  blocks: string[];
+  wordCount: number;
+} {
+  const scopeSelectors = ['main p', 'article p', 'body p'];
+  let bestBlocks: string[] = [];
+  let bestWords = 0;
+
+  for (const sel of scopeSelectors) {
+    const blocks: string[] = [];
+    let words = 0;
+    $(sel).each((_idx, node) => {
+      if (isLikelyUiNoiseNode($, node)) return;
+      const domNode = node as unknown as DomLikeNode;
+      const plain = cleanText($(node).text());
+      if (plain.length < 18) return;
+      const safeInner = (domNode.children || [])
+        .map((child) => serializeSafeInline(child))
+        .join('')
+        .trim();
+      if (!safeInner) return;
+      blocks.push(`<p>${safeInner}</p>`);
+      words += plain.split(/\s+/).filter(Boolean).length;
+    });
+    if (words > bestWords) {
+      bestWords = words;
+      bestBlocks = blocks;
+    }
+    if (bestWords >= 60) break;
+  }
+
+  return { blocks: bestBlocks, wordCount: bestWords };
+}
 
 function extractChapterFromHtml(finalUrl: string, html: string): ExtractedChapterResult {
   const $ = cheerio.load(html);
+  const nextDataRaw = $('script#__NEXT_DATA__').first().html() || '';
 
   const title =
     cleanText(
@@ -1929,7 +2307,7 @@ function extractChapterFromHtml(finalUrl: string, html: string): ExtractedChapte
     'Bölüm';
 
   $(
-    'script, style, noscript, iframe, object, embed, form, button, input, select, textarea, nav, header, footer, aside, svg, link, meta, .comments, #comments, .comment-respond, .ads, .advertisement, .adsbygoogle, .share, .sharedaddy, .social, .chapter-nav, .nav-links, .navigation, .breadcrumb, .wp-post-navigation, .next-prev, .prev-next'
+    'script, style, noscript, iframe, object, embed, form, button, input, select, textarea, nav, header, footer, aside, svg, link, meta, .comments, #comments, .comment-respond, .comments-area, .comment-list, .comment-box, .comment-section, #respond, #disqus_thread, .ads, .advertisement, .adsbygoogle, .share, .sharedaddy, .social, .chapter-nav, .nav-links, .navigation, .breadcrumb, .wp-post-navigation, .next-prev, .prev-next, .menu, .navbar, .nav-menu, .site-header, .site-footer, .cookie-banner, .cookie-notice, .related-posts, .similar-posts, [role="navigation"], [role="banner"], [role="contentinfo"]'
   ).remove();
 
   const candidateSelectors = [
@@ -1964,8 +2342,12 @@ function extractChapterFromHtml(finalUrl: string, html: string): ExtractedChapte
 
   if (bestScore < 120) {
     $('div, section').each((_idx, node) => {
-      const pCount = $(node).children('p').length;
-      const textLen = cleanText($(node).children('p').text()).length;
+      if (isLikelyUiNoiseNode($, node)) return;
+      const validPs = $(node)
+        .children('p')
+        .filter((_pIdx, pEl) => !isLikelyUiNoiseNode($, pEl));
+      const pCount = validPs.length;
+      const textLen = cleanText(validPs.text()).length;
       const score = textLen + pCount * 150;
       if (score > bestScore) {
         bestScore = score;
@@ -1990,6 +2372,8 @@ function extractChapterFromHtml(finalUrl: string, html: string): ExtractedChapte
         return;
       }
 
+      if (isLikelyUiNoiseNode($, node)) return;
+
       const plain = cleanText($(node).text());
       if (!plain || NAV_LINE_NOISE.test(plain)) return;
 
@@ -2012,7 +2396,7 @@ function extractChapterFromHtml(finalUrl: string, html: string): ExtractedChapte
     });
   }
 
-  if (blocks.length === 0) {
+  if (blocks.length === 0 && bestScore >= 120) {
     const rawHtml = bestContainer.html() || '';
     const textWithBreaks = rawHtml
       .replace(/<br\s*\/?>/gi, '\n')
@@ -2027,12 +2411,48 @@ function extractChapterFromHtml(finalUrl: string, html: string): ExtractedChapte
       });
   }
 
-  const contentHtml = blocks.join('\n');
-  const wordCount = cleanText(bestContainer.text()).split(/\s+/).filter(Boolean).length;
+  let finalTitle = title;
+  let finalBlocks = blocks;
+  let wordCount = cleanText(
+    cheerio.load(`<div>${blocks.join(' ')}</div>`)('div').text()
+  )
+    .split(/\s+/)
+    .filter(Boolean).length;
+
+  // Next.js (__NEXT_DATA__) fallback when standard selectors miss or contain only SPA shell text
+  if (nextDataRaw && (bestScore < 120 || wordCount < 35)) {
+    const nextExtracted = extractChapterFromNextData(nextDataRaw, title);
+    if (
+      nextExtracted &&
+      nextExtracted.wordCount > Math.max(25, Math.floor(wordCount * 1.4))
+    ) {
+      finalTitle = nextExtracted.title || title;
+      finalBlocks = nextExtracted.blocks;
+      wordCount = nextExtracted.wordCount;
+    }
+  } else if (nextDataRaw && wordCount < 120) {
+    const nextExtracted = extractChapterFromNextData(nextDataRaw, title);
+    if (nextExtracted && nextExtracted.wordCount > wordCount * 2) {
+      finalTitle = nextExtracted.title || title;
+      finalBlocks = nextExtracted.blocks;
+      wordCount = nextExtracted.wordCount;
+    }
+  }
+
+  // Meaningful <p> fallback across document when standard containers & __NEXT_DATA__ didn't deliver prose
+  if (finalBlocks.length === 0 || wordCount < 25) {
+    const pFallback = extractMeaningfulParagraphFallback($);
+    if (pFallback.wordCount > wordCount && pFallback.blocks.length > 0) {
+      finalBlocks = pFallback.blocks;
+      wordCount = pFallback.wordCount;
+    }
+  }
+
+  const contentHtml = finalBlocks.join('\n');
 
   return {
     url: finalUrl,
-    title,
+    title: finalTitle,
     contentHtml: contentHtml || '<p>(Bu bölümde okunabilir metin bulunamadı.)</p>',
     wordCount,
     usedRelay: false
@@ -2275,12 +2695,28 @@ export async function fetchChapterContent(rawUrl: string): Promise<ExtractedChap
   }
 
   try {
-    const relay = await fetchViaBrowserRelay(direct.finalUrl);
+    const relayTimeout = direct.isCloudflare ? CLOUDFLARE_RELAY_TIMEOUT_MS : RELAY_TIMEOUT_MS;
+    const relay = await fetchViaBrowserRelay(direct.finalUrl, relayTimeout);
     return extractChapterFromMarkdown(relay.finalUrl, relay.markdown);
   } catch (relayErr) {
-    const wpFallback = await tryWordPressAndFeedChapter(direct.finalUrl);
-    if (wpFallback) {
-      return wpFallback;
+    if (!direct.isCloudflare) {
+      const wpFallback = await tryWordPressAndFeedChapter(direct.finalUrl);
+      if (wpFallback) {
+        return wpFallback;
+      }
+    }
+    if (direct.isCloudflare) {
+      const status =
+        direct.status === 403 || direct.status === 503
+          ? direct.status
+          : relayErr instanceof ScraperError
+            ? relayErr.statusCode
+            : 403;
+      throw new ScraperError(
+        `Cloudflare (${status}) koruması algılandı. İndirme otomatik duraklatıldı; Tarayıcı Yer İmi (Bookmarklet) ile indirebilirsiniz.`,
+        status,
+        true
+      );
     }
     throw relayErr;
   }

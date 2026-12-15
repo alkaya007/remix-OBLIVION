@@ -217,6 +217,7 @@ export interface DownloadJobRecord {
   translationStyle: TranslationStyleId;
   termDictionary?: BookTermRule[];
   chapters: DownloadJobChapterItem[];
+  blockedByCloudflare?: boolean;
   errorMessage: string | null;
   createdAt: number;
   updatedAt: number;

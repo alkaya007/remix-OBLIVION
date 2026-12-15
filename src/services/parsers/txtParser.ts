@@ -32,9 +32,10 @@ export async function parseTxtFile(file: File): Promise<ParsedBookResult> {
     '(?:Bir|İki|Üç|Dört|Beş|Altı|Yedi|Sekiz|Dokuz|On|One|Two|Three|Four|Five|Six|Seven|Eight|Nine|Ten)';
   const chapterPattern = new RegExp(
     `(?:^|\\n)[ \\t]*(?:` +
-      `(?:Bölüm|Bolum|Chapter|Kısım|Kisim|Cilt|Volume|Vol\\.|Ch\\.|Part)\\s+(?:\\d+|[IVXLCDM]+|${numWord})(?:\\s*[:.\\-–—]\\s*[^\\n]{1,120})?` +
-      `|\\d+\\.\\s*(?:Bölüm|Bolum|Chapter|Kısım|Kisim)(?:\\s*[:.\\-–—]\\s*[^\\n]{1,120})?` +
-      `|#{1,3}\\s+[^\\n]{1,120}` +
+      `={2,}[ \\t]*(?:[^=\\s\\n][^\\n]{0,160}?[^=\\s\\n]|[^=\\s\\n])[ \\t]*={2,}` +
+      `|(?:Bölüm|Bolum|Chapter|Kısım|Kisim|Cilt|Volume|Vol\\.|Ch\\.|Part|Episode|Ep\\.)[ \\t]*:?[ \\t]*(?:\\d+(?:[.,]\\d+)?|[IVXLCDM]+|${numWord})(?:[ \\t]*[:.\\-–—][ \\t]*[^\\n]{1,140}|[ \\t]+[^\\n]{1,70})?` +
+      `|\\d+(?:[.,]\\d+)?\\.[ \\t]*(?:Bölüm|Bolum|Chapter|Kısım|Kisim)(?:[ \\t]*[:.\\-–—]?[ \\t]*[^\\n]{0,120})?` +
+      `|#{1,3}[ \\t]+[^\\n]{1,140}` +
       `)[ \\t]*(?=\\n|$)`,
     'gi'
   );
@@ -46,8 +47,13 @@ export async function parseTxtFile(file: File): Promise<ParsedBookResult> {
   while ((match = chapterPattern.exec(text)) !== null) {
     const startsWithNewline = match[0].startsWith('\n');
     const lineStart = startsWithNewline ? match.index + 1 : match.index;
-    const title = match[0].trim().replace(/^#+\s*/, '');
-    if (title.length > 0) {
+    const rawHeading = match[0].trim();
+    const title = rawHeading
+      .replace(/^#{1,3}\s+/, '')
+      .replace(/^={2,}\s*/, '')
+      .replace(/\s*={2,}$/, '')
+      .trim();
+    if (title.length > 0 && !/^[=\-_*~#.\s]+$/.test(title)) {
       matches.push({
         index: lineStart,
         title
@@ -55,7 +61,7 @@ export async function parseTxtFile(file: File): Promise<ParsedBookResult> {
     }
   }
 
-  if (matches.length > 1) {
+  if (matches.length >= 1) {
     if (matches[0].index > 0) {
       const introText = text.substring(0, matches[0].index).trim();
       if (introText.length > 50) {
@@ -67,18 +73,64 @@ export async function parseTxtFile(file: File): Promise<ParsedBookResult> {
       }
     }
 
-    for (let i = 0; i < matches.length; i++) {
-      const current = matches[i];
-      const start = current.index;
-      const end = i + 1 < matches.length ? matches[i + 1].index : text.length;
-      const rawContent = text.substring(start, end).trim();
+    if (matches.length > 1) {
+      for (let i = 0; i < matches.length; i++) {
+        const current = matches[i];
+        const start = current.index;
+        const end = i + 1 < matches.length ? matches[i + 1].index : text.length;
+        const rawContent = text.substring(start, end).trim();
 
-      if (rawContent.length > 0) {
-        chapters.push({
-          index: chapters.length,
-          title: current.title,
-          content: formatToParagraphs(rawContent)
-        });
+        if (rawContent.length > 0) {
+          chapters.push({
+            index: chapters.length,
+            title: current.title,
+            content: formatToParagraphs(rawContent)
+          });
+        }
+      }
+    } else {
+      const singleBody = text.substring(matches[0].index).trim();
+      const chunkSize = 15000;
+      if (singleBody.length <= chunkSize) {
+        if (singleBody.length > 0) {
+          chapters.push({
+            index: chapters.length,
+            title: matches[0].title,
+            content: formatToParagraphs(singleBody)
+          });
+        }
+      } else {
+        let currentPos = 0;
+        let partNum = 1;
+        while (currentPos < singleBody.length) {
+          let endPos = currentPos + chunkSize;
+          if (endPos >= singleBody.length) {
+            endPos = singleBody.length;
+          } else {
+            const nextParagraph = singleBody.indexOf('\n\n', endPos);
+            if (nextParagraph !== -1 && nextParagraph - endPos < 2000) {
+              endPos = nextParagraph;
+            } else {
+              const nextLine = singleBody.indexOf('\n', endPos);
+              if (nextLine !== -1 && nextLine - endPos < 500) {
+                endPos = nextLine;
+              }
+            }
+          }
+          if (endPos <= currentPos) {
+            endPos = Math.min(currentPos + chunkSize, singleBody.length);
+          }
+          const chunk = singleBody.substring(currentPos, endPos).trim();
+          if (chunk.length > 0) {
+            chapters.push({
+              index: chapters.length,
+              title: partNum === 1 ? matches[0].title : `${matches[0].title} (${partNum})`,
+              content: formatToParagraphs(chunk)
+            });
+            partNum++;
+          }
+          currentPos = endPos;
+        }
       }
     }
   } else {
@@ -88,7 +140,7 @@ export async function parseTxtFile(file: File): Promise<ParsedBookResult> {
     if (trimmedText.length <= chunkSize) {
       chapters.push({
         index: 0,
-        title: matches.length === 1 ? matches[0].title : 'Tam Metin',
+        title: 'Tam Metin',
         content: formatToParagraphs(trimmedText)
       });
     } else {

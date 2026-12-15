@@ -49,15 +49,18 @@ export function generateNovelBookmarklet(options: BookmarkletOptions = {}): stri
     'var ns=A.map(function(x){return x.n;}).filter(function(n){return n!==null&&!isNaN(n);});',
     'if(ns.length>=3){var ds=0;for(i=1;i<ns.length;i++)if(ns[i]<ns[i-1])ds++;if(ds>ns.length*0.65)A.reverse();}',
     'return A;};',
+    'var nx=function(dc){try{var sc=dc.getElementById(\'__NEXT_DATA__\');if(!sc||!sc.textContent)return \'\';var d=JSON.parse(sc.textContent),q=[d],v=0,best=\'\';while(q.length&&v++<800){var o=q.shift();if(!o||typeof o!==\'object\')continue;if(Array.isArray(o)){if(o.length>=2&&o.every(function(x){return typeof x===\'string\';})){var j=o.map(tx).filter(Boolean).join(\'\\n\\n\');if(j.length>best.length)best=j;}for(var i=0;i<Math.min(o.length,25);i++)q.push(o[i]);}else{for(var k in o){if(!Object.prototype.hasOwnProperty.call(o,k))continue;var val=o[k],lk=k.toLowerCase();if(typeof val===\'string\'&&val.length>=160&&(lk===\'content\'||lk===\'chaptercontent\'||lk===\'body\'||lk===\'text\'||val.indexOf(\'\\n\')>=0||val.indexOf(\'p>\')>=0)){var st=val.replace(/\\x3c[^>]+>/g,\'\\n\').split(/\\n+/).map(tx).filter(Boolean).join(\'\\n\\n\');if(st.length>best.length)best=st;}else if(val&&typeof val===\'object\')q.push(val);}}}return best;}catch(z){return \'\';}};',
     'var ext=function(dc,fb){',
     'var te=dc.querySelector(\'.chapter-title,.chr-title,.entry-title,h1,h2\'),tt=tx((te&&te.textContent)||fb||dc.title||\'Bölüm\');',
-    'var kl=dc.querySelectorAll(\'script,style,noscript,iframe,nav,header,footer,aside,svg,.comments,[id=comments],.ads,.chapter-nav,.nav-links,.navigation\'),i;',
+    'var nTxt=nx(dc);',
+    'var kl=dc.querySelectorAll(\'script,style,noscript,iframe,nav,header,footer,aside,svg,.comments,[id=comments],.comments-area,.comment-list,[class*=comment],[id*=comment],.ads,.chapter-nav,.nav-links,.navigation,.menu,.navbar,.site-footer,.cookie-banner\'),i;',
     'for(i=0;i<kl.length;i++)if(kl[i].parentNode)kl[i].parentNode.removeChild(kl[i]);',
     'var bs=dc.querySelector(\'[id=chapter-content],.chapter-content,.reading-content,[id=chr-content],.chr-c,.epcontent,.entry-content,.post-content,article,main,[id=content]\')||dc.body;',
     'var ps=bs?bs.querySelectorAll(\'p,h1,h2,h3,blockquote\'):[],bl=[],pt;',
-    'for(i=0;i<ps.length;i++){pt=tx(ps[i].textContent);if(pt&&!/^(önceki|sonraki|prev|next|içindekiler)$/i.test(pt))bl.push(pt);}',
-    'if(!bl.length&&bs)bl=String(bs.innerText||bs.textContent||\'\').split(/\\n+/).map(tx).filter(Boolean);',
-    'return{title:tt,content:bl.join(\'\\n\\n\')||\'(Metin bulunamadı.)\'};};',
+    'for(i=0;i<ps.length;i++){pt=tx(ps[i].textContent);if(pt&&!/^(önceki|sonraki|prev|next|içindekiler|yorumlar|yorum yaz)$/i.test(pt))bl.push(pt);}',
+    'var dm=bl.join(\'\\n\\n\');if((!dm||dm.length<180)&&nTxt.length>dm.length)dm=nTxt;',
+    'if(!dm&&bs)dm=String(bs.innerText||bs.textContent||\'\').split(/\\n+/).map(tx).filter(Boolean).join(\'\\n\\n\');',
+    'return{title:tt,content:dm||\'(Metin bulunamadı.)\'};};',
     'var nT=tx((D.querySelector(\'h1\')&&D.querySelector(\'h1\').textContent)||D.title||L.hostname);',
     'var lk=getL(),R=\'rgb(\',B=\'border:1px solid \'+R+\'56,48,88);\',FG=R+\'226,232,240)\',C=\'padding:8px;border-radius:8px;box-sizing:border-box;\';',
     'var rt=E(\'div\',\'position:fixed;inset:0;z-index:2147483647;background:rgba(9,8,14,.86);display:flex;align-items:center;justify-content:center;padding:12px;font-family:sans-serif;color:\'+FG,D.documentElement||D.body);rt.id=\'obl_bm\';',
@@ -207,11 +210,62 @@ export function openOblivionDownloaderOverlay(options: BookmarkletOptions = {}):
     return results;
   };
 
+  const extractNextDataText = (doc: Document): string => {
+    try {
+      const sc = doc.getElementById('__NEXT_DATA__');
+      if (!sc?.textContent) return '';
+      const root = JSON.parse(sc.textContent) as unknown;
+      const queue: unknown[] = [root];
+      let visited = 0;
+      let best = '';
+      while (queue.length > 0 && visited < 800) {
+        visited++;
+        const cur = queue.shift();
+        if (!cur || typeof cur !== 'object') continue;
+        if (Array.isArray(cur)) {
+          if (cur.length >= 2 && cur.every((x) => typeof x === 'string')) {
+            const joined = cur.map(tx).filter(Boolean).join('\n\n');
+            if (joined.length > best.length) best = joined;
+          }
+          for (let i = 0; i < Math.min(cur.length, 25); i++) queue.push(cur[i]);
+        } else {
+          for (const [k, v] of Object.entries(cur as Record<string, unknown>)) {
+            const lk = k.toLowerCase();
+            if (
+              typeof v === 'string' &&
+              v.length >= 160 &&
+              (lk === 'content' ||
+                lk === 'chaptercontent' ||
+                lk === 'body' ||
+                lk === 'text' ||
+                v.includes('\n') ||
+                v.includes('<p'))
+            ) {
+              const stripped = v
+                .replace(/<[^>]+>/g, '\n')
+                .split(/\n+/)
+                .map(tx)
+                .filter(Boolean)
+                .join('\n\n');
+              if (stripped.length > best.length) best = stripped;
+            } else if (v && typeof v === 'object') {
+              queue.push(v);
+            }
+          }
+        }
+      }
+      return best;
+    } catch {
+      return '';
+    }
+  };
+
   const extractChapter = (doc: Document, fallbackTitle: string) => {
     const titleEl = doc.querySelector('.chapter-title,.chr-title,.entry-title,h1,h2');
     const title = tx((titleEl && titleEl.textContent) || fallbackTitle || doc.title || 'Bölüm');
+    const nextText = extractNextDataText(doc);
     const junk = doc.querySelectorAll(
-      'script,style,noscript,iframe,nav,header,footer,aside,svg,.comments,[id="comments"],.ads,.chapter-nav,.nav-links,.navigation'
+      'script,style,noscript,iframe,nav,header,footer,aside,svg,.comments,[id="comments"],.comments-area,.comment-list,[class*="comment"],[id*="comment"],.ads,.chapter-nav,.nav-links,.navigation,.menu,.navbar,.site-footer,.cookie-banner'
     );
     for (let i = 0; i < junk.length; i++) {
       junk[i].parentNode?.removeChild(junk[i]);
@@ -221,20 +275,25 @@ export function openOblivionDownloaderOverlay(options: BookmarkletOptions = {}):
         '[id="chapter-content"],.chapter-content,.reading-content,[id="chr-content"],.chr-c,.epcontent,.entry-content,.post-content,article,main,[id="content"]'
       ) || doc.body;
     const nodes = bodyEl ? bodyEl.querySelectorAll('p,h1,h2,h3,blockquote') : [];
-    let blocks: string[] = [];
+    const blocks: string[] = [];
     for (let i = 0; i < nodes.length; i++) {
       const pt = tx(nodes[i].textContent);
-      if (pt && !/^(önceki|sonraki|prev|next|içindekiler)$/i.test(pt)) {
+      if (pt && !/^(önceki|sonraki|prev|next|içindekiler|yorumlar|yorum yaz)$/i.test(pt)) {
         blocks.push(pt);
       }
     }
-    if (!blocks.length && bodyEl) {
-      blocks = String((bodyEl as HTMLElement).innerText || bodyEl.textContent || '')
+    let contentText = blocks.join('\n\n');
+    if ((!contentText || contentText.length < 180) && nextText.length > contentText.length) {
+      contentText = nextText;
+    }
+    if (!contentText && bodyEl) {
+      contentText = String((bodyEl as HTMLElement).innerText || bodyEl.textContent || '')
         .split(/\n+/)
         .map(tx)
-        .filter(Boolean);
+        .filter(Boolean)
+        .join('\n\n');
     }
-    return { title, content: blocks.join('\n\n') || '(Metin bulunamadı.)' };
+    return { title, content: contentText || '(Metin bulunamadı.)' };
   };
 
   const novelTitle = tx(

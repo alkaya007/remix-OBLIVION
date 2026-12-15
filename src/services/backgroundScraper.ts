@@ -52,6 +52,7 @@ export interface BackgroundDownloadJob {
   pendingCount: number;
   currentTitle: string;
   usedRelay: boolean;
+  blockedByCloudflare?: boolean;
   alsoDownloadEpub: boolean;
   epubDownloaded: boolean;
   autoTranslate: boolean;
@@ -70,8 +71,12 @@ export interface ChapterSavedEvent {
 }
 
 export interface ScraperInspectorDraft {
-  inputMode: 'url' | 'html';
+  inputMode: 'url' | 'pattern' | 'html';
   urlInput: string;
+  patternSuffix: string;
+  patternStart: string;
+  patternEnd: string;
+  patternBookTitle: string;
   htmlInput: string;
   inspectResult: InspectResult | null;
   bookTitle: string;
@@ -108,6 +113,7 @@ interface ServerJobPollResponse {
   savedCount: number;
   failedCount: number;
   usedRelay: boolean;
+  blockedByCloudflare?: boolean;
   currentTitle: string;
   latestSeq: number;
   hasMore: boolean;
@@ -133,6 +139,10 @@ let cachedInterruptedSnapshot: DownloadJobRecord[] = [];
 let inspectorDraft: ScraperInspectorDraft = {
   inputMode: 'url',
   urlInput: '',
+  patternSuffix: 'bolum-{n}',
+  patternStart: '1',
+  patternEnd: '100',
+  patternBookTitle: '',
   htmlInput: '',
   inspectResult: null,
   bookTitle: '',
@@ -219,6 +229,7 @@ function toBackgroundDownloadJob(record: DownloadJobRecord): BackgroundDownloadJ
     pendingCount: counts.pendingCount,
     currentTitle: liveTitle,
     usedRelay: record.usedRelay,
+    blockedByCloudflare: Boolean(record.blockedByCloudflare),
     alsoDownloadEpub: record.alsoDownloadEpub,
     epubDownloaded: record.epubDownloaded,
     autoTranslate: record.autoTranslate,
@@ -689,6 +700,7 @@ async function executeServerBackedJob(
   try {
     let serverRecreates = 0;
     let transientErrors = 0;
+    let blockedByCloudflare = false;
 
     while (!signal.aborted && !deletedBookIds.has(record.bookId)) {
       const remaining = record.chapters.filter(
@@ -838,19 +850,23 @@ async function executeServerBackedJob(
         emitJobChange();
       }
 
+      if (snapshot.blockedByCloudflare) {
+        blockedByCloudflare = true;
+      }
+
       if (
         (snapshot.status === 'completed' ||
           snapshot.status === 'stopped' ||
           snapshot.status === 'error') &&
         !snapshot.hasMore
       ) {
-        if (snapshot.status === 'error' && snapshot.errorMessage && computeCounts(record).savedCount === 0) {
+        if (snapshot.status === 'error' && snapshot.errorMessage) {
           record.errorMessage = snapshot.errorMessage;
         }
         break;
       }
 
-      await sleepAbortableOrVisible(snapshot.hasMore ? 120 : 900, signal);
+      await sleepAbortableOrVisible(snapshot.hasMore ? 120 : 650, signal);
     }
 
     if (deletedBookIds.has(record.bookId)) {
@@ -880,6 +896,20 @@ async function executeServerBackedJob(
 
     for (const ch of record.chapters) {
       if (ch.status === 'fetching') ch.status = 'pending';
+    }
+
+    if (blockedByCloudflare) {
+      record.blockedByCloudflare = true;
+      record.status = 'paused';
+      record.serverJobId = null;
+      record.serverCursor = 0;
+      record.errorMessage =
+        record.errorMessage ||
+        'Cloudflare (403/503) koruması algılandı. İndirme duraklatıldı; Tarayıcı Yer İmi (Bookmarklet) ile devam edebilirsiniz.';
+      record.updatedAt = Date.now();
+      await persistRecord(record);
+      emitJobChange();
+      return;
     }
 
     const counts = computeCounts(record);
@@ -1120,10 +1150,12 @@ export async function resumeInterruptedDownloadJob(jobId: string): Promise<void>
     throw new Error('Bu kitap için zaten devam eden bir indirme var.');
   }
 
+  const wasCloudflareBlocked = Boolean(existing.blockedByCloudflare);
   let hasPendingOrFetching = false;
   for (const ch of existing.chapters) {
-    if (ch.status === 'fetching') {
+    if (ch.status === 'fetching' || (wasCloudflareBlocked && ch.status === 'failed')) {
       ch.status = 'pending';
+      ch.error = undefined;
       hasPendingOrFetching = true;
     } else if (ch.status === 'pending') {
       hasPendingOrFetching = true;
@@ -1143,6 +1175,9 @@ export async function resumeInterruptedDownloadJob(jobId: string): Promise<void>
   }
 
   deletedBookIds.delete(existing.bookId);
+  existing.blockedByCloudflare = false;
+  existing.serverJobId = null;
+  existing.serverCursor = 0;
   existing.status = 'queued';
   existing.queueReason = null;
   existing.errorMessage = null;

@@ -13,6 +13,7 @@ import {
   FolderUp,
   Globe,
   Link2,
+  ListOrdered,
   Loader2,
   Play,
   Search,
@@ -103,8 +104,12 @@ export function WebScraperScreen({
 }: WebScraperScreenProps) {
   const initialDraft = useMemo(() => getInspectorDraft(), []);
 
-  const [inputMode, setInputMode] = useState<'url' | 'html'>(initialDraft.inputMode);
+  const [inputMode, setInputMode] = useState<'url' | 'pattern' | 'html'>(initialDraft.inputMode);
   const [urlInput, setUrlInput] = useState(initialDraft.urlInput);
+  const [patternSuffix, setPatternSuffix] = useState(initialDraft.patternSuffix || 'bolum-{n}');
+  const [patternStart, setPatternStart] = useState(initialDraft.patternStart || '1');
+  const [patternEnd, setPatternEnd] = useState(initialDraft.patternEnd || '100');
+  const [patternBookTitle, setPatternBookTitle] = useState(initialDraft.patternBookTitle || '');
   const [htmlInput, setHtmlInput] = useState(initialDraft.htmlInput);
   const [inspecting, setInspecting] = useState(false);
   const [blockedPromptError, setBlockedPromptError] = useState<string | null>(null);
@@ -211,6 +216,10 @@ export function WebScraperScreen({
     updateInspectorDraft({
       inputMode,
       urlInput,
+      patternSuffix,
+      patternStart,
+      patternEnd,
+      patternBookTitle,
       htmlInput,
       inspectResult,
       bookTitle,
@@ -240,6 +249,10 @@ export function WebScraperScreen({
     linkScope,
     linkSearch,
     linksList,
+    patternBookTitle,
+    patternEnd,
+    patternStart,
+    patternSuffix,
     rangeEnd,
     rangeStart,
     selectedUrls,
@@ -331,6 +344,171 @@ export function WebScraperScreen({
     }
   };
 
+  const deriveBookTitleFromUrl = (rawUrl: string): string => {
+    try {
+      const parsed = new URL(rawUrl);
+      const cleanSegments = parsed.pathname
+        .replace(/\{n\}/gi, '')
+        .split('/')
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0 && !/^(novel|novels|roman|series|kitap|bolum|chapter)$/i.test(s));
+      const slug = cleanSegments[cleanSegments.length - 1] || parsed.hostname;
+      return decodeURIComponent(slug)
+        .replace(/[-_]+/g, ' ')
+        .trim()
+        .replace(/\b\w/g, (c) => c.toUpperCase());
+    } catch {
+      return 'Web Romanı';
+    }
+  };
+
+  const buildPatternSampleUrl = (baseRaw: string, suffixRaw: string, n: number): string | null => {
+    const trimmedBase = baseRaw.trim();
+    if (!trimmedBase) return null;
+    const withProto =
+      trimmedBase.startsWith('http://') || trimmedBase.startsWith('https://')
+        ? trimmedBase
+        : `https://${trimmedBase}`;
+    try {
+      let built: string;
+      if (/\{n\}/i.test(withProto)) {
+        built = withProto.replace(/\{n\}/gi, String(n));
+      } else {
+        const cleanBase = withProto.replace(/\/+$/, '');
+        const cleanSuffix = (suffixRaw || '{n}').trim().replace(/^\/+/, '');
+        const resolvedSuffix = /\{n\}/i.test(cleanSuffix)
+          ? cleanSuffix.replace(/\{n\}/gi, String(n))
+          : `${cleanSuffix}${n}`;
+        built = `${cleanBase}/${resolvedSuffix}`;
+      }
+      const parsed = new URL(built);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+      return parsed.toString();
+    } catch {
+      return null;
+    }
+  };
+
+  const patternPreview = useMemo(() => {
+    const startNum = Math.max(0, parseInt(patternStart, 10) || 1);
+    const endNum = Math.max(startNum, parseInt(patternEnd, 10) || startNum);
+    const firstUrl = buildPatternSampleUrl(urlInput, patternSuffix, startNum);
+    const lastUrl = buildPatternSampleUrl(urlInput, patternSuffix, endNum);
+    const count = firstUrl && lastUrl ? endNum - startNum + 1 : 0;
+    return { startNum, endNum, firstUrl, lastUrl, count };
+  }, [patternEnd, patternStart, patternSuffix, urlInput]);
+
+  const buildSequentialPatternPayload = () => {
+    const trimmedBase = urlInput.trim();
+    if (!trimmedBase) {
+      throw new Error('Lütfen romanın taban URL adresini girin.');
+    }
+
+    const startNum = parseInt(patternStart, 10);
+    const endNum = parseInt(patternEnd, 10);
+    if (!Number.isFinite(startNum) || startNum < 0) {
+      throw new Error('Başlangıç bölüm numarası geçersiz.');
+    }
+    if (!Number.isFinite(endNum) || endNum < startNum) {
+      throw new Error('Bitiş bölümü başlangıçtan küçük olamaz.');
+    }
+    const count = endNum - startNum + 1;
+    if (count > 4000) {
+      throw new Error('Tek seferde en fazla 4000 sıralı bölüm kuyruğa alınabilir.');
+    }
+
+    const links: DiscoveredLink[] = [];
+    for (let n = startNum; n <= endNum; n++) {
+      const url = buildPatternSampleUrl(trimmedBase, patternSuffix, n);
+      if (!url) {
+        throw new Error('Geçersiz taban URL veya bölüm şablonu.');
+      }
+      links.push({
+        url,
+        title: `Bölüm ${n}`,
+        isLikelyChapter: true,
+        chapterNumber: n,
+        isGeneratedPlaceholder: true
+      });
+    }
+
+    const normalizedBase =
+      trimmedBase.startsWith('http://') || trimmedBase.startsWith('https://')
+        ? trimmedBase
+        : `https://${trimmedBase}`;
+    const parsedHost = new URL(links[0].url).hostname;
+    const resolvedTitle = patternBookTitle.trim() || deriveBookTitleFromUrl(normalizedBase);
+
+    const syntheticInspect: InspectResult = {
+      sourceUrl: normalizedBase.replace(/\{n\}/gi, String(startNum)),
+      title: resolvedTitle,
+      author: parsedHost,
+      coverDataUrl: null,
+      links,
+      suggestedReverse: false,
+      usedRelay: false
+    };
+
+    return { syntheticInspect, links, resolvedTitle, parsedHost, startNum, endNum };
+  };
+
+  const handleGeneratePatternAndQueue = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    try {
+      const { syntheticInspect, links, resolvedTitle, parsedHost, startNum, endNum } =
+        buildSequentialPatternPayload();
+
+      setInspectResult(syntheticInspect);
+      setBookTitle(resolvedTitle);
+      setBookAuthor(parsedHost);
+      setLinksList(links);
+      setLinkScope('chapters');
+      setSelectedUrls(new Set(links.map((l) => l.url)));
+      setLinkSearch('');
+      setDisplayLimit(150);
+      setRangeStart('1');
+      setRangeEnd(String(links.length));
+      setBlockedPromptError(null);
+      setBmRangeStart(String(startNum));
+      setBmRangeEnd(String(endNum));
+
+      onShowToast(
+        `${links.length} sıralı bölüm linki oluşturuldu ve indirme kuyruğuna eklendi.`
+      );
+
+      void startBackgroundNovelDownload({
+        targets: links,
+        bookTitle: resolvedTitle,
+        bookAuthor: parsedHost,
+        sourceUrl: syntheticInspect.sourceUrl,
+        coverDataUrl: null,
+        initialUsedRelay: false,
+        alsoDownloadEpub,
+        autoTranslate,
+        autoDownloadTranslatedEpub: autoTranslate && autoDownloadTranslatedEpub,
+        translationStyle
+      }).catch((err) => {
+        onShowToast(
+          err instanceof Error ? err.message : 'İndirme kuyruğa eklenemedi.',
+          true
+        );
+      });
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'Linkler oluşturulamadı.', true);
+    }
+  };
+
+  const handlePreviewPatternLinks = () => {
+    try {
+      const { syntheticInspect, startNum, endNum } = buildSequentialPatternPayload();
+      setBmRangeStart(String(startNum));
+      setBmRangeEnd(String(endNum));
+      applyInspectResult(syntheticInspect);
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'Linkler oluşturulamadı.', true);
+    }
+  };
+
   const handleInspectHtml = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!htmlInput.trim()) {
@@ -396,7 +574,8 @@ export function WebScraperScreen({
       onShowToast('Yer imi indirici kodu panoya kopyalandı.');
       window.setTimeout(() => setCopiedBm(false), 2400);
     } else {
-      onShowToast('Otomatik kopyalanamadı. Kutudaki kodu manuel seçip kopyalayın.', true);
+      openBookmarkletPanel();
+      onShowToast('Otomatik kopyalanamadı. Aşağıdaki kutudan kodu seçip kopyalayın.', true);
     }
   };
 
@@ -593,11 +772,11 @@ export function WebScraperScreen({
         {/* Source Input Card with Mode Tabs */}
         <div className="bg-[#12101E]/80 backdrop-blur-md border border-[#2A2442] rounded-2xl p-4 space-y-4 shadow-[0_8px_32px_rgba(0,0,0,0.35)]">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="grid grid-cols-2 sm:inline-flex w-full sm:w-auto items-center gap-1 p-1 bg-[#09080E] rounded-xl border border-[#2A2442]">
+            <div className="grid grid-cols-1 sm:inline-flex w-full sm:w-auto items-center gap-1 p-1 bg-[#09080E] rounded-xl border border-[#2A2442]">
               <button
                 type="button"
                 onClick={() => setInputMode('url')}
-                className={`min-h-[38px] px-2 sm:px-3.5 py-1.5 rounded-lg text-[11px] sm:text-sm font-medium inline-flex items-center justify-center gap-1.5 transition-all ${
+                className={`min-h-[38px] px-2.5 sm:px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-1.5 transition-all ${
                   inputMode === 'url'
                     ? 'bg-gradient-to-r from-[#8B5CF6]/30 to-[#A855F7]/25 border border-[#8B5CF6]/50 text-[#E2E8F0] shadow-[0_0_12px_rgba(139,92,246,0.2)]'
                     : 'border border-transparent text-[#94A3B8] hover:text-[#E2E8F0]'
@@ -608,8 +787,20 @@ export function WebScraperScreen({
               </button>
               <button
                 type="button"
+                onClick={() => setInputMode('pattern')}
+                className={`min-h-[38px] px-2.5 sm:px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-1.5 transition-all ${
+                  inputMode === 'pattern'
+                    ? 'bg-gradient-to-r from-[#8B5CF6]/30 to-[#A855F7]/25 border border-[#8B5CF6]/50 text-[#E2E8F0] shadow-[0_0_12px_rgba(139,92,246,0.2)]'
+                    : 'border border-transparent text-[#94A3B8] hover:text-[#E2E8F0]'
+                }`}
+              >
+                <ListOrdered className={`w-3.5 h-3.5 shrink-0 ${inputMode === 'pattern' ? 'text-[#A855F7]' : ''}`} aria-hidden="true" />
+                <span className="truncate">Sıralı Bölüm Linki Oluştur</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setInputMode('html')}
-                className={`min-h-[38px] px-2 sm:px-3.5 py-1.5 rounded-lg text-[11px] sm:text-sm font-medium inline-flex items-center justify-center gap-1.5 transition-all ${
+                className={`min-h-[38px] px-2.5 sm:px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-1.5 transition-all ${
                   inputMode === 'html'
                     ? 'bg-gradient-to-r from-[#8B5CF6]/30 to-[#A855F7]/25 border border-[#8B5CF6]/50 text-[#E2E8F0] shadow-[0_0_12px_rgba(139,92,246,0.2)]'
                     : 'border border-transparent text-[#94A3B8] hover:text-[#E2E8F0]'
@@ -663,6 +854,161 @@ export function WebScraperScreen({
                       <span>Linkleri Tara</span>
                     </>
                   )}
+                </button>
+              </div>
+            </form>
+          ) : inputMode === 'pattern' ? (
+            <form onSubmit={handleGeneratePatternAndQueue} className="space-y-3.5">
+              <p className="text-xs text-[#94A3B8] leading-relaxed">
+                Site içindekiler sayfası taranmadan doğrudan bölüm aralığı üretin ve indirme
+                kuyruğuna ekleyin. Adres içinde{' '}
+                <code className="text-[#C4B5FD]">{'{n}'}</code> kullanabilir veya aşağıdaki bölüm
+                eki şablonunu seçebilirsiniz.
+              </p>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="sm:col-span-2 space-y-1.5">
+                  <label
+                    htmlFor="pattern-base-url"
+                    className="block text-xs font-semibold text-[#94A3B8]"
+                  >
+                    Taban URL
+                  </label>
+                  <input
+                    id="pattern-base-url"
+                    type="text"
+                    inputMode="url"
+                    value={urlInput}
+                    onChange={(e) => setUrlInput(e.target.value)}
+                    placeholder="https://www.novelgecesi.com/classroom-of-the-elite/"
+                    className="w-full min-h-[44px] bg-[#09080E] text-[#E2E8F0] placeholder:text-[#64748B] border border-[#2A2442] focus:border-[#8B5CF6] rounded-xl px-3.5 py-2 text-sm outline-none transition-colors"
+                  />
+                </div>
+
+                {!/\{n\}/i.test(urlInput) && (
+                  <div className="sm:col-span-2 space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label
+                        htmlFor="pattern-suffix-input"
+                        className="block text-xs font-semibold text-[#94A3B8]"
+                      >
+                        Bölüm Yolu Şablonu
+                      </label>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {(['bolum-{n}', 'chapter-{n}', '{n}', 'bolum-{n}/'] as const).map(
+                          (preset) => (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() => setPatternSuffix(preset)}
+                              className={`px-2 py-0.5 rounded-md text-[11px] font-mono border transition-colors ${
+                                patternSuffix === preset
+                                  ? 'bg-[#8B5CF6]/25 border-[#8B5CF6]/60 text-[#E2E8F0]'
+                                  : 'bg-[#09080E] border-[#2A2442] text-[#94A3B8] hover:text-[#E2E8F0]'
+                              }`}
+                            >
+                              {preset}
+                            </button>
+                          )
+                        )}
+                      </div>
+                    </div>
+                    <input
+                      id="pattern-suffix-input"
+                      type="text"
+                      value={patternSuffix}
+                      onChange={(e) => setPatternSuffix(e.target.value)}
+                      placeholder="bolum-{n}"
+                      className="w-full min-h-[42px] bg-[#09080E] text-[#E2E8F0] placeholder:text-[#64748B] border border-[#2A2442] focus:border-[#8B5CF6] rounded-xl px-3.5 py-2 text-sm font-mono outline-none transition-colors"
+                    />
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="pattern-start"
+                      className="block text-xs font-semibold text-[#94A3B8]"
+                    >
+                      Başlangıç
+                    </label>
+                    <input
+                      id="pattern-start"
+                      type="number"
+                      min={0}
+                      value={patternStart}
+                      onChange={(e) => setPatternStart(e.target.value)}
+                      className="w-full min-h-[42px] bg-[#09080E] text-[#E2E8F0] border border-[#2A2442] focus:border-[#8B5CF6] rounded-xl px-3 py-2 text-sm tabular-nums outline-none"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="pattern-end"
+                      className="block text-xs font-semibold text-[#94A3B8]"
+                    >
+                      Bitiş
+                    </label>
+                    <input
+                      id="pattern-end"
+                      type="number"
+                      min={1}
+                      value={patternEnd}
+                      onChange={(e) => setPatternEnd(e.target.value)}
+                      className="w-full min-h-[42px] bg-[#09080E] text-[#E2E8F0] border border-[#2A2442] focus:border-[#8B5CF6] rounded-xl px-3 py-2 text-sm tabular-nums outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="pattern-book-title"
+                    className="block text-xs font-semibold text-[#94A3B8]"
+                  >
+                    Kitap Adı (Boş bırakılırsa URL'den alınır)
+                  </label>
+                  <input
+                    id="pattern-book-title"
+                    type="text"
+                    value={patternBookTitle}
+                    onChange={(e) => setPatternBookTitle(e.target.value)}
+                    placeholder={urlInput ? deriveBookTitleFromUrl(urlInput) : 'Örn: Classroom Of The Elite'}
+                    className="w-full min-h-[42px] bg-[#09080E] text-[#E2E8F0] placeholder:text-[#64748B] border border-[#2A2442] focus:border-[#8B5CF6] rounded-xl px-3.5 py-2 text-sm outline-none transition-colors"
+                  />
+                </div>
+              </div>
+
+              {patternPreview.firstUrl && patternPreview.lastUrl && (
+                <div className="rounded-xl bg-[#09080E]/85 border border-[#2A2442] p-3 space-y-1 text-[11px] font-mono text-[#94A3B8]">
+                  <div className="flex items-center justify-between gap-2 font-sans text-xs font-semibold text-[#CBD5E1]">
+                    <span>Üretilecek Link Önizlemesi</span>
+                    <span className="text-[#C4B5FD] tabular-nums">
+                      {patternPreview.count} bölüm
+                    </span>
+                  </div>
+                  <div className="truncate text-[#E2E8F0]">1: {patternPreview.firstUrl}</div>
+                  {patternPreview.count > 1 && (
+                    <div className="truncate text-[#94A3B8]">
+                      {patternPreview.endNum}: {patternPreview.lastUrl}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-end gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={handlePreviewPatternLinks}
+                  className="min-h-[44px] px-4 py-2.5 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] border border-[#2A2442] text-[#E2E8F0] text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+                >
+                  <ListOrdered className="w-4 h-4 text-[#A855F7]" />
+                  <span>Listeyi Önizle</span>
+                </button>
+                <button
+                  type="submit"
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-[0_0_18px_rgba(139,92,246,0.35)] transition-all whitespace-nowrap"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Linkleri Oluştur ve Kuyruğa Ekle</span>
                 </button>
               </div>
             </form>
@@ -758,17 +1104,26 @@ export function WebScraperScreen({
               <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
               <div className="space-y-1">
                 <h2 className="text-sm font-semibold text-amber-200">
-                  Site CAPTCHA veya Koruma Engeli (403) Uyguluyor
+                  Site CAPTCHA veya Cloudflare Engeli (403/503) Uyguluyor
                 </h2>
                 <p className="text-xs text-amber-100/80 leading-relaxed">
                   {blockedPromptError} Engeli aşmak için tarayıcınızdan kopyaladığınız sayfa
-                  HTML'ini yapıştırabilir veya doğrudan Chrome oturumunuzla çeken Tarayıcı İçi
-                  İndiriciyi kullanabilirsiniz.
+                  HTML'ini yapıştırabilir veya doğrudan Chrome oturumunuzla çeken Yer İmi
+                  (Bookmarklet) kodunu kopyalayabilirsiniz.
                 </p>
               </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5 pl-8">
+              <button
+                type="button"
+                onClick={() => void handleCopyBookmarklet()}
+                className="min-h-[42px] px-4 py-2 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-2 shadow-[0_0_14px_rgba(139,92,246,0.35)] transition-all whitespace-nowrap"
+              >
+                {copiedBm ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                <span>{copiedBm ? 'Yer İmi Kopyalandı' : 'Yer İmi (Bookmarklet) Kopyala'}</span>
+              </button>
+
               <button
                 type="button"
                 onClick={switchToHtmlPasteFallback}
@@ -784,7 +1139,7 @@ export function WebScraperScreen({
                 className="min-h-[42px] px-4 py-2 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] border border-[#2A2442] text-[#E2E8F0] text-xs sm:text-sm font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap"
               >
                 <Terminal className="w-4 h-4 text-[#A855F7]" />
-                <span>Tarayıcı İçi İndiriciyi Aç</span>
+                <span>Kullanım Rehberini Aç</span>
               </button>
             </div>
           </div>
@@ -1102,6 +1457,7 @@ export function WebScraperScreen({
           )}
           interruptedJobs={interruptedJobs}
           onOpenBook={onOpenBookInLibrary}
+          onOpenScraper={openBookmarkletPanel}
           onStop={onStopBackgroundDownload}
           onDismiss={onDismissBackgroundJob}
           onStopJob={onStopDownloadJob}

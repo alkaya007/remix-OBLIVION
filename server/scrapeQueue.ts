@@ -30,6 +30,7 @@ export interface ServerScrapeJob {
   savedCount: number;
   failedCount: number;
   usedRelay: boolean;
+  blockedByCloudflare: boolean;
   currentTitle: string;
   nextSeq: number;
   updates: ServerScrapeUpdate[];
@@ -124,6 +125,9 @@ async function fetchOneTargetWithRetry(
       }
       return result;
     } catch (err) {
+      if (err instanceof ScraperError && err.isCloudflareBlocked) {
+        throw err;
+      }
       const status = err instanceof ScraperError ? err.statusCode : 500;
       if ((status === 429 || status === 503) && attempt < 2 && !job.aborted) {
         job.usedRelay = true;
@@ -138,6 +142,8 @@ async function fetchOneTargetWithRetry(
 
 async function executeServerJob(job: ServerScrapeJob): Promise<void> {
   let cursor = 0;
+  let consecutiveCfBlocks = 0;
+  const startedAt = Date.now();
 
   const worker = async () => {
     while (!job.aborted) {
@@ -157,6 +163,7 @@ async function executeServerJob(job: ServerScrapeJob): Promise<void> {
         const data = await fetchOneTargetWithRetry(target.url, job);
         if (job.aborted) break;
 
+        consecutiveCfBlocks = 0;
         const resolvedTitle = target.isGeneratedPlaceholder
           ? data.title || target.title || `Bölüm ${target.index + 1}`
           : target.title || data.title || `Bölüm ${target.index + 1}`;
@@ -174,6 +181,9 @@ async function executeServerJob(job: ServerScrapeJob): Promise<void> {
         });
       } catch (err) {
         if (job.aborted) break;
+        const isCfBlocked =
+          err instanceof ScraperError &&
+          (err.isCloudflareBlocked || err.statusCode === 403 || err.statusCode === 503);
         const safeMsg =
           err instanceof ScraperError
             ? err.message
@@ -188,6 +198,24 @@ async function executeServerJob(job: ServerScrapeJob): Promise<void> {
           status: 'failed',
           error: safeMsg
         });
+
+        if (isCfBlocked) {
+          consecutiveCfBlocks += 1;
+          if (
+            job.savedCount === 0 ||
+            consecutiveCfBlocks >= 2 ||
+            Date.now() - startedAt >= 9000
+          ) {
+            job.blockedByCloudflare = true;
+            job.errorMessage =
+              safeMsg ||
+              'Cloudflare (403/503) engeli algılandı. İndirme duraklatıldı; Tarayıcı Yer İmi (Bookmarklet) ile devam edebilirsiniz.';
+            job.aborted = true;
+            break;
+          }
+        } else {
+          consecutiveCfBlocks = 0;
+        }
       }
     }
   };
@@ -197,7 +225,12 @@ async function executeServerJob(job: ServerScrapeJob): Promise<void> {
     const workerCount = job.usedRelay ? 1 : Math.min(2, job.targets.length);
     await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
-    if (job.aborted) {
+    if (job.blockedByCloudflare) {
+      job.status = 'error';
+      job.errorMessage =
+        job.errorMessage ||
+        'Cloudflare (403/503) engeli algılandı. İndirme duraklatıldı; Tarayıcı Yer İmi (Bookmarklet) ile devam edebilirsiniz.';
+    } else if (job.aborted) {
       job.status = 'stopped';
     } else if (job.savedCount === 0 && job.failedCount > 0) {
       job.status = 'error';
@@ -206,10 +239,11 @@ async function executeServerJob(job: ServerScrapeJob): Promise<void> {
       job.status = 'completed';
     }
   } catch {
-    job.status = job.aborted ? 'stopped' : 'error';
-    job.errorMessage = job.aborted
-      ? 'İndirme durduruldu.'
-      : 'Sunucu indirme kuyruğunda beklenmeyen bir hata oluştu.';
+    job.status = job.aborted && !job.blockedByCloudflare ? 'stopped' : 'error';
+    job.errorMessage =
+      job.aborted && !job.blockedByCloudflare
+        ? 'İndirme durduruldu.'
+        : 'Sunucu indirme kuyruğunda beklenmeyen bir hata oluştu.';
   } finally {
     job.finishedAt = Date.now();
     job.updatedAt = job.finishedAt;
@@ -282,6 +316,7 @@ export async function createServerScrapeJob(params: {
     savedCount: 0,
     failedCount: 0,
     usedRelay: Boolean(params.initialUsedRelay),
+    blockedByCloudflare: false,
     currentTitle: sanitizedTargets[0].title,
     nextSeq: 0,
     updates: [],
@@ -314,6 +349,7 @@ export function pollServerScrapeJob(
   savedCount: number;
   failedCount: number;
   usedRelay: boolean;
+  blockedByCloudflare: boolean;
   currentTitle: string;
   latestSeq: number;
   hasMore: boolean;
@@ -338,6 +374,7 @@ export function pollServerScrapeJob(
     savedCount: job.savedCount,
     failedCount: job.failedCount,
     usedRelay: job.usedRelay,
+    blockedByCloudflare: job.blockedByCloudflare,
     currentTitle: job.currentTitle,
     latestSeq: job.nextSeq,
     hasMore: pending.length > slice.length,

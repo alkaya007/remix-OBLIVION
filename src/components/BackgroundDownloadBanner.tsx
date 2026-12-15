@@ -2,14 +2,18 @@ import { useState } from 'react';
 import {
   Bell,
   BookOpen,
+  Check,
   CheckCircle2,
   Clock,
+  Copy,
   Loader2,
   Play,
+  ShieldAlert,
   Square,
   X
 } from 'lucide-react';
 import type { BackgroundDownloadJob } from '../services/backgroundScraper';
+import { generateNovelBookmarklet } from '../services/bookmarkletGenerator';
 import {
   getDownloadNotificationPermission,
   isDownloadNotificationsEnabled,
@@ -63,6 +67,7 @@ export function BackgroundDownloadBanner({
     isDownloadNotificationsEnabled()
   );
   const [requestingNotif, setRequestingNotif] = useState(false);
+  const [copiedBmJobId, setCopiedBmJobId] = useState<string | null>(null);
 
   const effectiveJobs = (jobs && jobs.length > 0 ? jobs : job ? [job] : []).filter((item) => {
     if (!item || item.status === 'idle') return false;
@@ -99,11 +104,47 @@ export function BackgroundDownloadBanner({
     }
   };
 
+  const handleCopyBookmarkletForJob = async (rec: DownloadJobRecord, savedCount: number) => {
+    const code = generateNovelBookmarklet({
+      startChapter: Math.max(1, savedCount + 1),
+      endChapter: rec.chapters.length > 0 ? rec.chapters.length : null
+    });
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(code);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+
+    if (copied) {
+      setCopiedBmJobId(rec.id);
+      onShowToast?.(
+        'Yer İmi (Bookmarklet) kodu kopyalandı! Roman sayfasında Chrome adres çubuğundan çalıştırıp .fenrir.json paketini içe aktarabilirsiniz.'
+      );
+      window.setTimeout(() => {
+        setCopiedBmJobId((prev) => (prev === rec.id ? null : prev));
+      }, 2400);
+    } else if (onOpenScraper) {
+      onOpenScraper();
+      onShowToast?.('Otomatik kopyalanamadı. Yer imi kutusundan kopyalayabilirsiniz.', true);
+    } else {
+      onShowToast?.('Otomatik kopyalanamadı. Web’den Ekle sekmesinden kodu kopyalayın.', true);
+    }
+  };
+
   return (
     <div className="space-y-2.5">
       {interruptedJobs.map((interrupted) => {
         const counts = summarizeInterrupted(interrupted);
         const remaining = counts.pending + counts.failed;
+        const isCloudflarePaused =
+          Boolean(interrupted.blockedByCloudflare) ||
+          /cloudflare|403|503|doğrulama duvarı|koruma/i.test(interrupted.errorMessage || '');
+        const isCopied = copiedBmJobId === interrupted.id;
+
         return (
           <div
             key={`interrupted_${interrupted.id}`}
@@ -113,21 +154,48 @@ export function BackgroundDownloadBanner({
           >
             <div className="flex flex-wrap items-center justify-between gap-2.5">
               <div className="min-w-0 flex-1 space-y-0.5">
-                <div className="text-xs sm:text-sm font-semibold text-amber-100 truncate">
-                  Yarım Kalan İndirme: {interrupted.bookTitle}
+                <div className="text-xs sm:text-sm font-semibold text-amber-100 truncate flex items-center gap-1.5">
+                  {isCloudflarePaused && (
+                    <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0" aria-hidden="true" />
+                  )}
+                  <span className="truncate">
+                    {isCloudflarePaused
+                      ? `Cloudflare Engeli (Duraklatıldı): ${interrupted.bookTitle}`
+                      : `Yarım Kalan İndirme: ${interrupted.bookTitle}`}
+                  </span>
                 </div>
                 <div className="text-[11px] sm:text-xs text-amber-200/80 tabular-nums">
                   {counts.saved}/{counts.total} bölüm kaydedildi · {remaining} bölüm bekliyor (
                   {interrupted.host})
                 </div>
                 {interrupted.errorMessage && (
-                  <div className="text-[11px] text-amber-200/75 truncate">
+                  <div className="text-[11px] text-amber-200/80 leading-snug">
                     {interrupted.errorMessage}
                   </div>
                 )}
               </div>
 
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {isCloudflarePaused && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyBookmarkletForJob(interrupted, counts.saved)}
+                    className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-[0_0_12px_rgba(139,92,246,0.35)] transition-all whitespace-nowrap"
+                  >
+                    {isCopied ? (
+                      <>
+                        <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Yer İmi Kopyalandı</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Yer İmi (Bookmarklet) Kopyala</span>
+                      </>
+                    )}
+                  </button>
+                )}
+
                 {onResumeInterrupted && (
                   <button
                     type="button"
@@ -135,7 +203,9 @@ export function BackgroundDownloadBanner({
                     className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#09080E] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
                   >
                     <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
-                    <span>Yarım Kalan İndirmeyi Sürdür</span>
+                    <span>
+                      {isCloudflarePaused ? 'Tekrar Dene' : 'Yarım Kalan İndirmeyi Sürdür'}
+                    </span>
                   </button>
                 )}
                 {onDismissInterrupted && (

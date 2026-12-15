@@ -1637,7 +1637,11 @@ async function startServer() {
       } catch (err: unknown) {
         console.error('Scraper inspect API error:', err);
         const status = err instanceof ScraperError ? err.statusCode : 400;
-        const blocked = status === 403 || status === 429 || status === 503;
+        const blocked =
+          (err instanceof ScraperError && err.isCloudflareBlocked) ||
+          status === 403 ||
+          status === 429 ||
+          status === 503;
         const message = getSafePublicErrorMessage(
           status,
           'Sayfa bağlantıları taranırken bir hata oluştu.',
@@ -1664,12 +1668,17 @@ async function startServer() {
       } catch (err: unknown) {
         console.error('Scraper chapter API error:', err);
         const status = err instanceof ScraperError ? err.statusCode : 400;
+        const blocked =
+          (err instanceof ScraperError && err.isCloudflareBlocked) ||
+          status === 403 ||
+          status === 429 ||
+          status === 503;
         const message = getSafePublicErrorMessage(
           status,
           'Bölüm içeriği alınırken bir hata oluştu.',
           err
         );
-        res.status(status).json({ error: message });
+        res.status(status).json({ error: message, blocked });
       }
     }
   );
