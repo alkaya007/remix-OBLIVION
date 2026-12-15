@@ -525,6 +525,8 @@ class FenrirTTSEngine {
   private isApplyingAudioRate = false;
   private rateSyncAttemptsForSrc = 0;
   private activeAiVoiceName = 'Fenrir';
+  private wakeCheckBridgeActive = false;
+  private lastBridgeKeepAliveTickAt = 0;
 
   private lastOutputIds = new Set<string>();
   private lastOutputCount = 0;
@@ -676,6 +678,18 @@ class FenrirTTSEngine {
   }
 
   private runBackgroundPlaybackTick(): void {
+    if (this.wakeCheckBridgeActive) {
+      if (this.persistentAudio) {
+        if (this.audioMode !== 'bridge') {
+          this.switchToSilentBridge('wake-check');
+        } else if (this.persistentAudio.paused) {
+          void this.persistentAudio.play().catch(() => {});
+        }
+      }
+      FenrirMediaSession.reinforcePlayingState();
+      return;
+    }
+
     if (this.status !== 'playing') return;
 
     if (isPersistentAudioVoiceId(this.voiceURI)) {
@@ -813,6 +827,8 @@ class FenrirTTSEngine {
           this.cancelSpeechInternal(false);
           this.emitState('paused');
         }
+      } else if (this.wakeCheckBridgeActive) {
+        this.keepSilentBridgeAliveForWakeCheck();
       } else if (this.status === 'paused') {
         FenrirMediaSession.setPlaybackState('paused');
         this.syncMediaSessionPosition();
@@ -847,9 +863,10 @@ class FenrirTTSEngine {
   }
 
   private enforceNavigatorPlayingState(): void {
-    if (this.status !== 'playing') return;
+    if (this.status !== 'playing' && !this.wakeCheckBridgeActive) return;
     // Do not pretend browser speechSynthesis holds a real background media session when hidden
     if (
+      !this.wakeCheckBridgeActive &&
       !isPersistentAudioVoiceId(this.voiceURI) &&
       typeof document !== 'undefined' &&
       document.visibilityState === 'hidden'
@@ -973,7 +990,7 @@ class FenrirTTSEngine {
 
     audio.addEventListener('playing', () => {
       this.syncPersistentAudioRate(audio);
-      if (this.status === 'playing') {
+      if (this.status === 'playing' || this.wakeCheckBridgeActive) {
         this.enforceNavigatorPlayingState();
       }
       if (
@@ -991,7 +1008,7 @@ class FenrirTTSEngine {
 
     audio.addEventListener('loadeddata', () => {
       this.syncPersistentAudioRate(audio);
-      if (this.status === 'playing') {
+      if (this.status === 'playing' || this.wakeCheckBridgeActive) {
         this.enforceNavigatorPlayingState();
       }
     });
@@ -1022,11 +1039,18 @@ class FenrirTTSEngine {
 
     audio.addEventListener('timeupdate', () => {
       this.syncProgressFromActiveAudioTime(audio);
+      if (this.audioMode === 'bridge' && this.wakeCheckBridgeActive) {
+        const now = Date.now();
+        if (now - this.lastBridgeKeepAliveTickAt >= 350) {
+          this.lastBridgeKeepAliveTickAt = now;
+          FenrirMediaSession.triggerKeepAliveTick();
+        }
+      }
     });
 
     audio.addEventListener('pause', () => {
       if (this.expectedAudioPause || this.audioMode === 'idle') return;
-      if (this.status !== 'playing') return;
+      if (this.status !== 'playing' && !this.wakeCheckBridgeActive) return;
 
       const isRecentSwap =
         this.isSwappingAudioSrc || Date.now() - this.lastAudioSrcSwapAt <= 500;
@@ -1045,7 +1069,11 @@ class FenrirTTSEngine {
       const endedSentence = this.activeAudioSentence;
 
       if (mode === 'bridge') {
-        if (this.status === 'playing') {
+        if (this.status === 'playing' || this.wakeCheckBridgeActive) {
+          if (this.wakeCheckBridgeActive) {
+            this.lastBridgeKeepAliveTickAt = Date.now();
+            FenrirMediaSession.triggerKeepAliveTick();
+          }
           this.enforceNavigatorPlayingState();
           audio.currentTime = 0;
           void audio.play().catch(() => {});
@@ -1119,11 +1147,28 @@ class FenrirTTSEngine {
     }
   }
 
+  keepSilentBridgeAliveForWakeCheck(): void {
+    this.wakeCheckBridgeActive = true;
+    const audio = this.ensurePersistentAudio();
+    if (audio) {
+      this.switchToSilentBridge('wake-check');
+    }
+    FenrirMediaSession.reinforcePlayingState();
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      try {
+        navigator.mediaSession.playbackState = 'playing';
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
   isBrowserSpeechActive(): boolean {
     return Boolean(!isPersistentAudioVoiceId(this.voiceURI) && this.status === 'playing' && synth && (synth.speaking || synth.pending));
   }
 
   isPlaybackProtectedFromPause(): boolean {
+    if (this.wakeCheckBridgeActive) return true;
     if (this.status !== 'playing') return false;
     if (!isPersistentAudioVoiceId(this.voiceURI)) {
       return this.isBrowserSpeechActive();
@@ -1367,7 +1412,7 @@ class FenrirTTSEngine {
       this.applyAudioRate(audio, 1);
     }
 
-    if (this.status === 'playing') {
+    if (this.status === 'playing' || this.wakeCheckBridgeActive) {
       this.enforceNavigatorPlayingState();
     }
     if (audio.paused) {
@@ -1443,6 +1488,7 @@ class FenrirTTSEngine {
     if (preserveAiBridge && isPersistentAudioVoiceId(this.voiceURI)) {
       this.switchToSilentBridge('transition');
     } else {
+      this.wakeCheckBridgeActive = false;
       this.pausePersistentAudioToIdle();
     }
 
@@ -2296,6 +2342,7 @@ class FenrirTTSEngine {
   }
 
   private speakCurrent(delayBeforeSpeak: boolean): void {
+    this.wakeCheckBridgeActive = false;
     const nextIdx = this.findNextNonEmptyIndex(this.currentIndex);
     if (nextIdx === -1) {
       this.clearSpeechTimers();
@@ -2608,6 +2655,7 @@ class FenrirTTSEngine {
   }
 
   pause(): void {
+    this.wakeCheckBridgeActive = false;
     if (this.isPreview) {
       this.stopPreview();
       return;
@@ -2624,6 +2672,7 @@ class FenrirTTSEngine {
   }
 
   stop(): void {
+    this.wakeCheckBridgeActive = false;
     this.finishPreview();
     this.cancelSpeechInternal(false, true);
     FenrirMediaSession.endChapterTransition(false);

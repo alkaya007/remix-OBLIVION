@@ -242,7 +242,6 @@ class GlobalTtsController {
   private wakeCheckStartedAt = 0;
   private wakeCheckIntervalId: number | null = null;
   private wakeCheckTimeoutId: number | null = null;
-  private wakeCheckBridgeReleaseTimer: number | null = null;
   private wakeActivityCleanup: (() => void) | null = null;
 
   private notificationPanelEnabled = isNotificationPanelEnabled();
@@ -396,11 +395,11 @@ class GlobalTtsController {
       },
       onPause: () => {
         if (this.wakeCheckActive) {
-          if (Date.now() - this.wakeCheckStartedAt < 1200) {
-            this.confirmWakeCheckAndContinue();
-            return;
-          }
-          this.cancelWakeCheckAndStop();
+          // Keep silent bridge & MediaSession active during wake check so a single-button
+          // headphone pause signal does not prematurely cancel or close the 20s confirmation window.
+          FenrirTTS.keepSilentBridgeAliveForWakeCheck();
+          FenrirMediaSession.setPlaybackState('playing');
+          FenrirMediaSession.beginChapterTransition();
           return;
         }
         this.pause();
@@ -899,10 +898,6 @@ class GlobalTtsController {
       window.clearTimeout(this.wakeCheckTimeoutId);
       this.wakeCheckTimeoutId = null;
     }
-    if (this.wakeCheckBridgeReleaseTimer !== null && typeof window !== 'undefined') {
-      window.clearTimeout(this.wakeCheckBridgeReleaseTimer);
-      this.wakeCheckBridgeReleaseTimer = null;
-    }
     if (this.wakeActivityCleanup) {
       this.wakeActivityCleanup();
       this.wakeActivityCleanup = null;
@@ -935,21 +930,11 @@ class GlobalTtsController {
       void playSoftWakeCheckChime();
     }
 
-    const finalizePausedWakeState = () => {
-      if (!this.wakeCheckActive) return;
-      FenrirTTS.pause();
-      // Transition MediaSession directly to 'paused' without passing through 'none' so lock-screen controls stay mounted
-      FenrirMediaSession.setPlaybackState('paused');
-    };
-
-    if (this.chapterEndChimeEnabled && typeof window !== 'undefined') {
-      this.wakeCheckBridgeReleaseTimer = window.setTimeout(() => {
-        this.wakeCheckBridgeReleaseTimer = null;
-        finalizePausedWakeState();
-      }, 780);
-    } else {
-      finalizePausedWakeState();
-    }
+    // Keep the silent bridge <audio> playing and MediaSession in 'playing' state for the full 20s
+    // so Android keeps routing locked-screen Bluetooth Next/SeekForward keys to OBLIVION.
+    FenrirTTS.keepSilentBridgeAliveForWakeCheck();
+    FenrirMediaSession.setPlaybackState('playing');
+    FenrirMediaSession.beginChapterTransition();
 
     if (typeof window !== 'undefined') {
       const onUserActivity = (event: Event) => {
@@ -1022,6 +1007,7 @@ class GlobalTtsController {
     this.clearWakeCheckState();
     this.persistCurrentSessionProgress(1);
     FenrirTTS.stop();
+    FenrirMediaSession.endChapterTransition(false);
     suspendWakeAudioContext();
     if (this.session) {
       this.session = { ...this.session, status: 'stopped' };
@@ -1036,6 +1022,7 @@ class GlobalTtsController {
     this.clearWakeCheckState();
     this.persistCurrentSessionProgress(1);
     FenrirTTS.stop();
+    FenrirMediaSession.endChapterTransition(false);
     suspendWakeAudioContext();
     if (this.session) {
       this.session = { ...this.session, status: 'stopped' };

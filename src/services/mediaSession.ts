@@ -161,6 +161,10 @@ class MediaSessionManager {
     }
   }
 
+  triggerKeepAliveTick(): void {
+    this.emitKeepAliveTicks();
+  }
+
   private registerMediaSessionHandlers(): void {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) {
       return;
@@ -362,6 +366,14 @@ class MediaSessionManager {
   }
 
   updatePositionState(input: MediaSessionPositionInput): void {
+    if (
+      this.transitioningChapter &&
+      (!Number.isFinite(input.duration) || input.duration <= 0) &&
+      this.lastPositionState &&
+      this.lastPositionState.duration > 0
+    ) {
+      return;
+    }
     this.lastPositionState = input;
     if (
       typeof navigator === 'undefined' ||
@@ -420,6 +432,8 @@ class MediaSessionManager {
       }
       if (this.lastPositionState) {
         this.updatePositionState(this.lastPositionState);
+      } else {
+        this.updatePositionState({ duration: 20, position: 0, playbackRate: 1 });
       }
       this.startTickTimer();
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
