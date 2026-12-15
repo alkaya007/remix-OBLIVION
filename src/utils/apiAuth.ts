@@ -63,6 +63,9 @@ function isGeminiAiEndpoint(input?: RequestInfo | URL | string): boolean {
       : input instanceof URL
       ? input.pathname
       : input.url;
+  if (rawUrl.includes('/api/tts/free')) {
+    return false;
+  }
   return (
     rawUrl.includes('/api/translate/') ||
     rawUrl.includes('/api/summary/') ||
@@ -159,13 +162,14 @@ function processServerKeyEventsHeader(sentKeys: string[], res: Response): void {
 
 export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const aiRoute = isGeminiAiEndpoint(input);
-  const firstSentKeys = aiRoute ? getReadyLocalKeysForRequest() : [];
   const firstHeaders = new Headers(init?.headers);
+  const hasCustomKeysHeader = firstHeaders.has('X-Gemini-Api-Keys');
+  const firstSentKeys = aiRoute && !hasCustomKeysHeader ? getReadyLocalKeysForRequest() : [];
   if (inMemoryAccessPin) {
     firstHeaders.set('X-Oblivion-Pin', inMemoryAccessPin);
   }
-  if (aiRoute) {
-    if (firstSentKeys.length > 0 && !firstHeaders.has('X-Gemini-Api-Keys')) {
+  if (aiRoute && !hasCustomKeysHeader) {
+    if (firstSentKeys.length > 0) {
       firstHeaders.set('X-Gemini-Api-Keys', firstSentKeys.join(','));
     }
     if (hasConfiguredLocalKeys()) {
@@ -174,7 +178,7 @@ export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Pr
   }
 
   const res = await fetch(input, { ...init, headers: firstHeaders });
-  if (aiRoute) {
+  if (aiRoute && !hasCustomKeysHeader) {
     processServerKeyEventsHeader(firstSentKeys, res);
   }
   if (res.status !== 401) {
@@ -202,13 +206,15 @@ export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Pr
     return res;
   }
 
-  const retrySentKeys = aiRoute ? getReadyLocalKeysForRequest() : [];
   const retryHeaders = new Headers(init?.headers);
+  const retryHasCustomKeysHeader = retryHeaders.has('X-Gemini-Api-Keys');
+  const retrySentKeys =
+    aiRoute && !retryHasCustomKeysHeader ? getReadyLocalKeysForRequest() : [];
   if (inMemoryAccessPin) {
     retryHeaders.set('X-Oblivion-Pin', inMemoryAccessPin);
   }
-  if (aiRoute) {
-    if (retrySentKeys.length > 0 && !retryHeaders.has('X-Gemini-Api-Keys')) {
+  if (aiRoute && !retryHasCustomKeysHeader) {
+    if (retrySentKeys.length > 0) {
       retryHeaders.set('X-Gemini-Api-Keys', retrySentKeys.join(','));
     }
     if (hasConfiguredLocalKeys()) {
@@ -217,7 +223,7 @@ export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Pr
   }
 
   const retryRes = await fetch(input, { ...init, headers: retryHeaders });
-  if (aiRoute) {
+  if (aiRoute && !retryHasCustomKeysHeader) {
     processServerKeyEventsHeader(retrySentKeys, retryRes);
   }
   return retryRes;

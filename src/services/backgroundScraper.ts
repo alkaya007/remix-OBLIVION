@@ -286,7 +286,14 @@ function rebuildSnapshots(): void {
 function emitJobChange(): void {
   rebuildSnapshots();
   setDownloadWakeLockActive(runningControllers.size > 0);
-  void syncDownloadNotifications(cachedAllJobsSnapshot);
+  const pausedBlocked = cachedInterruptedSnapshot
+    .filter((rec) => rec.blockedByCloudflare)
+    .map(toBackgroundDownloadJob);
+  void syncDownloadNotifications(
+    pausedBlocked.length > 0
+      ? [...cachedAllJobsSnapshot, ...pausedBlocked]
+      : cachedAllJobsSnapshot
+  );
   jobListeners.forEach((fn) => {
     try {
       fn();
@@ -525,22 +532,28 @@ export async function initializeDownloadQueue(): Promise<void> {
 }
 
 export async function buildAndDownloadBookEpub(bookId: string): Promise<string> {
-  const [book, chapters] = await Promise.all([
+  const [book, chaptersMeta] = await Promise.all([
     FenrirDB.getBook(bookId),
-    FenrirDB.getAllBookChapters(bookId)
+    FenrirDB.getBookChaptersList(bookId)
   ]);
 
-  if (!book || chapters.length === 0) {
+  if (!book || chaptersMeta.length === 0) {
     throw new Error('EPUB oluşturmak için kitap bölümleri bulunamadı.');
   }
 
   const coverDataUrl = await FenrirDB.resolveBookCoverDataUrl(book);
   const epubChapters: EpubInputChapter[] = [];
-  for (const ch of chapters) {
+  for (const meta of chaptersMeta) {
+    const ch = await FenrirDB.getChapter(bookId, meta.index);
+    if (!ch) continue;
     epubChapters.push({
       title: ch.title,
       contentHtml: await FenrirDB.inlineBookImagesAsDataUrls(ch.content)
     });
+  }
+
+  if (epubChapters.length === 0) {
+    throw new Error('EPUB oluşturmak için kitap bölümleri bulunamadı.');
   }
 
   const epubBlob = await buildEpubBlob({
@@ -697,6 +710,10 @@ async function executeServerBackedJob(
 ): Promise<void> {
   const { signal } = controller;
   const BATCH_PERSIST_SIZE = 5;
+  const POLL_TIMEOUT_MS = 25_000;
+  const chapterByIndex = new Map<number, DownloadJobChapterItem>(
+    record.chapters.map((c) => [c.index, c])
+  );
 
   const bufferedChapters: Array<{
     item: DownloadJobChapterItem;
@@ -773,19 +790,36 @@ async function executeServerBackedJob(
 
       const serverJobId = record.serverJobId!;
       let pollRes: Response;
+      const pollController = new AbortController();
+      const onParentAbort = () => pollController.abort();
+      if (signal.aborted) {
+        pollController.abort();
+      } else {
+        signal.addEventListener('abort', onParentAbort, { once: true });
+      }
+      const pollTimeoutId = window.setTimeout(() => {
+        pollController.abort();
+      }, POLL_TIMEOUT_MS);
+
       try {
         pollRes = await apiFetch(
           `/api/scraper/jobs/${encodeURIComponent(serverJobId)}?since=${record.serverCursor}&limit=20`,
-          { signal }
+          { signal: pollController.signal }
         );
       } catch (err) {
         if (signal.aborted) break;
         transientErrors++;
         if (transientErrors >= 4) {
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            throw new Error('İndirme sunucusu yanıt vermedi (zaman aşımı).');
+          }
           throw err;
         }
         await sleepAbortableOrVisible(2200, signal);
         continue;
+      } finally {
+        window.clearTimeout(pollTimeoutId);
+        signal.removeEventListener('abort', onParentAbort);
       }
 
       if (pollRes.status === 404) {
@@ -822,12 +856,17 @@ async function executeServerBackedJob(
       transientErrors = 0;
       const snapshot = await readApiJson<ServerJobPollResponse>(pollRes);
 
+      const prevUsedRelay = record.usedRelay;
+      const prevCurrentTitle = currentTitleById.get(record.id) || '';
       if (snapshot.usedRelay && !record.usedRelay) {
         record.usedRelay = true;
       }
       if (snapshot.currentTitle) {
         currentTitleById.set(record.id, snapshot.currentTitle);
       }
+      const metaChanged =
+        record.usedRelay !== prevUsedRelay ||
+        (currentTitleById.get(record.id) || '') !== prevCurrentTitle;
 
       const updates = Array.isArray(snapshot.updates)
         ? [...snapshot.updates].sort((a, b) => a.seq - b.seq)
@@ -849,7 +888,7 @@ async function executeServerBackedJob(
 
         for (const upd of updates) {
           if (upd.seq > maxSeq) maxSeq = upd.seq;
-          const item = record.chapters.find((c) => c.index === upd.index);
+          const item = chapterByIndex.get(upd.index);
           if (!item || item.status === 'saved') continue;
 
           if (upd.status === 'saved' && upd.contentHtml) {
@@ -920,7 +959,7 @@ async function executeServerBackedJob(
             body: JSON.stringify({ upToSeq: maxSeq })
           }).catch(() => {});
         }
-      } else {
+      } else if (metaChanged) {
         emitJobChange();
       }
 
@@ -985,6 +1024,7 @@ async function executeServerBackedJob(
       record.updatedAt = Date.now();
       await persistRecord(record);
       emitJobChange();
+      emitJobFinished(toBackgroundDownloadJob(record));
       return;
     }
 

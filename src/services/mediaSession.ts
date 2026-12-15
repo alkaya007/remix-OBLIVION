@@ -20,8 +20,6 @@ export interface MediaSessionActionHandlers {
   onSeekForward?: (offsetSec?: number) => void;
   onSeekBackward?: (offsetSec?: number) => void;
   onSeekTo?: (seekTimeSec: number) => void;
-  onExternalAudioPause?: () => void;
-  shouldSuppressExternalPause?: () => boolean;
 }
 
 interface WakeLockSentinelLike {
@@ -57,22 +55,11 @@ class MediaSessionManager {
   private handlers: MediaSessionActionHandlers = {};
   private tickListeners = new Set<() => void>();
   private tickTimerId: number | null = null;
-  private stopGraceTimer: number | null = null;
   private currentPlaybackState: 'playing' | 'paused' | 'none' = 'none';
   private transitioningChapter = false;
   private lastMetadata: MediaSessionMetadataInput | null = null;
+  private lastAppliedMetadataSignature: string | null = null;
   private lastPositionState: MediaSessionPositionInput | null = null;
-
-  private clearStopGraceTimer(): void {
-    if (this.stopGraceTimer !== null && typeof window !== 'undefined') {
-      window.clearTimeout(this.stopGraceTimer);
-      this.stopGraceTimer = null;
-    }
-  }
-
-  private clearPauseRecoveryTimer(): void {
-    // Kept as a private no-op stub for clarity during state transitions
-  }
 
   private startTickTimer(): void {
     if (typeof window === 'undefined' || this.tickTimerId !== null) return;
@@ -228,8 +215,6 @@ class MediaSessionManager {
    * so MediaSession metadata, handlers, and playbackState are ready up front.
    */
   primePlayback(): void {
-    this.clearStopGraceTimer();
-    this.clearPauseRecoveryTimer();
     this.bindVisibilityListener();
     this.registerMediaSessionHandlers();
     if (this.lastMetadata) {
@@ -248,7 +233,6 @@ class MediaSessionManager {
 
   beginChapterTransition(): void {
     this.transitioningChapter = true;
-    this.clearStopGraceTimer();
     this.startTickTimer();
     this.registerMediaSessionHandlers();
     if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
@@ -312,12 +296,22 @@ class MediaSessionManager {
       return;
     }
 
+    const normTitle = meta.title || 'OBLIVION';
+    const normArtist = meta.artist || 'Sesli Okuma';
+    const normAlbum = meta.album || 'OBLIVION';
+    const normCover = meta.coverSrc || '';
+    const signature = JSON.stringify([normTitle, normArtist, normAlbum, normCover]);
+
+    if (this.lastAppliedMetadataSignature === signature && navigator.mediaSession.metadata !== null) {
+      return;
+    }
+
     const icon192 = resolveAbsoluteUrl('/icon-192.png');
     const icon512 = resolveAbsoluteUrl('/icon-512.png');
     const artwork: MediaImage[] = [];
 
-    if (meta.coverSrc && !meta.coverSrc.includes('/assets/aistudio/')) {
-      const resolvedCover = resolveAbsoluteUrl(meta.coverSrc);
+    if (normCover && !normCover.includes('/assets/aistudio/')) {
+      const resolvedCover = resolveAbsoluteUrl(normCover);
       if (resolvedCover && !resolvedCover.includes('/assets/aistudio/')) {
         const entry: MediaImage = {
           src: resolvedCover,
@@ -343,22 +337,24 @@ class MediaSessionManager {
 
     try {
       navigator.mediaSession.metadata = new MediaMetadata({
-        title: meta.title || 'OBLIVION',
-        artist: meta.artist || 'Sesli Okuma',
-        album: meta.album || 'OBLIVION',
+        title: normTitle,
+        artist: normArtist,
+        album: normAlbum,
         artwork
       });
+      this.lastAppliedMetadataSignature = signature;
     } catch {
       try {
         navigator.mediaSession.metadata = new MediaMetadata({
-          title: meta.title || 'OBLIVION',
-          artist: meta.artist || 'Sesli Okuma',
-          album: meta.album || 'OBLIVION',
+          title: normTitle,
+          artist: normArtist,
+          album: normAlbum,
           artwork: [
             { src: icon512, sizes: '512x512', type: 'image/png' },
             { src: icon192, sizes: '192x192', type: 'image/png' }
           ]
         });
+        this.lastAppliedMetadataSignature = signature;
       } catch {
         // Ignore on unsupported browsers
       }
@@ -400,8 +396,6 @@ class MediaSessionManager {
       return;
     }
 
-    this.clearStopGraceTimer();
-    this.clearPauseRecoveryTimer();
     this.currentPlaybackState = state;
     this.bindVisibilityListener();
 

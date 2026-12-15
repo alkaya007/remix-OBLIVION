@@ -475,6 +475,7 @@ class AiFetchTimeoutError extends Error {
 
 class FenrirTTSEngine {
   private sentences: SpeechSentence[] = [];
+  private cumulativeBaseSec: number[] = [];
   private currentIndex = 0;
   private rate = loadSavedRate();
   private voiceURI = loadSavedVoice();
@@ -841,7 +842,7 @@ class FenrirTTSEngine {
     FenrirMediaSession.updatePositionState({
       duration: timing.totalSec,
       position: timing.elapsedSec,
-      playbackRate: this.rate
+      playbackRate: 1
     });
   }
 
@@ -1027,14 +1028,11 @@ class FenrirTTSEngine {
       if (this.expectedAudioPause || this.audioMode === 'idle') return;
       if (this.status !== 'playing') return;
 
-      this.enforceNavigatorPlayingState();
-
       const isRecentSwap =
-        this.isSwappingAudioSrc || Date.now() - this.lastAudioSrcSwapAt < 400;
-      const isHiddenScreen =
-        typeof document !== 'undefined' && document.visibilityState === 'hidden';
+        this.isSwappingAudioSrc || Date.now() - this.lastAudioSrcSwapAt <= 500;
 
-      if (this.audioMode === 'bridge' || isRecentSwap || isHiddenScreen) {
+      if (this.audioMode === 'bridge' || isRecentSwap) {
+        this.enforceNavigatorPlayingState();
         if (audio.paused) {
           void audio.play().catch(() => {});
         }
@@ -1328,9 +1326,18 @@ class FenrirTTSEngine {
     } finally {
       this.isSwappingAudioSrc = false;
       if (prevSpeechUrl && prevSpeechUrl !== nextSrc) {
-        this.retireOrRevokeBlobUrl(prevSpeechUrl);
+        if (typeof window !== 'undefined') {
+          window.setTimeout(() => {
+            this.retireOrRevokeBlobUrl(prevSpeechUrl);
+            this.flushRetiredBlobUrls();
+          }, 1500);
+        } else {
+          this.retireOrRevokeBlobUrl(prevSpeechUrl);
+          this.flushRetiredBlobUrls();
+        }
+      } else {
+        this.flushRetiredBlobUrls();
       }
-      this.flushRetiredBlobUrls();
     }
   }
 
@@ -1667,7 +1674,13 @@ class FenrirTTSEngine {
 
     const existingPromise = this.pendingFetches.get(cacheKey);
     if (existingPromise) {
-      return existingPromise;
+      try {
+        return await existingPromise;
+      } catch (err) {
+        if (!(err instanceof DOMException && err.name === 'AbortError' && !signal?.aborted)) {
+          throw err;
+        }
+      }
     }
 
     const fetchPromise = (async () => {
@@ -1730,7 +1743,9 @@ class FenrirTTSEngine {
     try {
       return await fetchPromise;
     } finally {
-      this.pendingFetches.delete(cacheKey);
+      if (this.pendingFetches.get(cacheKey) === fetchPromise) {
+        this.pendingFetches.delete(cacheKey);
+      }
     }
   }
 
@@ -1966,20 +1981,83 @@ class FenrirTTSEngine {
     void this.awaitAndPlayAiBatch(audio, nextBatch, playbackId);
   }
 
+  private waitAbortableMs(ms: number, signal: AbortSignal): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      if (signal.aborted) {
+        reject(new DOMException('Aborted', 'AbortError'));
+        return;
+      }
+      if (typeof window === 'undefined') {
+        resolve();
+        return;
+      }
+      const onAbort = () => {
+        window.clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+        reject(new DOMException('Aborted', 'AbortError'));
+      };
+      const timer = window.setTimeout(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
   private async awaitAndPlayAiBatch(
     audio: HTMLAudioElement,
     batch: AiSpeechBatch,
     playbackId: string
   ): Promise<void> {
-    const controller = new AbortController();
+    const deadlineAt = Date.now() + AI_FETCH_TIMEOUT_MS;
+    let controller = new AbortController();
     this.activeAbortController = controller;
+    let hasRetriedNetworkError = false;
+    let prefetchAbortRecoveries = 0;
 
     try {
-      const blobUrl = await this.fetchAiAudioUrlWithTimeout(
-        batch,
-        controller,
-        AI_FETCH_TIMEOUT_MS
-      );
+      let blobUrl = '';
+      while (true) {
+        const remainingMs = deadlineAt - Date.now();
+        if (remainingMs <= 0) {
+          throw new AiFetchTimeoutError();
+        }
+        try {
+          blobUrl = await this.fetchAiAudioUrlWithTimeout(batch, controller, remainingMs);
+          break;
+        } catch (fetchErr: unknown) {
+          if (playbackId !== this.activePlaybackId || this.status !== 'playing') {
+            return;
+          }
+          if (fetchErr instanceof DOMException && fetchErr.name === 'AbortError') {
+            if (controller.signal.aborted) {
+              return;
+            }
+            if (prefetchAbortRecoveries < 2) {
+              prefetchAbortRecoveries++;
+              controller = new AbortController();
+              this.activeAbortController = controller;
+              continue;
+            }
+          }
+          if (fetchErr instanceof AiFetchTimeoutError) {
+            throw fetchErr;
+          }
+          const budgetAfterDelay = deadlineAt - Date.now() - 600;
+          if (!hasRetriedNetworkError && budgetAfterDelay >= 1000) {
+            hasRetriedNetworkError = true;
+            await this.waitAbortableMs(600, controller.signal);
+            if (playbackId !== this.activePlaybackId || this.status !== 'playing') {
+              return;
+            }
+            controller = new AbortController();
+            this.activeAbortController = controller;
+            continue;
+          }
+          throw fetchErr;
+        }
+      }
+
       if (playbackId !== this.activePlaybackId || this.status !== 'playing') {
         return;
       }
@@ -2010,7 +2088,7 @@ class FenrirTTSEngine {
       }
     } catch (err: unknown) {
       if (playbackId !== this.activePlaybackId) return;
-      if (err instanceof DOMException && err.name === 'AbortError') {
+      if (err instanceof DOMException && err.name === 'AbortError' && controller.signal.aborted) {
         return;
       }
       this.pausePersistentAudioToIdle();
@@ -2250,6 +2328,16 @@ class FenrirTTSEngine {
     return isPersistentAudioVoiceId(this.voiceURI) ? 150 : 165;
   }
 
+  private rebuildTimingPrefixSums(): void {
+    const n = this.sentences.length;
+    const prefix = new Array<number>(n + 1);
+    prefix[0] = 0;
+    for (let i = 0; i < n; i++) {
+      prefix[i + 1] = prefix[i] + (this.sentences[i]?.baseDurationSec ?? 0);
+    }
+    this.cumulativeBaseSec = prefix;
+  }
+
   setChapterParagraphs(
     paragraphs: string[],
     restoreSentenceIndex?: number | null,
@@ -2258,6 +2346,7 @@ class FenrirTTSEngine {
     this.clearPrefetchPipeline();
     const built = splitParagraphsIntoSentences(paragraphs, this.getEffectiveBaseWpm());
     this.sentences = built;
+    this.rebuildTimingPrefixSums();
 
     if (built.length === 0) {
       this.currentIndex = 0;
@@ -2286,6 +2375,7 @@ class FenrirTTSEngine {
 
   restoreSentences(sentences: SpeechSentence[], currentSentenceIndex = 0): void {
     this.sentences = sentences.slice();
+    this.rebuildTimingPrefixSums();
     if (this.sentences.length === 0) {
       this.currentIndex = 0;
       return;
@@ -2354,15 +2444,11 @@ class FenrirTTSEngine {
       )
     );
 
-    let totalBaseSec = 0;
-    let elapsedBaseSec = 0;
-    for (let i = 0; i < totalSentences; i++) {
-      const d = this.sentences[i].baseDurationSec;
-      totalBaseSec += d;
-      if (i < safeIdx) {
-        elapsedBaseSec += d;
-      }
+    if (this.cumulativeBaseSec.length !== totalSentences + 1) {
+      this.rebuildTimingPrefixSums();
     }
+    const totalBaseSec = this.cumulativeBaseSec[totalSentences] ?? 0;
+    const elapsedBaseSec = this.cumulativeBaseSec[safeIdx] ?? 0;
 
     return {
       elapsedSec: Math.round(elapsedBaseSec / activeRate),
@@ -2421,10 +2507,13 @@ class FenrirTTSEngine {
     const target = this.sentences[clamped];
 
     if (this.status === 'playing') {
-      const hadActiveSynth = this.cancelSpeechInternal(true);
+      const hadActiveSynth = this.cancelSpeechInternal(true, true);
       this.speakCurrent(hadActiveSynth);
-    } else if (target) {
-      this.emitSentenceProgress(target);
+    } else {
+      this.clearPrefetchPipeline();
+      if (target) {
+        this.emitSentenceProgress(target);
+      }
     }
     return clamped;
   }
@@ -2524,18 +2613,19 @@ class FenrirTTSEngine {
       return;
     }
     if (this.status !== 'playing') {
+      this.clearPrefetchPipeline();
       if (this.audioMode === 'bridge') {
         this.pausePersistentAudioToIdle();
       }
       return;
     }
-    this.cancelSpeechInternal(false);
+    this.cancelSpeechInternal(false, true);
     this.emitState('paused');
   }
 
   stop(): void {
     this.finishPreview();
-    this.cancelSpeechInternal(false);
+    this.cancelSpeechInternal(false, true);
     FenrirMediaSession.endChapterTransition(false);
     if (this.status === 'stopped') {
       FenrirMediaSession.setPlaybackState('none');
@@ -2782,8 +2872,9 @@ class FenrirTTSEngine {
     } catch {
       // Ignore
     }
+    this.clearPrefetchPipeline();
     if (this.status === 'playing' && this.dialogueSeparationEnabled) {
-      const hadActiveSynth = this.cancelSpeechInternal(isPersistentAudioVoiceId(this.voiceURI));
+      const hadActiveSynth = this.cancelSpeechInternal(isPersistentAudioVoiceId(this.voiceURI), true);
       this.speakCurrent(hadActiveSynth);
     }
     return this.dialogueVoiceURI;

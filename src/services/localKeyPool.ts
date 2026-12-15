@@ -116,7 +116,7 @@ function sanitizeCandidateKey(raw: string): string {
     .replace(/^["'`<\s]+|["'`>,;\s]+$/g, '');
 }
 
-const GEMINI_KEY_RE = /^[A-Za-z0-9._-]{25,}$/;
+const GEMINI_KEY_RE = /^[A-Za-z0-9._-]{25,512}$/;
 
 export function isValidGeminiKeyFormat(candidate: string): boolean {
   const cleaned = sanitizeCandidateKey(candidate);

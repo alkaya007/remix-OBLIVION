@@ -160,6 +160,7 @@ export function TtsPlayerSheet({
   onToggleChapterEndSleepCheck,
   onToggleChapterEndChime,
   onConfirmWakeCheck,
+  onCancelWakeCheck,
   onOpenActiveBook,
   onSwitchToViewingBook,
   onOpenPronunciationRules
@@ -173,6 +174,7 @@ export function TtsPlayerSheet({
   const sheetDragStartYRef = useRef<number | null>(null);
   const isSeekingRef = useRef(false);
   const wakeConfirmFiredRef = useRef(false);
+  const wakeCheckShownAtRef = useRef(0);
 
   // Close sub-menus cleanly if sheet collapses or hides
   useEffect(() => {
@@ -184,8 +186,11 @@ export function TtsPlayerSheet({
   }, [visible, expanded]);
 
   useEffect(() => {
-    if (!wakeCheckActive) {
+    if (wakeCheckActive) {
+      wakeCheckShownAtRef.current = Date.now();
+    } else {
       wakeConfirmFiredRef.current = false;
+      wakeCheckShownAtRef.current = 0;
     }
   }, [wakeCheckActive]);
 
@@ -295,6 +300,9 @@ export function TtsPlayerSheet({
   const handleWakeCheckTouch = (e: React.SyntheticEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('[data-wake-stop="true"]')) return;
+    if (Date.now() - wakeCheckShownAtRef.current < 350) return;
     if (wakeConfirmFiredRef.current) return;
     wakeConfirmFiredRef.current = true;
     onConfirmWakeCheck();
@@ -339,6 +347,21 @@ export function TtsPlayerSheet({
                   Kulaklık veya kilit ekranındaki Oynat / Sonraki tuşuyla da onaylayabilirsiniz
                 </p>
               </div>
+
+              <button
+                type="button"
+                data-wake-stop="true"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onCancelWakeCheck();
+                }}
+                className="mt-4 pointer-events-auto inline-flex items-center gap-2 px-5 py-3 rounded-2xl bg-[#161322] hover:bg-[#1E1A2E] active:scale-[0.98] border border-[#2C2642] text-sm font-medium text-[#CBD5E1] transition-all cursor-pointer"
+              >
+                <Square className="w-3.5 h-3.5 text-[#948CA8]" aria-hidden="true" />
+                <span>Durdur ve Kapat</span>
+              </button>
             </div>
           </div>,
           document.body

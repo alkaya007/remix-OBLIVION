@@ -372,6 +372,34 @@ async function executeWithRequestKeyPool<T>(
   }
 }
 
+const GEMINI_REQUEST_TIMEOUT_MS = 55_000;
+
+async function withGeminiTimeout<T>(
+  operation: (signal: AbortSignal) => Promise<T>,
+  timeoutMs = GEMINI_REQUEST_TIMEOUT_MS
+): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const timeoutErr = new Error('Gemini API isteği zaman aşımına uğradı.');
+      (timeoutErr as Error & { status?: number }).status = 504;
+      controller.abort(timeoutErr);
+      reject(timeoutErr);
+    }, timeoutMs);
+  });
+
+  try {
+    return await Promise.race([operation(controller.signal), timeoutPromise]);
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  }
+}
+
 const VOICE_STYLE_MAP: Record<string, string> = {
   Fenrir: 'Türkçe erkek roman anlatıcısı, tok, net ve sürükleyici',
   Kore: 'Türkçe kadın roman anlatıcısı, duru, sıcak ve akıcı',
@@ -569,6 +597,10 @@ async function startServer() {
     maxRequests: 30
   });
 
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
   app.get('/api/auth/status', authRateLimiter, (req, res) => {
     const pinRequired = Boolean(CONFIGURED_ACCESS_PIN);
     const authorized = !pinRequired || isAccessPinValid(extractAccessPinFromRequest(req));
@@ -712,35 +744,38 @@ async function startServer() {
         .join('\n');
 
       const response = await executeWithRequestKeyPool(req, res, 'text', (ai) =>
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: prompt,
-          config: {
-            systemInstruction:
-              'Sen deneyimli bir fantastik/web-novel editörüsün. Verilen son bölümlere dayanarak okuyucuya "Nerede Kalmıştım?" özeti hazırla. Yalnızca verilen metindeki gerçek olaylara sadık kal, asla tahmin veya ekleme yapma. Türkçe olarak 1 kısa başlık, 5 veya 6 net madde (olay örgüsü, ana karakter ile önemli karakterlerin güncel konumu/durumu, yarım kalan çatışmalar/tehditler) ve 1 cümlelik sonraki bölüme geçiş merakı (cliffhanger) üret.',
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                headline: {
-                  type: Type.STRING,
-                  description: 'Durumu özetleyen kısa ve net Türkçe başlık.',
+        withGeminiTimeout((abortSignal) =>
+          ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: prompt,
+            config: {
+              abortSignal,
+              systemInstruction:
+                'Sen deneyimli bir fantastik/web-novel editörüsün. Verilen son bölümlere dayanarak okuyucuya "Nerede Kalmıştım?" özeti hazırla. Yalnızca verilen metindeki gerçek olaylara sadık kal, asla tahmin veya ekleme yapma. Türkçe olarak 1 kısa başlık, 5 veya 6 net madde (olay örgüsü, ana karakter ile önemli karakterlerin güncel konumu/durumu, yarım kalan çatışmalar/tehditler) ve 1 cümlelik sonraki bölüme geçiş merakı (cliffhanger) üret.',
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  headline: {
+                    type: Type.STRING,
+                    description: 'Durumu özetleyen kısa ve net Türkçe başlık.',
+                  },
+                  bullets: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                    description:
+                      'Olay örgüsü, karakter konumları ve yarım kalan çatışmaları hatırlatan 5-6 madde.',
+                  },
+                  cliffhanger: {
+                    type: Type.STRING,
+                    description: 'Bir sonraki bölüme geçerken bekleyen ana gerilim veya soru.',
+                  },
                 },
-                bullets: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description:
-                    'Olay örgüsü, karakter konumları ve yarım kalan çatışmaları hatırlatan 5-6 madde.',
-                },
-                cliffhanger: {
-                  type: Type.STRING,
-                  description: 'Bir sonraki bölüme geçerken bekleyen ana gerilim veya soru.',
-                },
+                required: ['headline', 'bullets', 'cliffhanger'],
               },
-              required: ['headline', 'bullets', 'cliffhanger'],
             },
-          },
-        })
+          })
+        )
       );
 
       const rawJson = (response.text ?? '').trim();
@@ -796,6 +831,44 @@ async function startServer() {
     }
   });
 
+  app.post(
+    '/api/scraper/jobs',
+    scraperJobCreateRateLimiter,
+    requireOptionalAccessPin,
+    express.json({ limit: '2mb' }),
+    async (req, res) => {
+      try {
+        const bookTitle =
+          typeof req.body?.bookTitle === 'string' ? req.body.bookTitle.trim() : 'Web Romanı';
+        const initialUsedRelay = Boolean(req.body?.initialUsedRelay);
+        const rawTargets = Array.isArray(req.body?.targets) ? req.body.targets : [];
+
+        const job = await createServerScrapeJob({
+          bookTitle,
+          initialUsedRelay,
+          targets: rawTargets
+        });
+
+        res.status(201).json({
+          serverJobId: job.id,
+          jobId: job.id,
+          host: job.host,
+          status: job.status,
+          total: job.targets.length
+        });
+      } catch (err: unknown) {
+        console.error('Create scrape job error:', err);
+        const status = err instanceof ScraperError ? err.statusCode : 400;
+        const message = getSafePublicErrorMessage(
+          status,
+          'İndirme işi sunucu kuyruğuna eklenemedi.',
+          err
+        );
+        res.status(status).json({ error: message });
+      }
+    }
+  );
+
   app.use(express.json({ limit: '1mb' }));
 
   app.post(
@@ -829,34 +902,37 @@ async function startServer() {
       }
 
       const response = await executeWithRequestKeyPool(req, res, 'text', (ai) =>
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: [
-            `Kitap: ${bookTitle}`,
-            chapterTitle ? `Son Okunan Bölüm: ${chapterTitle}` : '',
-            'Aşağıdaki metinden okuyucuya sesli okuma öncesinde dinletilecek, "Önceki bölümde..." havasında TAM 3 cümlelik akıcı bir Türkçe özet hazırla:',
-            '',
-            text,
-          ]
-            .filter(Boolean)
-            .join('\n'),
-          config: {
-            systemInstruction:
-              'Sen bir sesli roman anlatıcısı ve editörüsün. Verilen son bölüm metninden, dizi özeti ("Önceki bölümde...") tadında, doğrudan sesli okunmaya uygun, TAM 3 cümlelik kısa ve sürükleyici bir Türkçe özet oluştur. Yalnızca metindeki gerçek olaylara sadık kal.',
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                sentences: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description: 'Sesli okumaya uygun tam 3 cümlelik özet.',
+        withGeminiTimeout((abortSignal) =>
+          ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: [
+              `Kitap: ${bookTitle}`,
+              chapterTitle ? `Son Okunan Bölüm: ${chapterTitle}` : '',
+              'Aşağıdaki metinden okuyucuya sesli okuma öncesinde dinletilecek, "Önceki bölümde..." havasında TAM 3 cümlelik akıcı bir Türkçe özet hazırla:',
+              '',
+              text,
+            ]
+              .filter(Boolean)
+              .join('\n'),
+            config: {
+              abortSignal,
+              systemInstruction:
+                'Sen bir sesli roman anlatıcısı ve editörüsün. Verilen son bölüm metninden, dizi özeti ("Önceki bölümde...") tadında, doğrudan sesli okunmaya uygun, TAM 3 cümlelik kısa ve sürükleyici bir Türkçe özet oluştur. Yalnızca metindeki gerçek olaylara sadık kal.',
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  sentences: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                    description: 'Sesli okumaya uygun tam 3 cümlelik özet.',
+                  },
                 },
+                required: ['sentences'],
               },
-              required: ['sentences'],
             },
-          },
-        })
+          })
+        )
       );
 
       const rawJson = (response.text ?? '').trim();
@@ -915,19 +991,22 @@ async function startServer() {
       const model = modelsToTry[i];
       try {
         return await executeWithRequestKeyPool(req, res, 'text', (ai) =>
-          ai.models.generateContent({
-            model,
-            contents: params.contents,
-            config: {
-              systemInstruction: params.systemInstruction,
-              ...(params.responseSchema
-                ? {
-                    responseMimeType: 'application/json',
-                    responseSchema: params.responseSchema as never,
-                  }
-                : {}),
-            },
-          })
+          withGeminiTimeout((abortSignal) =>
+            ai.models.generateContent({
+              model,
+              contents: params.contents,
+              config: {
+                abortSignal,
+                systemInstruction: params.systemInstruction,
+                ...(params.responseSchema
+                  ? {
+                      responseMimeType: 'application/json',
+                      responseSchema: params.responseSchema as never,
+                    }
+                  : {}),
+              },
+            })
+          )
         );
       } catch (err) {
         lastError = err;
@@ -1390,30 +1469,33 @@ async function startServer() {
       const style = `${VOICE_STYLE_MAP[voiceName]}; ${PITCH_STYLE_MODIFIER[pitchProfile]}. Türkçe dilinde doğal telaffuzla oku.`;
 
       const response = await executeWithRequestKeyPool(req, res, 'tts', (ai) =>
-        ai.models.generateContent({
-          model: 'gemini-3.8-flash-lite-tts',
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  text,
-                  speechMetadata: {
-                    style,
-                  },
-                } as { text: string; speechMetadata: { style: string } },
-              ],
-            },
-          ],
-          config: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName },
+        withGeminiTimeout((abortSignal) =>
+          ai.models.generateContent({
+            model: 'gemini-3.8-flash-lite-tts',
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text,
+                    speechMetadata: {
+                      style,
+                    },
+                  } as { text: string; speechMetadata: { style: string } },
+                ],
+              },
+            ],
+            config: {
+              abortSignal,
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName },
+                },
               },
             },
-          },
-        })
+          })
+        )
       );
 
       const inlineData = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
@@ -1528,34 +1610,118 @@ async function startServer() {
     return buf;
   };
 
-  const fetchFreeTtsChunkMp3 = async (chunk: string, lang: string): Promise<Buffer> => {
+  const FREE_TTS_CONCURRENCY = 4;
+
+  const sleepAbortable = (ms: number, signal?: AbortSignal): Promise<void> => {
+    if (signal?.aborted || ms <= 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, ms);
+      signal?.addEventListener('abort', finish, { once: true });
+    });
+  };
+
+  const fetchFreeTtsChunkMp3 = async (
+    chunk: string,
+    lang: string,
+    parentSignal?: AbortSignal
+  ): Promise<Buffer> => {
+    if (parentSignal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
     const url = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(
       lang
     )}&q=${encodeURIComponent(chunk)}`;
 
-    const upstream = await fetch(url, {
-      method: 'GET',
-      headers: {
-        'User-Agent': FREE_TTS_USER_AGENT,
-        Accept: 'audio/mpeg,audio/*;q=0.9,*/*;q=0.8',
-        Referer: 'https://translate.google.com/',
-      },
-      signal: AbortSignal.timeout(12_000),
-    });
-
-    if (!upstream.ok) {
-      throw new Error(`Ücretsiz TTS servisi HTTP ${upstream.status} döndürdü.`);
+    const chunkController = new AbortController();
+    const onParentAbort = () => chunkController.abort(parentSignal?.reason);
+    if (parentSignal) {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
     }
+    const timeoutTimer = setTimeout(() => {
+      chunkController.abort(new Error('Ücretsiz TTS isteği zaman aşımına uğradı.'));
+    }, 12_000);
 
-    const arrayBuf = await upstream.arrayBuffer();
-    const buffer = Buffer.from(arrayBuf);
-    if (buffer.length === 0) {
-      throw new Error('Ücretsiz TTS servisinden boş ses verisi döndü.');
+    try {
+      const upstream = await fetch(url, {
+        method: 'GET',
+        headers: {
+          'User-Agent': FREE_TTS_USER_AGENT,
+          Accept: 'audio/mpeg,audio/*;q=0.9,*/*;q=0.8',
+          Referer: 'https://translate.google.com/',
+        },
+        signal: chunkController.signal,
+      });
+
+      if (!upstream.ok) {
+        const err = new Error(`Ücretsiz TTS servisi HTTP ${upstream.status} döndürdü.`);
+        (err as Error & { status?: number }).status = upstream.status;
+        throw err;
+      }
+
+      const arrayBuf = await upstream.arrayBuffer();
+      const buffer = Buffer.from(arrayBuf);
+      if (buffer.length === 0) {
+        throw new Error('Ücretsiz TTS servisinden boş ses verisi döndü.');
+      }
+      return buffer;
+    } finally {
+      clearTimeout(timeoutTimer);
+      parentSignal?.removeEventListener('abort', onParentAbort);
     }
-    return buffer;
+  };
+
+  const fetchFreeTtsChunkWithRetry = async (
+    chunk: string,
+    lang: string,
+    signal: AbortSignal
+  ): Promise<Buffer> => {
+    try {
+      return await fetchFreeTtsChunkMp3(chunk, lang, signal);
+    } catch (err) {
+      if (signal.aborted) {
+        throw err;
+      }
+      const status =
+        typeof err === 'object' && err !== null && 'status' in err
+          ? Number((err as { status?: unknown }).status)
+          : 0;
+      const isNonRetryableClientErr =
+        status >= 400 && status < 500 && status !== 429 && status !== 408;
+      if (isNonRetryableClientErr) {
+        throw err;
+      }
+      await sleepAbortable(250, signal);
+      if (signal.aborted) {
+        throw err;
+      }
+      return await fetchFreeTtsChunkMp3(chunk, lang, signal);
+    }
   };
 
   const handleFreeTtsRequest: express.RequestHandler = async (req, res) => {
+    const requestAbortController = new AbortController();
+    const onReqClose = () => {
+      if (!req.complete || req.aborted || req.socket?.destroyed) {
+        requestAbortController.abort();
+      }
+    };
+    const onResClose = () => {
+      if (!res.writableEnded) {
+        requestAbortController.abort();
+      }
+    };
+    req.on('close', onReqClose);
+    res.on('close', onResClose);
+
     try {
       const rawText =
         req.method === 'GET'
@@ -1592,9 +1758,27 @@ async function startServer() {
         return;
       }
 
-      const rawBuffers = await Promise.all(
-        chunks.map((chunk) => fetchFreeTtsChunkMp3(chunk, lang))
+      const rawBuffers: Buffer[] = new Array<Buffer>(chunks.length);
+      let nextIdx = 0;
+      const workerCount = Math.min(FREE_TTS_CONCURRENCY, chunks.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (!requestAbortController.signal.aborted) {
+            const idx = nextIdx++;
+            if (idx >= chunks.length) break;
+            rawBuffers[idx] = await fetchFreeTtsChunkWithRetry(
+              chunks[idx],
+              lang,
+              requestAbortController.signal
+            );
+          }
+        })
       );
+
+      if (requestAbortController.signal.aborted || res.writableEnded) {
+        return;
+      }
+
       const buffers = rawBuffers.map((buf, idx) =>
         idx === 0 ? buf : stripLeadingId3v2(buf)
       );
@@ -1602,9 +1786,15 @@ async function startServer() {
       const mergedMp3 = Buffer.concat(buffers);
       res.setHeader('Content-Type', 'audio/mpeg');
       res.setHeader('Content-Length', String(mergedMp3.length));
-      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader(
+        'Cache-Control',
+        CONFIGURED_ACCESS_PIN ? 'private, max-age=3600' : 'public, max-age=3600'
+      );
       res.status(200).send(mergedMp3);
     } catch (err: unknown) {
+      if (requestAbortController.signal.aborted || res.writableEnded) {
+        return;
+      }
       console.error('Free TTS API error:', err);
       const status =
         err instanceof Error && /HTTP\s+429/i.test(err.message)
@@ -1616,6 +1806,9 @@ async function startServer() {
             ? 'Ücretsiz seslendirme servisi geçici hız sınırına ulaştı. Lütfen kısa bir süre bekleyin.'
             : 'Ücretsiz bulut seslendirme verisi alınamadı.',
       });
+    } finally {
+      req.off('close', onReqClose);
+      res.off('close', onResClose);
     }
   };
 
@@ -1752,44 +1945,6 @@ async function startServer() {
 
   const VALID_SCRAPE_JOB_ID_RE = /^sjob_[a-f0-9]{16,64}$/i;
 
-  app.post(
-    '/api/scraper/jobs',
-    scraperJobCreateRateLimiter,
-    requireOptionalAccessPin,
-    express.json({ limit: '2mb' }),
-    async (req, res) => {
-      try {
-        const bookTitle =
-          typeof req.body?.bookTitle === 'string' ? req.body.bookTitle.trim() : 'Web Romanı';
-        const initialUsedRelay = Boolean(req.body?.initialUsedRelay);
-        const rawTargets = Array.isArray(req.body?.targets) ? req.body.targets : [];
-
-        const job = await createServerScrapeJob({
-          bookTitle,
-          initialUsedRelay,
-          targets: rawTargets
-        });
-
-        res.status(201).json({
-          serverJobId: job.id,
-          jobId: job.id,
-          host: job.host,
-          status: job.status,
-          total: job.targets.length
-        });
-      } catch (err: unknown) {
-        console.error('Create scrape job error:', err);
-        const status = err instanceof ScraperError ? err.statusCode : 400;
-        const message = getSafePublicErrorMessage(
-          status,
-          'İndirme işi sunucu kuyruğuna eklenemedi.',
-          err
-        );
-        res.status(status).json({ error: message });
-      }
-    }
-  );
-
   app.get(
     '/api/scraper/jobs/:jobId',
     scraperJobPollRateLimiter,
@@ -1908,8 +2063,18 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        setHeaders(res, filePath) {
+          const base = path.basename(filePath);
+          if (base === 'sw.js' || base === 'index.html') {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

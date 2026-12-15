@@ -19,7 +19,7 @@ import {
   Volume2,
   X
 } from 'lucide-react';
-import { FenrirTTS } from '../services/tts';
+import { FenrirTTS, isPersistentAudioVoiceId } from '../services/tts';
 import {
   GlobalTts,
   getGlobalTtsSnapshot,
@@ -218,6 +218,7 @@ export function ReaderScreen({
   const initializedRef = useRef(false);
   const unmountedRef = useRef(false);
   const warnedBrowserBgRef = useRef(false);
+  const loadChapterTokenRef = useRef(0);
 
   useEffect(() => {
     currentChapterIndexRef.current = currentChapterIndex;
@@ -532,6 +533,8 @@ export function ReaderScreen({
       const list = chaptersListRef.current;
       if (chapterIndex < 0 || chapterIndex >= list.length) return;
 
+      const loadToken = ++loadChapterTokenRef.current;
+
       if (shortChapterTimerRef.current) {
         window.clearTimeout(shortChapterTimerRef.current);
         shortChapterTimerRef.current = null;
@@ -551,10 +554,12 @@ export function ReaderScreen({
         } catch {
           // Retry transient busy IndexedDB error
         }
+        if (loadToken !== loadChapterTokenRef.current || unmountedRef.current) return;
         if (attempt < 3) {
           await new Promise((resolve) => window.setTimeout(resolve, 120 * (attempt + 1)));
         }
       }
+      if (loadToken !== loadChapterTokenRef.current || unmountedRef.current) return;
       if (!chapterData) {
         onShowToast('Bölüm içeriği yüklenemedi.', true);
         return;
@@ -587,7 +592,7 @@ export function ReaderScreen({
         }
       }
 
-      if (unmountedRef.current) {
+      if (unmountedRef.current || loadToken !== loadChapterTokenRef.current) {
         createdBlobUrls.forEach((url) => URL.revokeObjectURL(url));
         return;
       }
@@ -854,6 +859,8 @@ export function ReaderScreen({
 
   // Scroll listener + instant save on visibilitychange (hidden), pagehide, beforeunload
   useEffect(() => {
+    let scrollRafId: number | null = null;
+
     const flushImmediateSave = () => {
       if (scrollSaveTimerRef.current) {
         window.clearTimeout(scrollSaveTimerRef.current);
@@ -865,11 +872,19 @@ export function ReaderScreen({
     const onScroll = () => {
       if (isRestoringScrollRef.current || !isProgressLoadedRef.current) return;
 
-      const ratio = getCurrentScrollRatio();
-      setScrollRatioState(ratio);
-      FenrirDB.touchBookActivity(book.id, { throttleMs: 4000 });
-      if (ratio >= 0.72) {
-        void markChapterAsRead(currentChapterIndexRef.current, true);
+      if (scrollRafId === null) {
+        scrollRafId = window.requestAnimationFrame(() => {
+          scrollRafId = null;
+          if (isRestoringScrollRef.current || !isProgressLoadedRef.current || unmountedRef.current) {
+            return;
+          }
+          const ratio = getCurrentScrollRatio();
+          setScrollRatioState(ratio);
+          FenrirDB.touchBookActivity(book.id, { throttleMs: 4000 });
+          if (ratio >= 0.72) {
+            void markChapterAsRead(currentChapterIndexRef.current, true);
+          }
+        });
       }
 
       if (scrollSaveTimerRef.current) window.clearTimeout(scrollSaveTimerRef.current);
@@ -885,7 +900,7 @@ export function ReaderScreen({
         const snap = GlobalTts.getSnapshot();
         if (
           snap.session?.status === 'playing' &&
-          !snap.voiceURI.startsWith('ai:') &&
+          !isPersistentAudioVoiceId(snap.voiceURI) &&
           !warnedBrowserBgRef.current
         ) {
           warnedBrowserBgRef.current = true;
@@ -915,6 +930,7 @@ export function ReaderScreen({
       window.removeEventListener('pagehide', flushImmediateSave);
       window.removeEventListener('beforeunload', flushImmediateSave);
       document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (scrollRafId !== null) window.cancelAnimationFrame(scrollRafId);
       if (scrollSaveTimerRef.current) window.clearTimeout(scrollSaveTimerRef.current);
       if (shortChapterTimerRef.current) window.clearTimeout(shortChapterTimerRef.current);
       if (longPressTimerRef.current) window.clearTimeout(longPressTimerRef.current);
@@ -979,7 +995,8 @@ export function ReaderScreen({
     FenrirDB.touchBookActivity(book.id);
     void saveCurrentProgress(0, 0, {
       chapterIndexOverride: prevIdx,
-      chapterTitleOverride: chaptersListRef.current[prevIdx]?.title || `Bölüm ${prevIdx + 1}`
+      chapterTitleOverride: chaptersListRef.current[prevIdx]?.title || `Bölüm ${prevIdx + 1}`,
+      explicitReset: prevIdx === 0
     });
     await loadChapter(prevIdx, 0, 0, keepPlaying, false, true, false);
   }, [book.id, currentChapterIndex, loadChapter, saveCurrentProgress]);
@@ -1216,15 +1233,7 @@ export function ReaderScreen({
     };
   }, [chapterWordStats, isCurrentChapterBoundToTts, scrollRatioState, ttsActiveIdx, ttsRate, ttsVoiceURI]);
 
-  const renderedChapterHtml = useMemo(
-    () =>
-      sanitizeChapterHtml(chapterHtml, {
-        allowInternalImageRefs: false,
-        allowLocalBlobUrls: true,
-        allowedBlobUrls: new Set(chapterBlobUrls)
-      }),
-    [chapterBlobUrls, chapterHtml]
-  );
+  const renderedChapterHtml = chapterHtml;
 
   const currentChapterHighlightCount = useMemo(
     () => highlights.filter((hl) => hl.chapterIndex === currentChapterIndex).length,
@@ -1878,7 +1887,8 @@ export function ReaderScreen({
           FenrirDB.touchBookActivity(book.id);
           void saveCurrentProgress(0, 0, {
             chapterIndexOverride: idx,
-            chapterTitleOverride: chaptersListRef.current[idx]?.title || `Bölüm ${idx + 1}`
+            chapterTitleOverride: chaptersListRef.current[idx]?.title || `Bölüm ${idx + 1}`,
+            explicitReset: idx === 0
           });
           void loadChapter(idx, 0, 0, keepPlaying, false, true, false);
         }}

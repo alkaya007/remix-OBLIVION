@@ -137,13 +137,24 @@ function primeWakeAudioContext(): void {
   }
 }
 
-function playSoftWakeCheckChime(): void {
+function suspendWakeAudioContext(): void {
+  try {
+    if (sharedWakeAudioCtx && sharedWakeAudioCtx.state === 'running') {
+      void sharedWakeAudioCtx.suspend().catch(() => {});
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+async function playSoftWakeCheckChime(): Promise<void> {
   try {
     const ctx = getOrCreateWakeAudioContext();
     if (!ctx) return;
     if (ctx.state === 'suspended') {
-      void ctx.resume().catch(() => {});
+      await ctx.resume();
     }
+    if (ctx.state !== 'running') return;
 
     const startOffsetBase = 0.02;
     const now = ctx.currentTime + startOffsetBase;
@@ -171,13 +182,14 @@ function playSoftWakeCheckChime(): void {
   }
 }
 
-function playSoftWakeConfirmChime(): void {
+async function playSoftWakeConfirmChime(): Promise<void> {
   try {
     const ctx = getOrCreateWakeAudioContext();
     if (!ctx) return;
     if (ctx.state === 'suspended') {
-      void ctx.resume().catch(() => {});
+      await ctx.resume();
     }
+    if (ctx.state !== 'running') return;
 
     const now = ctx.currentTime + 0.01;
     const playTone = (freq: number, startOffset: number, duration: number, peakGain: number) => {
@@ -236,11 +248,14 @@ class GlobalTtsController {
   private notificationPanelEnabled = isNotificationPanelEnabled();
   private readonly notificationApiSupported = isNotificationApiSupported();
 
+  private static readonly PROGRESS_SYNC_THROTTLE_MS = 2500;
   private listeners = new Set<() => void>();
   private chapterAdvanceListeners = new Set<ChapterAdvanceListener>();
   private uiHooks: GlobalTtsUiHooks = {};
   private initialized = false;
   private chapterLoadCounter = 0;
+  private lastIdbSaveAt = 0;
+  private lastNotificationSyncAt = 0;
   private cachedSnapshot: GlobalTtsSnapshot;
 
   constructor() {
@@ -276,9 +291,9 @@ class GlobalTtsController {
     };
   }
 
-  private emit(): void {
+  private emit(options?: { throttleNotification?: boolean }): void {
     this.cachedSnapshot = this.buildSnapshot();
-    this.syncNotification();
+    this.syncNotification(!options?.throttleNotification);
     for (const listener of this.listeners) {
       try {
         listener();
@@ -329,24 +344,28 @@ class GlobalTtsController {
           paragraphIdx
         );
 
-        const activeBookId = this.session.bookId;
-        const totalSentences = this.session.sentences.length;
-        const estimatedScroll =
-          totalSentences > 1
-            ? Number(Math.max(0, Math.min(1, sentenceIdx / (totalSentences - 1))).toFixed(4))
-            : 0;
+        const now = Date.now();
+        if (now - this.lastIdbSaveAt >= GlobalTtsController.PROGRESS_SYNC_THROTTLE_MS) {
+          this.lastIdbSaveAt = now;
+          const activeBookId = this.session.bookId;
+          const totalSentences = this.session.sentences.length;
+          const estimatedScroll =
+            totalSentences > 1
+              ? Number(Math.max(0, Math.min(1, sentenceIdx / (totalSentences - 1))).toFixed(4))
+              : 0;
 
-        void FenrirDB.saveReadingProgress({
-          bookId: activeBookId,
-          chapterIndex: this.session.chapterIndex,
-          chapterId: `${activeBookId}_${this.session.chapterIndex}`,
-          paragraphIndex: paragraphIdx,
-          scrollPercent: estimatedScroll,
-          chapterTitle: this.session.chapterTitle,
-          totalChapters: this.session.totalChapters
-        }).catch(() => {});
+          void FenrirDB.saveReadingProgress({
+            bookId: activeBookId,
+            chapterIndex: this.session.chapterIndex,
+            chapterId: `${activeBookId}_${this.session.chapterIndex}`,
+            paragraphIndex: paragraphIdx,
+            scrollPercent: estimatedScroll,
+            chapterTitle: this.session.chapterTitle,
+            totalChapters: this.session.totalChapters
+          }).catch(() => {});
+        }
 
-        this.emit();
+        this.emit({ throttleNotification: true });
       },
       onChapterEnd: () => {
         void this.handleEngineChapterEnd();
@@ -386,10 +405,6 @@ class GlobalTtsController {
         }
         this.pause();
       },
-      onExternalAudioPause: () => {
-        FenrirTTS.handleExternalAudioInterruption();
-      },
-      shouldSuppressExternalPause: () => FenrirTTS.isPlaybackProtectedFromPause(),
       onStop: () => {
         this.stop();
       },
@@ -509,7 +524,7 @@ class GlobalTtsController {
     };
   }
 
-  private syncNotification(): void {
+  private syncNotification(force = true): void {
     if (!this.notificationApiSupported) return;
     if (!this.notificationPanelEnabled || !this.session) {
       void closeNotificationPanel();
@@ -519,6 +534,17 @@ class GlobalTtsController {
       void closeNotificationPanel();
       return;
     }
+
+    const now = Date.now();
+    if (
+      !force &&
+      !this.wakeCheckActive &&
+      this.session.status === 'playing' &&
+      now - this.lastNotificationSyncAt < GlobalTtsController.PROGRESS_SYNC_THROTTLE_MS
+    ) {
+      return;
+    }
+    this.lastNotificationSyncAt = now;
 
     void syncNotificationPanel({
       bookTitle: this.session.bookTitle,
@@ -558,6 +584,7 @@ class GlobalTtsController {
     const scrollPercent =
       typeof scrollOverride === 'number' ? scrollOverride : fallbackScroll;
 
+    this.lastIdbSaveAt = Date.now();
     saveTtsChapterProgress(
       activeBookId,
       this.session.chapterIndex,
@@ -766,16 +793,23 @@ class GlobalTtsController {
 
     const nextChapterTitle =
       chapterData.title || chapterMeta.title || `Bölüm ${targetChapterIndex + 1}`;
-    saveTtsChapterProgress(bookId, targetChapterIndex, 0, firstParagraphIdx);
-    void FenrirDB.saveReadingProgress({
-      bookId,
-      chapterIndex: targetChapterIndex,
-      chapterId: `${bookId}_${targetChapterIndex}`,
-      paragraphIndex: firstParagraphIdx,
-      scrollPercent: 0,
-      chapterTitle: nextChapterTitle,
-      totalChapters: this.session.totalChapters
-    })
+    const isExplicitFirstChapterReset = targetChapterIndex === 0;
+    this.lastIdbSaveAt = Date.now();
+    saveTtsChapterProgress(bookId, targetChapterIndex, 0, firstParagraphIdx, {
+      explicitReset: isExplicitFirstChapterReset
+    });
+    void FenrirDB.saveReadingProgress(
+      {
+        bookId,
+        chapterIndex: targetChapterIndex,
+        chapterId: `${bookId}_${targetChapterIndex}`,
+        paragraphIndex: firstParagraphIdx,
+        scrollPercent: 0,
+        chapterTitle: nextChapterTitle,
+        totalChapters: this.session.totalChapters
+      },
+      { explicitReset: isExplicitFirstChapterReset }
+    )
       .then(() => {
         this.uiHooks.onBookProgressUpdated?.(bookId);
       })
@@ -898,14 +932,13 @@ class GlobalTtsController {
 
     if (this.chapterEndChimeEnabled) {
       // Play soft two-tone Web Audio chime while the silent bridge still holds Android audio focus active
-      playSoftWakeCheckChime();
+      void playSoftWakeCheckChime();
     }
 
     const finalizePausedWakeState = () => {
       if (!this.wakeCheckActive) return;
       FenrirTTS.pause();
-      FenrirMediaSession.endChapterTransition(false);
-      // Put MediaSession into 'paused' state so lock-screen Play/Next/Prev & headset actions confirm continuation
+      // Transition MediaSession directly to 'paused' without passing through 'none' so lock-screen controls stay mounted
       FenrirMediaSession.setPlaybackState('paused');
     };
 
@@ -975,7 +1008,7 @@ class GlobalTtsController {
     const nextIdx = this.wakeCheckNextChapterIndex;
     this.clearWakeCheckState();
     primeWakeAudioContext();
-    playSoftWakeConfirmChime();
+    void playSoftWakeConfirmChime();
     FenrirTTS.primePlayback();
     FenrirMediaSession.beginChapterTransition();
     this.uiHooks.onShowToast?.('Devam ediliyor, sonraki bölüme geçildi.');
@@ -989,6 +1022,7 @@ class GlobalTtsController {
     this.clearWakeCheckState();
     this.persistCurrentSessionProgress(1);
     FenrirTTS.stop();
+    suspendWakeAudioContext();
     if (this.session) {
       this.session = { ...this.session, status: 'stopped' };
       this.updateMediaSessionMetadata(this.session);
@@ -1002,6 +1036,7 @@ class GlobalTtsController {
     this.clearWakeCheckState();
     this.persistCurrentSessionProgress(1);
     FenrirTTS.stop();
+    suspendWakeAudioContext();
     if (this.session) {
       this.session = { ...this.session, status: 'stopped' };
       this.updateMediaSessionMetadata(this.session);
@@ -1076,6 +1111,7 @@ class GlobalTtsController {
     this.persistCurrentSessionProgress();
     FenrirTTS.cancelPreview();
     FenrirTTS.stop();
+    suspendWakeAudioContext();
     if (this.session) {
       this.session = { ...this.session, status: 'stopped' };
     }
@@ -1209,11 +1245,10 @@ class GlobalTtsController {
     if (this.session && this.session.bookId !== params.book.id && this.session.status !== 'stopped') {
       return;
     }
-    // Never reset an actively playing/paused chapter of the same book if already synced
+    // Never overwrite an active/paused/wake-check session of the same book when browsing another chapter
     if (
       this.session &&
       this.session.bookId === params.book.id &&
-      this.session.chapterIndex === params.chapterIndex &&
       (this.session.status === 'playing' || this.session.status === 'paused' || this.wakeCheckActive)
     ) {
       return;

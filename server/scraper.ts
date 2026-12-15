@@ -240,9 +240,21 @@ async function assertAndResolveSafeExternalUrl(rawUrl: string): Promise<Resolved
     };
   }
 
-  const records = await dns.lookup(hostname, { all: true });
+  let records: Array<{ address: string; family: number }>;
+  try {
+    records = await dns.lookup(hostname, { all: true });
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code || '').toUpperCase()
+        : '';
+    if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
+      throw new ScraperError('Alan adı çözümlenemedi (DNS bulunamadı).', 404, false);
+    }
+    throw new ScraperError('Alan adı çözümlenemedi.', 502, false);
+  }
   if (!records || records.length === 0) {
-    throw new ScraperError('Alan adı çözümlenemedi.', 400);
+    throw new ScraperError('Alan adı çözümlenemedi.', 404, false);
   }
   for (const record of records) {
     if (isPrivateOrReservedIp(record.address)) {
@@ -381,28 +393,36 @@ function pinnedHttpGet(
         .trim()
         .toLowerCase();
       let stream: NodeJS.ReadableStream = res;
+      let decompressStream: zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress | null = null;
 
       if (encoding === 'gzip' || encoding === 'x-gzip') {
-        const gunzip = zlib.createGunzip();
-        res.on('error', (err) => gunzip.destroy(err));
-        stream = res.pipe(gunzip);
+        decompressStream = zlib.createGunzip();
+        res.on('error', (err) => decompressStream?.destroy(err));
+        stream = res.pipe(decompressStream);
       } else if (encoding === 'deflate') {
-        const inflate = zlib.createInflate();
-        res.on('error', (err) => inflate.destroy(err));
-        stream = res.pipe(inflate);
+        decompressStream = zlib.createInflate();
+        res.on('error', (err) => decompressStream?.destroy(err));
+        stream = res.pipe(decompressStream);
       } else if (encoding === 'br') {
-        const brotli = zlib.createBrotliDecompress();
-        res.on('error', (err) => brotli.destroy(err));
-        stream = res.pipe(brotli);
+        decompressStream = zlib.createBrotliDecompress();
+        res.on('error', (err) => decompressStream?.destroy(err));
+        stream = res.pipe(decompressStream);
       }
 
       const chunks: Buffer[] = [];
       let total = 0;
 
       stream.on('data', (chunk: Buffer | Uint8Array | string) => {
+        if (settled) return;
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         total += buf.byteLength;
         if (total > maxBytes) {
+          chunks.length = 0;
+          if (decompressStream) {
+            res.unpipe(decompressStream);
+            decompressStream.destroy();
+          }
+          res.destroy();
           req.destroy();
           finishError(new ScraperError('Sayfa boyutu izin verilen sınırı aşıyor.', 413));
           return;
@@ -411,14 +431,21 @@ function pinnedHttpGet(
       });
 
       stream.on('end', () => {
+        if (settled) {
+          chunks.length = 0;
+          return;
+        }
+        const buffer = Buffer.concat(chunks);
+        chunks.length = 0;
         finishSuccess({
           status,
           headers: res.headers,
-          buffer: Buffer.concat(chunks)
+          buffer
         });
       });
 
       stream.on('error', (err) => {
+        chunks.length = 0;
         finishError(err);
       });
     });
@@ -490,6 +517,30 @@ async function safeFetchDirect(
     } catch (err) {
       if (err instanceof ScraperError && err.statusCode !== 504) {
         throw err;
+      }
+      const errCode =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+      const causeCode =
+        typeof err === 'object' &&
+        err !== null &&
+        'cause' in err &&
+        typeof (err as { cause?: unknown }).cause === 'object' &&
+        (err as { cause?: unknown }).cause !== null &&
+        'code' in ((err as { cause?: { code?: unknown } }).cause || {})
+          ? String((err as { cause?: { code?: unknown } }).cause?.code || '')
+          : '';
+      const netCode = (errCode || causeCode).toUpperCase();
+
+      if (netCode === 'ENOTFOUND' || netCode === 'EAI_AGAIN') {
+        throw new ScraperError('Hedef site adresi bulunamadı (DNS çözümlenemedi).', 404, false);
+      }
+      if (netCode === 'ECONNREFUSED') {
+        throw new ScraperError('Hedef sunucu bağlantıyı reddetti (ECONNREFUSED).', 502, false);
+      }
+      if (netCode === 'ECONNRESET') {
+        throw new ScraperError('Hedef sunucu ile bağlantı kesildi (ECONNRESET).', 502, false);
       }
       return {
         finalUrl: validUrl.toString(),
@@ -2064,6 +2115,12 @@ const NEXT_CONTENT_KEY_SCORE: Record<string, number> = {
   contenttext: 5
 };
 
+function countWords(plainText: string): number {
+  const cleaned = cleanText(plainText);
+  if (!cleaned) return 0;
+  return cleaned.split(/\s+/).length;
+}
+
 function convertHtmlOrPlainStringToSafeBlocks(rawValue: string): {
   blocks: string[];
   wordCount: number;
@@ -2072,6 +2129,8 @@ function convertHtmlOrPlainStringToSafeBlocks(rawValue: string): {
   if (!trimmed) return { blocks: [], wordCount: 0 };
 
   const blocks: string[] = [];
+  let wordCount = 0;
+
   if (/<(?:p|div|br|h[1-4]|blockquote)\b/i.test(trimmed)) {
     const frag = cheerio.load(`<div id="__obl_frag">${trimmed}</div>`);
     frag('script, style, noscript, iframe, nav, footer, aside').remove();
@@ -2095,6 +2154,7 @@ function convertHtmlOrPlainStringToSafeBlocks(rawValue: string): {
         else if (tag === 'h3' || tag === 'h4') blocks.push(`<h3>${safeInner}</h3>`);
         else if (tag === 'blockquote') blocks.push(`<blockquote><p>${safeInner}</p></blockquote>`);
         else blocks.push(`<p>${safeInner}</p>`);
+        wordCount += countWords(plain);
       });
     }
     if (blocks.length === 0) {
@@ -2106,7 +2166,10 @@ function convertHtmlOrPlainStringToSafeBlocks(rawValue: string): {
         .split(/\n+/)
         .map((line) => cleanText(line))
         .filter((line) => line.length > 0 && !NAV_LINE_NOISE.test(line))
-        .forEach((line) => blocks.push(`<p>${escapeHtml(line)}</p>`));
+        .forEach((line) => {
+          blocks.push(`<p>${escapeHtml(line)}</p>`);
+          wordCount += countWords(line);
+        });
     }
   } else {
     const splitRegex = /\r?\n\s*\r?\n/.test(trimmed) ? /\r?\n\s*\r?\n/ : /\r?\n+/;
@@ -2114,13 +2177,12 @@ function convertHtmlOrPlainStringToSafeBlocks(rawValue: string): {
       .split(splitRegex)
       .map((line) => cleanText(line))
       .filter((line) => line.length > 0 && !NAV_LINE_NOISE.test(line))
-      .forEach((line) => blocks.push(`<p>${escapeHtml(line)}</p>`));
+      .forEach((line) => {
+        blocks.push(`<p>${escapeHtml(line)}</p>`);
+        wordCount += countWords(line);
+      });
   }
 
-  const plainJoined = cleanText(
-    cheerio.load(`<div>${blocks.join(' ')}</div>`)('div').text()
-  );
-  const wordCount = plainJoined.split(/\s+/).filter(Boolean).length;
   return { blocks, wordCount };
 }
 
@@ -2375,6 +2437,7 @@ function extractChapterFromHtml(finalUrl: string, html: string): ExtractedChapte
 
   const bestContainer = $(bestNode);
   const blocks: string[] = [];
+  let wordCount = 0;
   const blockNodes = bestContainer.find('p, h1, h2, h3, h4, blockquote, li, hr');
 
   if (blockNodes.length > 0) {
@@ -2410,6 +2473,7 @@ function extractChapterFromHtml(finalUrl: string, html: string): ExtractedChapte
       } else {
         blocks.push(`<p>${safeInner}</p>`);
       }
+      wordCount += countWords(plain);
     });
   }
 
@@ -2425,16 +2489,12 @@ function extractChapterFromHtml(finalUrl: string, html: string): ExtractedChapte
       .filter((line) => line.length > 0 && !NAV_LINE_NOISE.test(line))
       .forEach((line) => {
         blocks.push(`<p>${escapeHtml(line)}</p>`);
+        wordCount += countWords(line);
       });
   }
 
   let finalTitle = title;
   let finalBlocks = blocks;
-  let wordCount = cleanText(
-    cheerio.load(`<div>${blocks.join(' ')}</div>`)('div').text()
-  )
-    .split(/\s+/)
-    .filter(Boolean).length;
 
   // Next.js (__NEXT_DATA__) fallback when standard selectors miss or contain only SPA shell text
   if (nextDataRaw && (bestScore < 120 || wordCount < 35)) {

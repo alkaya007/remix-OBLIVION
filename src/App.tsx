@@ -298,10 +298,17 @@ export default function App() {
 
   useEffect(() => {
     const unsubChapters = subscribeBackgroundChapters((event) => {
-      void loadLibrary();
+      if (event.created) {
+        void loadLibrary();
+      }
 
       void FenrirDB.getBook(event.bookId).then((freshBook) => {
         if (!freshBook) return;
+        setBooks((prev) =>
+          prev.some((b) => b.id === event.bookId)
+            ? prev.map((b) => (b.id === event.bookId ? freshBook : b))
+            : [freshBook, ...prev]
+        );
         setDetailBook((prev) => (prev && prev.id === event.bookId ? freshBook : prev));
       });
 
@@ -325,6 +332,14 @@ export default function App() {
       void loadLibrary();
       if (job.status === 'error') {
         showToast(job.errorMessage || 'İndirme sırasında hata oluştu.', true);
+      } else if (job.status === 'paused') {
+        showToast(
+          job.errorMessage ||
+            (job.blockedByCloudflare
+              ? 'Cloudflare (403/503) koruması algılandı. İndirme duraklatıldı; Tarayıcı Yer İmi (Bookmarklet) ile devam edebilirsiniz.'
+              : `"${job.bookTitle}" indirmesi duraklatıldı.`),
+          true
+        );
       } else if (job.status === 'stopped') {
         if (job.savedCount > 0) {
           showToast(
@@ -380,12 +395,20 @@ export default function App() {
       } else if (event.epubBlockedReason) {
         showToast(event.epubBlockedReason, true);
       }
-      void loadLibrary();
       void Promise.all([
         FenrirDB.getBook(event.bookId),
         FenrirDB.getBookChaptersList(event.bookId)
       ]).then(([freshBook, freshChapters]) => {
         if (!freshBook) return;
+        if (freshBook.translationState?.status === 'completed') {
+          void loadLibrary();
+        } else {
+          setBooks((prev) =>
+            prev.some((b) => b.id === event.bookId)
+              ? prev.map((b) => (b.id === event.bookId ? freshBook : b))
+              : prev
+          );
+        }
         setDetailBook((prev) => (prev && prev.id === event.bookId ? freshBook : prev));
         setReaderData((prev) =>
           prev && prev.book.id === event.bookId
@@ -905,7 +928,11 @@ export default function App() {
   );
 
   const handleOpenReader = useCallback(
-    async (bookId: string, initialTarget: ReaderJumpTarget | null = null) => {
+    async (
+      bookId: string,
+      initialTarget: ReaderJumpTarget | null = null,
+      options?: { forceReload?: boolean }
+    ) => {
       setLoadingMessage('Kitap açılıyor...');
       try {
         let book: Book | undefined;
@@ -940,7 +967,7 @@ export default function App() {
           throw new Error('Kitap verisi bulunamadı.');
         }
 
-        if (initialTarget) {
+        if (initialTarget || options?.forceReload) {
           setReaderRevision((prev) => prev + 1);
         }
         setReaderData({ book, chaptersList, initialTarget });
@@ -1027,8 +1054,7 @@ export default function App() {
     setEditorBook(null);
 
     if (returnTo === 'reader' && targetBookId) {
-      await handleOpenReader(targetBookId);
-      setReaderRevision((prev) => prev + 1);
+      await handleOpenReader(targetBookId, null, { forceReload: true });
       return;
     }
 
@@ -1244,7 +1270,6 @@ export default function App() {
       {screen === 'editor' && editorBook && (
         <BookEditorScreen
           book={editorBook}
-          initialTab={editorReturnTo === 'reader' ? 'terms' : 'terms'}
           isDownloadingBook={backgroundJobs.some(
             (j) =>
               j.bookId === editorBook.id &&

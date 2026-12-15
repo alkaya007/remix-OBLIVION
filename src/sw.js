@@ -28,12 +28,24 @@ if (hasIndexPrecache) {
   );
 }
 
+const precachedPathnames = new Set(
+  manifest
+    .map((entry) => {
+      const rawUrl = typeof entry === 'string' ? entry : entry.url;
+      if (!rawUrl) return '';
+      const cleanPath = rawUrl.split('?')[0].replace(/^\.\//, '');
+      return cleanPath.startsWith('/') ? cleanPath : `/${cleanPath}`;
+    })
+    .filter(Boolean)
+);
+
 registerRoute(
   ({ request, url }) =>
     request.mode !== 'navigate' &&
     url.origin === self.location.origin &&
     !url.pathname.startsWith('/api/') &&
-    !url.pathname.startsWith('/@'),
+    !url.pathname.startsWith('/@') &&
+    !precachedPathnames.has(url.pathname),
   new StaleWhileRevalidate({
     cacheName: 'oblivion-app-shell-runtime',
     plugins: [

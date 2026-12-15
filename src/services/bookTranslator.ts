@@ -1,6 +1,10 @@
 import { buildAndDownloadBookEpub } from './backgroundScraper';
 import * as FenrirDB from './db';
-import { getLocalKeyPoolSnapshot, subscribeLocalKeysReady } from './localKeyPool';
+import {
+  getEarliestCooldownWaitMs,
+  getLocalKeyPoolSnapshot,
+  subscribeLocalKeysReady
+} from './localKeyPool';
 import {
   countPlainWordsFromHtml,
   evaluateTranslationQuality
@@ -99,11 +103,23 @@ const MEGA_BATCH_MAX_CHAPTERS = 5;
 const MEGA_BATCH_SINGLE_CHAPTER_HARD_LIMIT = 17000;
 const CHUNK_CHAR_LIMIT = 6500;
 const CHUNK_MAX_PARAGRAPHS = 50;
+const TRANSLATE_REQUEST_TIMEOUT_MS = 75_000;
 
 let currentJob: TranslationJob | null = null;
 let currentAbortController: AbortController | null = null;
 let queuedIds: string[] = [];
 let globalListenersBound = false;
+let rateLimitResumeTimerId: number | null = null;
+let rateLimitResumeBookId: string | null = null;
+const deletedBookIds = new Set<string>();
+
+function clearRateLimitResumeTimer() {
+  if (rateLimitResumeTimerId !== null) {
+    window.clearTimeout(rateLimitResumeTimerId);
+    rateLimitResumeTimerId = null;
+  }
+  rateLimitResumeBookId = null;
+}
 
 const jobListeners = new Set<() => void>();
 const translatedListeners = new Set<(event: BookTranslatedEvent) => void>();
@@ -709,15 +725,41 @@ async function postTranslateJson<T>(
     throw new TranslationApiError('İnternet bağlantısı yok.', 0, 'OFFLINE');
   }
 
+  const reqController = new AbortController();
+  let timedOut = false;
+  const onParentAbort = () => reqController.abort();
+  if (signal.aborted) {
+    reqController.abort();
+  } else {
+    signal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  const timeoutId = window.setTimeout(() => {
+    timedOut = true;
+    reqController.abort();
+  }, TRANSLATE_REQUEST_TIMEOUT_MS);
+
   let res: Response;
+  let data: Record<string, unknown> = {};
   try {
     res = await apiFetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-      signal
+      signal: reqController.signal
     });
+    try {
+      data = (await res.json()) as Record<string, unknown>;
+    } catch {
+      // Non-JSON response
+    }
   } catch (err) {
+    if (timedOut && !signal.aborted) {
+      throw new TranslationApiError(
+        'Çeviri isteği zaman aşımına uğradı (75 sn). İnternet bağlantınızı kontrol edip tekrar deneyin.',
+        408,
+        'TIMEOUT'
+      );
+    }
     if (err instanceof DOMException && err.name === 'AbortError') {
       throw err;
     }
@@ -726,13 +768,9 @@ async function postTranslateJson<T>(
       0,
       'OFFLINE'
     );
-  }
-
-  let data: Record<string, unknown> = {};
-  try {
-    data = (await res.json()) as Record<string, unknown>;
-  } catch {
-    // Non-JSON response
+  } finally {
+    window.clearTimeout(timeoutId);
+    signal.removeEventListener('abort', onParentAbort);
   }
 
   if (!res.ok) {
@@ -753,9 +791,12 @@ async function postTranslateJson<T>(
 }
 
 async function persistBookTranslationState(bookId: string, state: BookTranslationState) {
+  if (deletedBookIds.has(bookId)) return;
   try {
     await FenrirDB.updateBookPartial(bookId, { translationState: state });
-    emitTranslated({ bookId, metadataUpdated: true });
+    if (!deletedBookIds.has(bookId)) {
+      emitTranslated({ bookId, metadataUpdated: true });
+    }
   } catch {
     // Ignore persistence failure for secondary state
   }
@@ -948,6 +989,10 @@ async function runTranslationForBook(
   }
 ): Promise<void> {
   ensureGlobalListeners();
+  clearRateLimitResumeTimer();
+  if (deletedBookIds.has(bookId)) {
+    return;
+  }
 
   let book = await FenrirDB.getBook(bookId);
   if (!book) {
@@ -1076,11 +1121,21 @@ async function runTranslationForBook(
   });
 
   const handlePauseOrFailure = async (reason: TranslationPauseReason, message: string | null) => {
+    if (deletedBookIds.has(bookId)) {
+      clearRateLimitResumeTimer();
+      return;
+    }
+
     const latestProgress = await FenrirDB.getBookTranslationProgress(bookId).catch(() => ({
       total: totalChapters,
       translatedCount: currentJob?.done ?? initialDone,
       pendingIndices: []
     }));
+
+    if (deletedBookIds.has(bookId)) {
+      clearRateLimitResumeTimer();
+      return;
+    }
 
     const pausedState: BookTranslationState = {
       status: 'paused',
@@ -1089,6 +1144,11 @@ async function runTranslationForBook(
       updatedAt: Date.now()
     };
     await persistBookTranslationState(bookId, pausedState);
+
+    if (deletedBookIds.has(bookId)) {
+      clearRateLimitResumeTimer();
+      return;
+    }
 
     setJobState((prev) =>
       prev && prev.bookId === bookId
@@ -1104,6 +1164,29 @@ async function runTranslationForBook(
           }
         : prev
     );
+
+    if (reason === 'rate_limit') {
+      const waitMs = getEarliestCooldownWaitMs();
+      if (typeof waitMs === 'number' && waitMs > 0) {
+        clearRateLimitResumeTimer();
+        const scheduledDelay = Math.min(waitMs + 300, 10 * 60_000);
+        rateLimitResumeBookId = bookId;
+        rateLimitResumeTimerId = window.setTimeout(() => {
+          rateLimitResumeTimerId = null;
+          rateLimitResumeBookId = null;
+          if (
+            !deletedBookIds.has(bookId) &&
+            currentJob?.bookId === bookId &&
+            currentJob.status === 'paused' &&
+            currentJob.pauseReason === 'rate_limit'
+          ) {
+            void resumeBookTranslation(bookId);
+          }
+        }, scheduledDelay);
+      }
+    } else {
+      clearRateLimitResumeTimer();
+    }
   };
 
   try {
@@ -1127,11 +1210,13 @@ async function runTranslationForBook(
 
       let translatedTitle = book.title;
       let translatedNotes = book.notes || '';
-      const allTranslatedTitles: Array<{ index: number; title: string }> = [];
 
       const totalBatches = Math.max(1, Math.ceil(chaptersMeta.length / METADATA_BATCH_SIZE));
 
       for (let batchIdx = 0; batchIdx < totalBatches; batchIdx++) {
+        if (deletedBookIds.has(bookId)) {
+          return;
+        }
         if (controller.signal.aborted) {
           await handlePauseOrFailure(pendingPauseReason || 'manual', pendingPauseMessage);
           return;
@@ -1143,6 +1228,7 @@ async function runTranslationForBook(
         );
 
         const isFirst = batchIdx === 0;
+        const isLastBatch = batchIdx === totalBatches - 1;
         const metaRes = await postTranslateJson<{
           translatedBookTitle: string;
           translatedNotes: string;
@@ -1160,6 +1246,10 @@ async function runTranslationForBook(
           controller.signal
         );
 
+        if (deletedBookIds.has(bookId)) {
+          return;
+        }
+
         if (isFirst) {
           if (metaRes.translatedBookTitle?.trim()) {
             translatedTitle = metaRes.translatedBookTitle.trim();
@@ -1170,11 +1260,41 @@ async function runTranslationForBook(
           translatedNotes = combinedNotes;
         }
 
-        if (Array.isArray(metaRes.translatedChapterTitles)) {
-          allTranslatedTitles.push(...metaRes.translatedChapterTitles);
+        const batchTitles = Array.isArray(metaRes.translatedChapterTitles)
+          ? metaRes.translatedChapterTitles
+          : [];
+
+        const updatedBook = await FenrirDB.saveTranslatedBookMetadata(bookId, {
+          ...(isFirst ? { title: translatedTitle, notes: translatedNotes } : {}),
+          chapterTitles: batchTitles,
+          metadataTranslated: isLastBatch
+        });
+
+        if (deletedBookIds.has(bookId)) {
+          return;
         }
 
-        if (batchIdx < totalBatches - 1) {
+        if (updatedBook) {
+          book = updatedBook;
+          setJobState((prev) =>
+            prev && prev.bookId === bookId
+              ? {
+                  ...prev,
+                  bookTitle: updatedBook.title,
+                  currentChapterTitle: isLastBatch
+                    ? 'Bölümler paketleniyor...'
+                    : `Başlıklar çevriliyor (${Math.min(
+                        chaptersMeta.length,
+                        (batchIdx + 1) * METADATA_BATCH_SIZE
+                      )}/${chaptersMeta.length})...`,
+                  updatedAt: Date.now()
+                }
+              : prev
+          );
+        }
+        emitTranslated({ bookId, metadataUpdated: true });
+
+        if (!isLastBatch) {
           const ok = await abortableDelay(1200, controller.signal);
           if (!ok) {
             await handlePauseOrFailure(pendingPauseReason || 'manual', pendingPauseMessage);
@@ -1182,23 +1302,6 @@ async function runTranslationForBook(
           }
         }
       }
-
-      const updatedBook = await FenrirDB.saveTranslatedBookMetadata(bookId, {
-        title: translatedTitle,
-        notes: translatedNotes,
-        chapterTitles: allTranslatedTitles,
-        metadataTranslated: true
-      });
-
-      if (updatedBook) {
-        book = updatedBook;
-        setJobState((prev) =>
-          prev && prev.bookId === bookId
-            ? { ...prev, bookTitle: updatedBook.title, updatedAt: Date.now() }
-            : prev
-        );
-      }
-      emitTranslated({ bookId, metadataUpdated: true });
 
       const okAfterMeta = await abortableDelay(INTER_REQUEST_DELAY_MS, controller.signal);
       if (!okAfterMeta) {
@@ -1231,6 +1334,7 @@ async function runTranslationForBook(
       finalTitle: string,
       finalHtml: string
     ) => {
+      if (deletedBookIds.has(bookId)) return;
       const qualityReport = evaluateTranslationQuality({
         translatedHtmlOrText: finalHtml,
         originalWordCount: prepared.originalWordCount
@@ -1296,6 +1400,9 @@ async function runTranslationForBook(
     };
 
     while (queue.length > 0) {
+      if (deletedBookIds.has(bookId)) {
+        return;
+      }
       if (controller.signal.aborted) {
         await handlePauseOrFailure(pendingPauseReason || 'manual', pendingPauseMessage);
         return;
@@ -1521,7 +1628,13 @@ async function runTranslationForBook(
     }
 
     // 3. Completed translation pass for this book
+    if (deletedBookIds.has(bookId)) {
+      return;
+    }
     const finalProgress = await FenrirDB.getBookTranslationProgress(bookId);
+    if (deletedBookIds.has(bookId)) {
+      return;
+    }
     await finalizeAndMaybeExportEpub(
       finalProgress.total || latestProgress.total,
       finalProgress.translatedCount
@@ -1534,6 +1647,9 @@ async function runTranslationForBook(
       void runTranslationForBook(nextBookId);
     }
   } catch (err) {
+    if (deletedBookIds.has(bookId)) {
+      return;
+    }
     if (err instanceof DOMException && err.name === 'AbortError') {
       await handlePauseOrFailure(pendingPauseReason || 'manual', pendingPauseMessage);
       return;
@@ -1596,6 +1712,8 @@ export function startBookTranslation(
   options?: { autoDownloadTranslatedEpub?: boolean }
 ): 'started' | 'queued' | 'already_running' {
   ensureGlobalListeners();
+  deletedBookIds.delete(bookId);
+  clearRateLimitResumeTimer();
   const pendingMetaUpdates: Parameters<typeof FenrirDB.updateBookPartial>[1] = {};
   if (styleOverride) {
     pendingMetaUpdates.translationStyle = styleOverride;
@@ -1625,6 +1743,7 @@ export function startBookTranslation(
 }
 
 export function pauseBookTranslation() {
+  clearRateLimitResumeTimer();
   if (currentJob?.status === 'translating') {
     pauseWithReason('manual', 'Çeviri kullanıcı tarafından duraklatıldı.');
   }
@@ -1632,7 +1751,8 @@ export function pauseBookTranslation() {
 
 export function resumeBookTranslation(bookId?: string) {
   const targetId = bookId || currentJob?.bookId;
-  if (!targetId) return;
+  if (!targetId || deletedBookIds.has(targetId)) return;
+  clearRateLimitResumeTimer();
   if (currentJob?.status === 'translating') {
     if (currentJob.bookId !== targetId && !queuedIds.includes(targetId)) {
       queuedIds.push(targetId);
@@ -1645,12 +1765,17 @@ export function resumeBookTranslation(bookId?: string) {
 
 export function dismissTranslationBanner() {
   if (currentJob && currentJob.status !== 'translating') {
+    clearRateLimitResumeTimer();
     currentJob = null;
     emitJobChange();
   }
 }
 
 export function cancelTranslationIfBookMatches(bookId: string) {
+  deletedBookIds.add(bookId);
+  if (rateLimitResumeBookId === bookId || currentJob?.bookId === bookId) {
+    clearRateLimitResumeTimer();
+  }
   queuedIds = queuedIds.filter((id) => id !== bookId);
   if (currentJob?.bookId === bookId) {
     if (currentJob.status === 'translating') {

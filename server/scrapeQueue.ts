@@ -49,6 +49,7 @@ const JOB_TTL_AFTER_FINISH_MS = 2 * 60 * 60_000;
 const JOB_TTL_STALE_MS = 6 * 60 * 60_000;
 
 const jobs = new Map<string, ServerScrapeJob>();
+const jobAbortControllers = new Map<string, AbortController>();
 const pendingQueue: string[] = [];
 const runningByHost = new Map<string, string>(); // host -> jobId
 
@@ -60,21 +61,38 @@ function normalizeHost(rawUrl: string): string {
   }
 }
 
+function abortJob(job: ServerScrapeJob): void {
+  job.aborted = true;
+  const controller = jobAbortControllers.get(job.id);
+  if (controller && !controller.signal.aborted) {
+    controller.abort();
+  }
+}
+
 function sleep(ms: number, job: ServerScrapeJob): Promise<void> {
+  if (job.aborted || ms <= 0) {
+    return Promise.resolve();
+  }
+  const signal = jobAbortControllers.get(job.id)?.signal;
+  if (signal?.aborted) {
+    return Promise.resolve();
+  }
   return new Promise((resolve) => {
-    if (job.aborted) {
-      resolve();
-      return;
-    }
-    const timer = setTimeout(resolve, ms);
-    const check = setInterval(() => {
-      if (job.aborted) {
-        clearTimeout(timer);
-        clearInterval(check);
-        resolve();
+    let settled = false;
+    const cleanup = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
       }
-    }, 150);
-    setTimeout(() => clearInterval(check), ms + 20);
+      resolve();
+    };
+    const onAbort = () => cleanup();
+    const timer = setTimeout(cleanup, ms);
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
   });
 }
 
@@ -147,81 +165,117 @@ async function executeServerJob(job: ServerScrapeJob): Promise<void> {
   let cursor = 0;
   let consecutiveCfBlocks = 0;
   const startedAt = Date.now();
+  let relayLockPromise: Promise<void> = Promise.resolve();
+
+  const acquireRelayTurn = async (): Promise<() => void> => {
+    let release!: () => void;
+    const prev = relayLockPromise;
+    relayLockPromise = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    return release;
+  };
 
   const worker = async () => {
     while (!job.aborted) {
-      const idx = cursor++;
-      if (idx >= job.targets.length) break;
+      while (!job.aborted && job.updates.length >= 80) {
+        await sleep(250, job);
+      }
+      if (job.aborted) break;
 
-      if (job.usedRelay && idx > 0) {
-        await sleep(3100, job);
-        if (job.aborted) break;
+      let releaseRelayLock: (() => void) | null = null;
+      if (job.usedRelay) {
+        releaseRelayLock = await acquireRelayTurn();
+        if (job.aborted) {
+          releaseRelayLock();
+          break;
+        }
+        while (!job.aborted && job.updates.length >= 80) {
+          await sleep(250, job);
+        }
+        if (job.aborted) {
+          releaseRelayLock();
+          break;
+        }
       }
 
-      const target = job.targets[idx];
-      job.currentTitle = target.title || `Bölüm ${target.index + 1}`;
-      job.updatedAt = Date.now();
-
       try {
-        const data = await fetchOneTargetWithRetry(target.url, job);
-        if (job.aborted) break;
+        const idx = cursor++;
+        if (idx >= job.targets.length) break;
 
-        consecutiveCfBlocks = 0;
-        const resolvedTitle = target.isGeneratedPlaceholder
-          ? data.title || target.title || `Bölüm ${target.index + 1}`
-          : target.title || data.title || `Bölüm ${target.index + 1}`;
-
-        job.done += 1;
-        job.savedCount += 1;
-        job.updatedAt = Date.now();
-        job.updates.push({
-          seq: ++job.nextSeq,
-          index: target.index,
-          status: 'saved',
-          title: resolvedTitle,
-          contentHtml: data.contentHtml,
-          sourceUrl: target.url
-        });
-      } catch (err) {
-        if (job.aborted) break;
-        const isCfBlocked =
-          err instanceof ScraperError &&
-          (err.isCloudflareBlocked || err.statusCode === 403);
-        const safeMsg =
-          err instanceof ScraperError
-            ? err.message
-            : 'Bölüm indirilemedi.';
-
-        job.done += 1;
-        job.failedCount += 1;
-        job.updatedAt = Date.now();
-        job.updates.push({
-          seq: ++job.nextSeq,
-          index: target.index,
-          status: 'failed',
-          title: target.title || `Bölüm ${target.index + 1}`,
-          contentHtml: '<p>[Bölüm alınamadı]</p>',
-          sourceUrl: target.url,
-          error: isCfBlocked ? safeMsg : '[Bölüm alınamadı]'
-        });
-
-        if (isCfBlocked) {
-          consecutiveCfBlocks += 1;
-          if (
-            job.savedCount === 0 ||
-            consecutiveCfBlocks >= 2 ||
-            Date.now() - startedAt >= 9000
-          ) {
-            job.blockedByCloudflare = true;
-            job.errorMessage =
-              safeMsg ||
-              'Cloudflare (403/503) engeli algılandı. İndirme duraklatıldı; Tarayıcı Yer İmi (Bookmarklet) ile devam edebilirsiniz.';
-            job.aborted = true;
-            break;
-          }
-        } else {
-          consecutiveCfBlocks = 0;
+        if (job.usedRelay && idx > 0) {
+          await sleep(3100, job);
+          if (job.aborted) break;
         }
+
+        const target = job.targets[idx];
+        job.currentTitle = target.title || `Bölüm ${target.index + 1}`;
+        job.updatedAt = Date.now();
+
+        try {
+          const data = await fetchOneTargetWithRetry(target.url, job);
+          if (job.aborted) break;
+
+          consecutiveCfBlocks = 0;
+          const resolvedTitle = target.isGeneratedPlaceholder
+            ? data.title || target.title || `Bölüm ${target.index + 1}`
+            : target.title || data.title || `Bölüm ${target.index + 1}`;
+
+          job.done += 1;
+          job.savedCount += 1;
+          job.updatedAt = Date.now();
+          job.updates.push({
+            seq: ++job.nextSeq,
+            index: target.index,
+            status: 'saved',
+            title: resolvedTitle,
+            contentHtml: data.contentHtml,
+            sourceUrl: target.url
+          });
+        } catch (err) {
+          if (job.aborted) break;
+          const isCfBlocked =
+            err instanceof ScraperError &&
+            (err.isCloudflareBlocked || err.statusCode === 403);
+          const safeMsg =
+            err instanceof ScraperError
+              ? err.message
+              : 'Bölüm indirilemedi.';
+
+          job.done += 1;
+          job.failedCount += 1;
+          job.updatedAt = Date.now();
+          job.updates.push({
+            seq: ++job.nextSeq,
+            index: target.index,
+            status: 'failed',
+            title: target.title || `Bölüm ${target.index + 1}`,
+            contentHtml: '<p>[Bölüm alınamadı]</p>',
+            sourceUrl: target.url,
+            error: isCfBlocked ? safeMsg : '[Bölüm alınamadı]'
+          });
+
+          if (isCfBlocked) {
+            consecutiveCfBlocks += 1;
+            if (
+              job.savedCount === 0 ||
+              consecutiveCfBlocks >= 2 ||
+              Date.now() - startedAt >= 9000
+            ) {
+              job.blockedByCloudflare = true;
+              job.errorMessage =
+                safeMsg ||
+                'Cloudflare (403/503) engeli algılandı. İndirme duraklatıldı; Tarayıcı Yer İmi (Bookmarklet) ile devam edebilirsiniz.';
+              abortJob(job);
+              break;
+            }
+          } else {
+            consecutiveCfBlocks = 0;
+          }
+        }
+      } finally {
+        releaseRelayLock?.();
       }
     }
   };
@@ -253,6 +307,7 @@ async function executeServerJob(job: ServerScrapeJob): Promise<void> {
   } finally {
     job.finishedAt = Date.now();
     job.updatedAt = job.finishedAt;
+    jobAbortControllers.delete(job.id);
     if (runningByHost.get(job.host) === job.id) {
       runningByHost.delete(job.host);
     }
@@ -336,6 +391,7 @@ export async function createServerScrapeJob(params: {
   };
 
   jobs.set(id, job);
+  jobAbortControllers.set(id, new AbortController());
   pendingQueue.push(id);
   scheduleQueue();
 
@@ -403,11 +459,12 @@ export function acknowledgeServerScrapeJob(jobId: string, upToSeq: number): bool
 export function stopServerScrapeJob(jobId: string): boolean {
   const job = jobs.get(jobId);
   if (!job) return false;
-  job.aborted = true;
+  abortJob(job);
   if (job.status === 'queued') {
     job.status = 'stopped';
     job.finishedAt = Date.now();
     job.updatedAt = job.finishedAt;
+    jobAbortControllers.delete(jobId);
     const idx = pendingQueue.indexOf(jobId);
     if (idx >= 0) pendingQueue.splice(idx, 1);
   }
@@ -416,16 +473,24 @@ export function stopServerScrapeJob(jobId: string): boolean {
 
 setInterval(() => {
   const now = Date.now();
+  let removedAny = false;
   for (const [id, job] of jobs.entries()) {
     const finishedExpired =
       job.finishedAt !== null && now - job.lastPolledAt > JOB_TTL_AFTER_FINISH_MS;
     const staleExpired = now - job.updatedAt > JOB_TTL_STALE_MS;
     if (finishedExpired || staleExpired) {
-      job.aborted = true;
+      abortJob(job);
       jobs.delete(id);
+      jobAbortControllers.delete(id);
       if (runningByHost.get(job.host) === id) {
         runningByHost.delete(job.host);
       }
+      const qIdx = pendingQueue.indexOf(id);
+      if (qIdx >= 0) pendingQueue.splice(qIdx, 1);
+      removedAny = true;
     }
+  }
+  if (removedAny) {
+    scheduleQueue();
   }
 }, 10 * 60_000).unref();
