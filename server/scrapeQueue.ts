@@ -129,15 +129,18 @@ async function fetchOneTargetWithRetry(
         throw err;
       }
       const status = err instanceof ScraperError ? err.statusCode : 500;
-      if ((status === 429 || status === 503) && attempt < 2 && !job.aborted) {
-        job.usedRelay = true;
-        await sleep(5500 * (attempt + 1), job);
+      const shouldRetry =
+        attempt < 2 &&
+        !job.aborted &&
+        (status === 429 || status === 503 || status === 504 || status >= 500 || status === 408);
+      if (shouldRetry) {
+        await sleep(500, job);
         continue;
       }
       throw err;
     }
   }
-  throw new Error('Bölüm içeriği alınamadı.');
+  throw new Error('[Bölüm alınamadı]');
 }
 
 async function executeServerJob(job: ServerScrapeJob): Promise<void> {
@@ -196,7 +199,10 @@ async function executeServerJob(job: ServerScrapeJob): Promise<void> {
           seq: ++job.nextSeq,
           index: target.index,
           status: 'failed',
-          error: safeMsg
+          title: target.title || `Bölüm ${target.index + 1}`,
+          contentHtml: '<p>[Bölüm alınamadı]</p>',
+          sourceUrl: target.url,
+          error: isCfBlocked ? safeMsg : '[Bölüm alınamadı]'
         });
 
         if (isCfBlocked) {
@@ -221,8 +227,8 @@ async function executeServerJob(job: ServerScrapeJob): Promise<void> {
   };
 
   try {
-    // Run 1 worker at a time when polite/relay pacing applies; otherwise 2 gentle workers
-    const workerCount = job.usedRelay ? 1 : Math.min(2, job.targets.length);
+    // Run 1 worker at a time when polite/relay pacing applies; otherwise 3 concurrent workers
+    const workerCount = job.usedRelay ? 1 : Math.min(3, job.targets.length);
     await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
     if (job.blockedByCloudflare) {

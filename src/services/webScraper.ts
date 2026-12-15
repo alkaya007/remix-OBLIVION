@@ -346,7 +346,7 @@ export async function scrapeChaptersWithPacing(
     enqueueBatch(ready);
   };
 
-  const concurrency = usePolitePacing ? 1 : 2;
+  const concurrency = usePolitePacing ? 1 : 3;
 
   const fetchOneChapterWithRetry = async (targetUrl: string) => {
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -368,10 +368,8 @@ export async function scrapeChaptersWithPacing(
         options.onPoliteModeEnabled?.();
       }
 
-      if (res.status === 429 && attempt < 2) {
-        usePolitePacing = true;
-        options.onPoliteModeEnabled?.();
-        await sleepAbortable(5500 * (attempt + 1), options.signal);
+      if ((res.status === 429 || res.status >= 500) && attempt < 2) {
+        await sleepAbortable(500, options.signal);
         continue;
       }
 

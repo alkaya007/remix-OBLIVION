@@ -42,10 +42,10 @@ export class ScraperError extends Error {
   }
 }
 
-const FETCH_TIMEOUT_MS = 5_500;
-const RELAY_TIMEOUT_MS = 10_000;
+const FETCH_TIMEOUT_MS = 12_000;
+const RELAY_TIMEOUT_MS = 12_000;
 const CLOUDFLARE_RELAY_TIMEOUT_MS = 4_500;
-const COVER_TIMEOUT_MS = 3_500;
+const COVER_TIMEOUT_MS = 4_500;
 const MAX_HTML_BYTES = 6 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
 const MAX_REDIRECTS = 4;
@@ -314,12 +314,14 @@ function pinnedHttpGet(
       }
     };
 
+    const abortController = new AbortController();
     const requestOptions: https.RequestOptions = {
       protocol: target.url.protocol,
       hostname: rawHostname,
       port: target.port,
       path: pathWithQuery,
       method: 'GET',
+      signal: abortController.signal,
       headers: {
         ...headers,
         Host: target.url.host
@@ -329,16 +331,31 @@ function pinnedHttpGet(
     };
 
     let settled = false;
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+    const clearTimer = () => {
+      if (timeoutHandle) {
+        clearTimeout(timeoutHandle);
+        timeoutHandle = null;
+      }
+    };
     const finishError = (err: unknown) => {
+      clearTimer();
       if (settled) return;
       settled = true;
       reject(err);
     };
     const finishSuccess = (result: PinnedHttpResponse) => {
+      clearTimer();
       if (settled) return;
       settled = true;
       resolve(result);
     };
+
+    timeoutHandle = setTimeout(() => {
+      const timeoutErr = new ScraperError('Hedef site zaman aşımına uğradı.', 504);
+      abortController.abort(timeoutErr);
+      finishError(timeoutErr);
+    }, timeoutMs);
 
     const req = (isHttps ? https.request : http.request)(requestOptions, (res) => {
       const status = res.statusCode || 500;
@@ -2676,8 +2693,40 @@ async function tryWordPressAndFeedChapter(rawUrl: string): Promise<ExtractedChap
   return null;
 }
 
+async function safeFetchDirectWithRetry(
+  rawUrl: string,
+  maxBytes: number,
+  extraHeaders: Record<string, string> = {},
+  timeoutMs = FETCH_TIMEOUT_MS,
+  maxRetries = 2
+) {
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const res = await safeFetchDirect(rawUrl, maxBytes, extraHeaders, timeoutMs);
+      const isTransientStatus = res.status === 429 || res.status === 504;
+      if (isTransientStatus && !res.isCloudflare && attempt < maxRetries) {
+        await new Promise((r) => setTimeout(r, 500));
+        continue;
+      }
+      return res;
+    } catch (err) {
+      lastErr = err;
+      const status = err instanceof ScraperError ? err.statusCode : 500;
+      const isNonRetryable =
+        err instanceof ScraperError &&
+        (err.isCloudflareBlocked || (status >= 400 && status < 500 && status !== 429 && status !== 408));
+      if (isNonRetryable || attempt >= maxRetries) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new ScraperError('Sayfa alınamadı.', 504);
+}
+
 export async function fetchChapterContent(rawUrl: string): Promise<ExtractedChapterResult> {
-  const direct = await safeFetchDirect(rawUrl, MAX_HTML_BYTES);
+  const direct = await safeFetchDirectWithRetry(rawUrl, MAX_HTML_BYTES, {}, FETCH_TIMEOUT_MS, 2);
 
   if (!direct.isBlocked) {
     const html = direct.buffer.toString('utf-8');

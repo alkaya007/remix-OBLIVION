@@ -1685,6 +1685,39 @@ async function startServer() {
   );
 
   app.post(
+    '/api/scrape',
+    scraperRateLimiter,
+    requireOptionalAccessPin,
+    async (req, res) => {
+      try {
+        const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+        if (!url) {
+          res.status(400).json({ error: 'Lütfen geçerli bir web adresi (URL) girin.' });
+          return;
+        }
+        const mode = typeof req.body?.mode === 'string' ? req.body.mode : 'chapter';
+        const result =
+          mode === 'inspect' ? await inspectNovelUrl(url) : await fetchChapterContent(url);
+        res.json(result);
+      } catch (err: unknown) {
+        console.error('Scrape API error:', err);
+        const status = err instanceof ScraperError ? err.statusCode : 400;
+        const blocked =
+          (err instanceof ScraperError && err.isCloudflareBlocked) ||
+          status === 403 ||
+          status === 429 ||
+          status === 503;
+        const message = getSafePublicErrorMessage(
+          status,
+          'Sayfa içeriği alınırken bir hata oluştu.',
+          err
+        );
+        res.status(status).json({ error: message, blocked });
+      }
+    }
+  );
+
+  app.post(
     '/api/fetch-html',
     scraperRateLimiter,
     requireOptionalAccessPin,

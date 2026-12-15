@@ -104,40 +104,81 @@ function makeStableKeyId(key: string): string {
   return `lk_${(h1 >>> 0).toString(36)}${(h2 >>> 0).toString(36)}`;
 }
 
-function sanitizeCandidateKey(raw: string): string {
+function stripInvisibleCharacters(raw: string): string {
   return raw
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00AD\u00A0]/g, '')
+    .replace(/\r\n?/g, '\n');
+}
+
+function sanitizeCandidateKey(raw: string): string {
+  return stripInvisibleCharacters(raw)
     .trim()
     .replace(/^["'`<\s]+|["'`>,;\s]+$/g, '');
 }
 
 export function isValidGeminiKeyFormat(candidate: string): boolean {
-  return /^[A-Za-z0-9_-]{20,120}$/.test(candidate);
+  const cleaned = sanitizeCandidateKey(candidate);
+  if (!cleaned) return false;
+  if (cleaned.startsWith('AIza')) {
+    return /^AIza[0-9A-Za-z_-]+$/.test(cleaned);
+  }
+  return /^[A-Za-z0-9_-]{20,200}$/.test(cleaned);
 }
 
 export function parseBulkGeminiKeysInput(rawInput: string): {
   validKeys: string[];
   invalidEntries: string[];
 } {
-  const tokens = rawInput
-    .split(/[\r\n,;|\t ]+/)
-    .map(sanitizeCandidateKey)
-    .filter(Boolean);
+  const cleanedInput = stripInvisibleCharacters(rawInput || '').trim();
+  if (!cleanedInput) {
+    return { validKeys: [], invalidEntries: [] };
+  }
 
   const validKeys: string[] = [];
-  const invalidEntries: string[] = [];
   const seen = new Set<string>();
+  const addUnique = (candidate: string) => {
+    const key = sanitizeCandidateKey(candidate);
+    if (!key || seen.has(key)) return;
+    if (key.startsWith('AIza') && /^[A-Za-z0-9_-]+$/.test(key)) {
+      seen.add(key);
+      validKeys.push(key);
+    }
+  };
 
-  for (const token of tokens) {
-    if (seen.has(token)) continue;
-    if (isValidGeminiKeyFormat(token)) {
-      seen.add(token);
-      validKeys.push(token);
-    } else {
-      invalidEntries.push(token.slice(0, 18));
+  // If the entire pasted input starts with "AIza" and has no second "AIza",
+  // strip accidental internal spaces/line breaks so wrapped single keys work regardless of length.
+  const firstAiZaIdx = cleanedInput.indexOf('AIza');
+  const secondAiZaIdx = firstAiZaIdx >= 0 ? cleanedInput.indexOf('AIza', firstAiZaIdx + 4) : -1;
+  if (cleanedInput.startsWith('AIza') && secondAiZaIdx === -1) {
+    const singleJoined = cleanedInput.replace(/[\s,;'"`<>]+/g, '');
+    if (/^AIza[0-9A-Za-z_-]*$/.test(singleJoined) && singleJoined.length > 4) {
+      addUnique(singleJoined);
+      return { validKeys, invalidEntries: [] };
     }
   }
 
-  return { validKeys, invalidEntries };
+  // 1. Primary flexible extractor: capture all AIza... keys (>= 30 suffix chars) even inside mixed text/JSON/env
+  const standardMatches = cleanedInput.match(/AIza[0-9A-Za-z_-]{30,}/g) || [];
+  for (const match of standardMatches) {
+    addUnique(match);
+  }
+
+  // 2. Fallback token extractor: accept any token starting with AIza regardless of length
+  const tokens = cleanedInput
+    .split(/[\s,;'"`<>()[\]{}=:|]+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+  for (const token of tokens) {
+    if (token.startsWith('AIza')) {
+      const m = token.match(/^AIza[0-9A-Za-z_-]+/);
+      if (m) addUnique(m[0]);
+    }
+  }
+
+  return {
+    validKeys,
+    invalidEntries: validKeys.length === 0 ? [cleanedInput.slice(0, 18)] : []
+  };
 }
 
 function loadRecordsFromStorage(): LocalGeminiKeyRecord[] {
@@ -463,6 +504,123 @@ export function importLocalGeminiKeysFromBackup(keys: string[]): number {
   if (!Array.isArray(keys) || keys.length === 0) return 0;
   const res = addLocalGeminiKeys(keys.join('\n'));
   return res.addedCount;
+}
+
+export interface GeminiKeyTestResult {
+  id: string;
+  ok: boolean;
+  status: LocalKeyStatus;
+  label: string;
+  detail?: string;
+}
+
+export async function testLocalGeminiKeyConnection(id: string): Promise<GeminiKeyTestResult> {
+  const records = loadRecordsFromStorage();
+  const rec = records.find((r) => r.id === id);
+  if (!rec) {
+    return {
+      id,
+      ok: false,
+      status: 'invalid',
+      label: 'Geçersiz Anahtar',
+      detail: 'Anahtar havuzda bulunamadı.'
+    };
+  }
+
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), 10_000);
+
+  try {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(
+      rec.key
+    )}`;
+    const res = await fetch(endpoint, {
+      method: 'GET',
+      signal: controller.signal
+    });
+
+    if (res.ok) {
+      rec.invalidReason = undefined;
+      rec.cooldownUntil = 0;
+      rec.dailyResetAt = 0;
+      rec.recent429Count = 0;
+      persistRecords(records);
+      const snap = getLocalKeyPoolSnapshot();
+      emitPoolChange();
+      emitKeysBecameReady(snap.readyCount);
+      return {
+        id: rec.id,
+        ok: true,
+        status: 'active',
+        label: 'Aktif'
+      };
+    }
+
+    let apiErrMessage = '';
+    try {
+      const errBody = (await res.json()) as { error?: { message?: string } };
+      apiErrMessage = errBody?.error?.message || '';
+    } catch {
+      apiErrMessage = '';
+    }
+
+    const now = Date.now();
+    if (res.status === 429) {
+      rec.invalidReason = undefined;
+      rec.cooldownUntil = 0;
+      rec.dailyResetAt = getNextTrtResetAt(now);
+      rec.lastErrorAt = now;
+      rec.recent429Count = (rec.recent429Count || 0) + 1;
+      if (primaryKeyId === rec.id) primaryKeyId = null;
+      persistRecords(records);
+      emitPoolChange();
+      return {
+        id: rec.id,
+        ok: false,
+        status: 'daily_exhausted',
+        label: 'Kota Dolu',
+        detail: apiErrMessage || 'Kota limiti aşıldı (HTTP 429).'
+      };
+    }
+
+    const isInvalidAuth = res.status === 400 || res.status === 401 || res.status === 403;
+    if (isInvalidAuth) {
+      rec.invalidReason = 'Geçersiz Anahtar';
+      rec.cooldownUntil = 0;
+      rec.dailyResetAt = 0;
+      if (primaryKeyId === rec.id) primaryKeyId = null;
+      persistRecords(records);
+      emitPoolChange();
+      return {
+        id: rec.id,
+        ok: false,
+        status: 'invalid',
+        label: 'Geçersiz Anahtar',
+        detail: apiErrMessage || `HTTP ${res.status}`
+      };
+    }
+
+    return {
+      id: rec.id,
+      ok: false,
+      status: resolveKeyStatus(rec, now),
+      label: `Hata (${res.status})`,
+      detail: apiErrMessage || `Google API yanıt kodu: ${res.status}`
+    };
+  } catch (err) {
+    const isTimeout = err instanceof DOMException && err.name === 'AbortError';
+    return {
+      id: rec.id,
+      ok: false,
+      status: resolveKeyStatus(rec),
+      label: isTimeout ? 'Zaman Aşımı' : 'Bağlantı Hatası',
+      detail: isTimeout
+        ? 'Google Gemini API yanıt vermedi.'
+        : 'Ağ bağlantısı kurulamadı.'
+    };
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
 }
 
 /**

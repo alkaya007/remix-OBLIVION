@@ -7,6 +7,7 @@ import {
   Headphones,
   KeyRound,
   Languages,
+  Loader2,
   Moon,
   Play,
   Plus,
@@ -30,6 +31,8 @@ import {
   removeLocalGeminiKey,
   resetLocalGeminiKeyStatuses,
   subscribeLocalKeyPool,
+  testLocalGeminiKeyConnection,
+  type GeminiKeyTestResult,
   type LocalKeyPoolSnapshot
 } from '../services/localKeyPool';
 import {
@@ -262,6 +265,9 @@ export function SettingsModal({
     isError: boolean;
   } | null>(null);
   const [confirmClearKeys, setConfirmClearKeys] = useState(false);
+  const [testingKeyIds, setTestingKeyIds] = useState<Record<string, boolean>>({});
+  const [testingAllKeys, setTestingAllKeys] = useState(false);
+  const [keyTestResults, setKeyTestResults] = useState<Record<string, GeminiKeyTestResult>>({});
 
   const fetchPoolStatus = useCallback(async () => {
     try {
@@ -471,28 +477,58 @@ export function SettingsModal({
 
     if (res.addedCount > 0) {
       setKeysInput('');
-      const notes: string[] = [`${res.addedCount} anahtar eklendi`];
-      if (res.duplicateCount > 0) notes.push(`${res.duplicateCount} tekrar atlandı`);
+      const notes: string[] = [`${res.addedCount} yeni anahtar eklendi`];
+      if (res.duplicateCount > 0) notes.push(`${res.duplicateCount} mükerrer anahtar filtrelendi`);
       if (res.skippedLimitCount > 0) {
         notes.push(`${res.skippedLimitCount} anahtar 15 sınırından dolayı alınmadı`);
       }
-      if (res.invalidCount > 0) notes.push(`${res.invalidCount} geçersiz giriş yoksayıldı`);
       setKeyFeedback({ message: notes.join(' · '), isError: false });
     } else if (res.skippedLimitCount > 0) {
       setKeyFeedback({
         message: `En fazla ${MAX_LOCAL_GEMINI_KEYS} yerel API anahtarı kaydedilebilir.`,
         isError: true
       });
-    } else if (res.duplicateCount > 0 && res.invalidCount === 0) {
+    } else if (res.duplicateCount > 0) {
       setKeyFeedback({
-        message: 'Girilen anahtarların tamamı zaten listede kayıtlı.',
-        isError: true
+        message: 'Girilen anahtarların tamamı zaten havuzda kayıtlı (0 yeni anahtar eklendi).',
+        isError: false
       });
     } else {
       setKeyFeedback({
-        message: 'Geçerli formatta Gemini API anahtarı bulunamadı.',
+        message: 'Metinde "AIza" ile başlayan bir API anahtarı bulunamadı.',
         isError: true
       });
+    }
+  };
+
+  const handleTestSingleKey = async (keyId: string) => {
+    setTestingKeyIds((prev) => ({ ...prev, [keyId]: true }));
+    try {
+      const result = await testLocalGeminiKeyConnection(keyId);
+      setKeyTestResults((prev) => ({ ...prev, [keyId]: result }));
+      setLocalKeyPool(safeGetLocalKeyPoolSnapshot());
+    } finally {
+      setTestingKeyIds((prev) => ({ ...prev, [keyId]: false }));
+    }
+  };
+
+  const handleTestAllKeys = async () => {
+    if (safeLocalKeys.length === 0 || testingAllKeys) return;
+    setTestingAllKeys(true);
+    try {
+      for (const entry of safeLocalKeys) {
+        if (!entry?.id) continue;
+        setTestingKeyIds((prev) => ({ ...prev, [entry.id]: true }));
+        try {
+          const result = await testLocalGeminiKeyConnection(entry.id);
+          setKeyTestResults((prev) => ({ ...prev, [entry.id]: result }));
+        } finally {
+          setTestingKeyIds((prev) => ({ ...prev, [entry.id]: false }));
+        }
+      }
+      setLocalKeyPool(safeGetLocalKeyPoolSnapshot());
+    } finally {
+      setTestingAllKeys(false);
     }
   };
 
@@ -1150,67 +1186,120 @@ export function SettingsModal({
                       </span>
                     </div>
 
-                    <ul className="max-h-52 overflow-y-auto space-y-1.5 pr-0.5">
+                    <ul className="max-h-56 overflow-y-auto space-y-1.5 pr-0.5">
                       {safeLocalKeys.map((entry, idx) => {
                         if (!entry) return null;
+                        const liveTest = entry.id ? keyTestResults[entry.id] : undefined;
+                        const isTesting = Boolean(entry.id && testingKeyIds[entry.id]);
+
                         let statusLabel = 'Aktif';
                         let badgeClass =
                           'bg-emerald-500/15 border-emerald-500/40 text-emerald-300';
 
-                        if (entry.status === 'cooldown') {
+                        if (liveTest) {
+                          statusLabel = liveTest.label;
+                          badgeClass = liveTest.ok
+                            ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300'
+                            : 'bg-red-500/15 border-red-500/45 text-red-300';
+                        } else if (entry.status === 'cooldown') {
                           statusLabel = `Soğumada (${entry.cooldownRemainingSec || 0}s)`;
                           badgeClass = 'bg-amber-500/15 border-amber-500/40 text-amber-300';
                         } else if (entry.status === 'daily_exhausted') {
-                          statusLabel = `Günlük Kota Dolu (429) · ${entry.dailyResetLabel || '11:00 TRT'}`;
+                          statusLabel = `Kota Dolu (429) · ${entry.dailyResetLabel || '11:00 TRT'}`;
                           badgeClass = 'bg-rose-500/15 border-rose-500/40 text-rose-300';
                         } else if (entry.status === 'invalid') {
-                          statusLabel = 'Geçersiz';
+                          statusLabel = 'Geçersiz Anahtar';
                           badgeClass = 'bg-red-500/15 border-red-500/40 text-red-300';
                         }
 
                         return (
                           <li
                             key={entry.id || String(idx)}
-                            className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-[#12101E] border border-[#2A2442]/80 text-xs"
+                            className="px-2.5 py-2 rounded-lg bg-[#12101E] border border-[#2A2442]/80 text-xs space-y-1"
                           >
-                            <div className="min-w-0 flex-1 flex items-center gap-2">
-                              <span className="text-[10px] text-[#64748B] tabular-nums shrink-0">
-                                #{idx + 1}
-                              </span>
-                              <span className="text-[#E2E8F0] font-mono text-[11px] truncate">
-                                {entry.masked || '••••'}
-                              </span>
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="min-w-0 flex-1 flex items-center gap-2">
+                                <span className="text-[10px] text-[#64748B] tabular-nums shrink-0">
+                                  #{idx + 1}
+                                </span>
+                                <span className="text-[#E2E8F0] font-mono text-[11px] truncate">
+                                  {entry.masked || '••••'}
+                                </span>
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <span
+                                  title={liveTest?.detail || entry.invalidReason || statusLabel}
+                                  className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold whitespace-nowrap ${badgeClass}`}
+                                >
+                                  {statusLabel}
+                                </span>
+
+                                <button
+                                  type="button"
+                                  disabled={isTesting || testingAllKeys}
+                                  onClick={() => entry.id && void handleTestSingleKey(entry.id)}
+                                  title="Google Gemini API ile bağlantıyı doğrula"
+                                  className="min-h-[28px] px-2 rounded-lg bg-[#8B5CF6]/15 hover:bg-[#8B5CF6]/25 border border-[#8B5CF6]/40 disabled:opacity-50 text-[10px] font-semibold text-[#C4B5FD] inline-flex items-center gap-1 transition-colors whitespace-nowrap"
+                                >
+                                  {isTesting ? (
+                                    <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                                  ) : (
+                                    <span>Kontrol Et</span>
+                                  )}
+                                </button>
+
+                                <button
+                                  type="button"
+                                  aria-label={`Anahtar #${idx + 1} sil`}
+                                  title="Anahtarı sil"
+                                  onClick={() => {
+                                    if (!entry.id) return;
+                                    removeLocalGeminiKey(entry.id);
+                                    setKeyTestResults((prev) => {
+                                      const next = { ...prev };
+                                      delete next[entry.id];
+                                      return next;
+                                    });
+                                  }}
+                                  className="min-h-[28px] min-w-[28px] rounded-lg bg-[#1A172B] hover:bg-red-500/20 text-[#94A3B8] hover:text-red-300 inline-flex items-center justify-center transition-colors"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                                </button>
+                              </div>
                             </div>
 
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <span
-                                title={entry.invalidReason || statusLabel}
-                                className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold whitespace-nowrap ${badgeClass}`}
-                              >
-                                {statusLabel}
-                              </span>
-
-                              <button
-                                type="button"
-                                aria-label={`Anahtar #${idx + 1} sil`}
-                                title="Anahtarı sil"
-                                onClick={() => entry.id && removeLocalGeminiKey(entry.id)}
-                                className="min-h-[28px] min-w-[28px] rounded-lg bg-[#1A172B] hover:bg-red-500/20 text-[#94A3B8] hover:text-red-300 inline-flex items-center justify-center transition-colors"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                              </button>
-                            </div>
+                            {liveTest && !liveTest.ok && liveTest.detail && (
+                              <div className="text-[10px] text-red-300/90 pl-5 break-words">
+                                {liveTest.detail}
+                              </div>
+                            )}
                           </li>
                         );
                       })}
                     </ul>
 
                     <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={testingAllKeys}
+                        onClick={() => void handleTestAllKeys()}
+                        className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[#8B5CF6]/18 hover:bg-[#8B5CF6]/28 border border-[#8B5CF6]/45 disabled:opacity-50 text-xs font-semibold text-[#E2E8F0] inline-flex items-center justify-center gap-1.5"
+                      >
+                        {testingAllKeys ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-[#C4B5FD]" />
+                        ) : (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-[#C4B5FD]" />
+                        )}
+                        <span>{testingAllKeys ? 'Kontrol Ediliyor...' : 'Kontrol Et'}</span>
+                      </button>
+
                       {hasNonActiveLocalKeys && (
                         <button
                           type="button"
                           onClick={() => {
                             resetLocalGeminiKeyStatuses();
+                            setKeyTestResults({});
                             setKeyFeedback({
                               message: 'Tüm yerel anahtarların kota durumları sıfırlandı.',
                               isError: false
@@ -1237,6 +1326,7 @@ export function SettingsModal({
                           type="button"
                           onClick={() => {
                             clearAllLocalGeminiKeys();
+                            setKeyTestResults({});
                             setConfirmClearKeys(false);
                             setKeyFeedback({
                               message: 'Tüm yerel anahtarlar temizlendi.',

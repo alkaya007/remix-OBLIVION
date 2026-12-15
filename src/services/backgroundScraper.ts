@@ -696,11 +696,67 @@ async function executeServerBackedJob(
   controller: AbortController
 ): Promise<void> {
   const { signal } = controller;
+  const BATCH_PERSIST_SIZE = 5;
+
+  const bufferedChapters: Array<{
+    item: DownloadJobChapterItem;
+    chapterIndex: number;
+    title: string;
+    content: string;
+    sourceUrl?: string | null;
+    isPlaceholder?: boolean;
+  }> = [];
+
+  const flushBufferedChapters = async () => {
+    if (bufferedChapters.length === 0 || deletedBookIds.has(record.bookId)) {
+      bufferedChapters.length = 0;
+      return;
+    }
+
+    const toSave = bufferedChapters.splice(0, bufferedChapters.length);
+    const hasAnyRealChapterAlready = record.chapters.some((c) => c.status === 'saved');
+    const hasRealInBatch = toSave.some((c) => !c.isPlaceholder);
+
+    // Avoid creating an empty book containing only failed placeholders if nothing real succeeded
+    if (!hasAnyRealChapterAlready && !hasRealInBatch) {
+      return;
+    }
+
+    const effectiveList = hasAnyRealChapterAlready || hasRealInBatch
+      ? toSave
+      : toSave.filter((c) => !c.isPlaceholder);
+
+    if (effectiveList.length === 0) return;
+
+    const batchRes = await FenrirDB.upsertScrapedChaptersBatch({
+      bookId: record.bookId,
+      chapters: effectiveList.map((entry) => ({
+        chapterIndex: entry.chapterIndex,
+        title: entry.title,
+        content: entry.content,
+        sourceUrl: entry.sourceUrl
+      })),
+      ensureBook: buildEnsureBookPayload(record)
+    });
+
+    if (batchRes && !deletedBookIds.has(record.bookId)) {
+      emitChaptersSaved({
+        bookId: record.bookId,
+        addedMetas: batchRes.addedMetas,
+        totalChapters: batchRes.totalChapters,
+        created: batchRes.created
+      });
+    }
+  };
 
   try {
     let serverRecreates = 0;
     let transientErrors = 0;
     let blockedByCloudflare = false;
+    let bookInitializedInDb =
+      record.mode !== 'new' || record.chapters.some((c) => c.status === 'saved');
+    let cachedActiveTerms: BookTermRule[] = record.termDictionary || [];
+    let termsFetchedFromBook = false;
 
     while (!signal.aborted && !deletedBookIds.has(record.bookId)) {
       const remaining = record.chapters.filter(
@@ -778,15 +834,17 @@ async function executeServerBackedJob(
         : [];
 
       if (updates.length > 0 && !deletedBookIds.has(record.bookId)) {
-        let activeTerms: BookTermRule[] = record.termDictionary || [];
-        const existingBook = await FenrirDB.getBook(record.bookId).catch(() => undefined);
-        if (existingBook?.termDictionary && existingBook.termDictionary.length > 0) {
-          activeTerms = existingBook.termDictionary;
+        if (!termsFetchedFromBook) {
+          const existingBook = await FenrirDB.getBook(record.bookId).catch(() => undefined);
+          if (existingBook?.termDictionary && existingBook.termDictionary.length > 0) {
+            cachedActiveTerms = existingBook.termDictionary;
+          }
+          if (existingBook) {
+            bookInitializedInDb = true;
+          }
+          termsFetchedFromBook = true;
         }
 
-        const addedMetas: ChapterMeta[] = [];
-        let anyCreated = false;
-        let lastTotalChapters = existingBook?.totalChapters || 0;
         let maxSeq = record.serverCursor;
 
         for (const upd of updates) {
@@ -796,32 +854,52 @@ async function executeServerBackedJob(
 
           if (upd.status === 'saved' && upd.contentHtml) {
             const rawTitle = upd.title || item.title || `Bölüm ${item.bookChapterIndex + 1}`;
-            const applied = applyTermDictionaryToChapter(rawTitle, upd.contentHtml, activeTerms);
-
-            const upsertRes = await FenrirDB.upsertScrapedChapterAtIndex({
-              bookId: record.bookId,
-              chapterIndex: item.bookChapterIndex,
-              title: applied.title,
-              content: applied.content,
-              sourceUrl: upd.sourceUrl || item.url,
-              ensureBook: buildEnsureBookPayload(record)
-            });
+            const applied = applyTermDictionaryToChapter(
+              rawTitle,
+              upd.contentHtml,
+              cachedActiveTerms
+            );
 
             item.title = applied.title;
             item.status = 'saved';
             item.error = undefined;
             item.updatedAt = Date.now();
 
-            if (upsertRes) {
-              anyCreated = anyCreated || upsertRes.created;
-              lastTotalChapters = upsertRes.totalChapters;
-              addedMetas.push(upsertRes.addedMeta);
+            bufferedChapters.push({
+              item,
+              chapterIndex: item.bookChapterIndex,
+              title: applied.title,
+              content: applied.content,
+              sourceUrl: upd.sourceUrl || item.url,
+              isPlaceholder: false
+            });
+
+            // Flush immediately once the very first real chapter lands so "Şimdi Oku" activates right away
+            if (!bookInitializedInDb) {
+              await flushBufferedChapters();
+              bookInitializedInDb = true;
+            } else if (bufferedChapters.length >= BATCH_PERSIST_SIZE) {
+              await flushBufferedChapters();
             }
           } else {
             item.status = 'failed';
-            item.error = upd.error || 'Bölüm indirilemedi.';
+            item.error = upd.error || '[Bölüm alınamadı]';
             item.attempts = (item.attempts || 0) + 1;
             item.updatedAt = Date.now();
+
+            if (!snapshot.blockedByCloudflare && upd.contentHtml) {
+              bufferedChapters.push({
+                item,
+                chapterIndex: item.bookChapterIndex,
+                title: upd.title || item.title || `Bölüm ${item.bookChapterIndex + 1}`,
+                content: upd.contentHtml,
+                sourceUrl: upd.sourceUrl || item.url,
+                isPlaceholder: true
+              });
+              if (bookInitializedInDb && bufferedChapters.length >= BATCH_PERSIST_SIZE) {
+                await flushBufferedChapters();
+              }
+            }
           }
         }
 
@@ -829,15 +907,6 @@ async function executeServerBackedJob(
         record.updatedAt = Date.now();
         await persistRecord(record);
         emitJobChange();
-
-        if (addedMetas.length > 0 && !deletedBookIds.has(record.bookId)) {
-          emitChaptersSaved({
-            bookId: record.bookId,
-            addedMetas,
-            totalChapters: lastTotalChapters,
-            created: anyCreated
-          });
-        }
 
         if (maxSeq > 0) {
           void apiFetch(`/api/scraper/jobs/${encodeURIComponent(serverJobId)}/ack`, {
@@ -868,6 +937,8 @@ async function executeServerBackedJob(
 
       await sleepAbortableOrVisible(snapshot.hasMore ? 120 : 650, signal);
     }
+
+    await flushBufferedChapters().catch(() => {});
 
     if (deletedBookIds.has(record.bookId)) {
       return;
@@ -946,6 +1017,7 @@ async function executeServerBackedJob(
     emitJobChange();
     emitJobFinished(toBackgroundDownloadJob(record));
   } catch (err) {
+    await flushBufferedChapters().catch(() => {});
     if (deletedBookIds.has(record.bookId)) {
       return;
     }

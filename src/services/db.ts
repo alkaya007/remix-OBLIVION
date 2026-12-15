@@ -4139,6 +4139,160 @@ export async function upsertScrapedChapterAtIndex(params: {
   return result;
 }
 
+export async function upsertScrapedChaptersBatch(params: {
+  bookId: string;
+  chapters: Array<{
+    chapterIndex: number;
+    title: string;
+    content: string;
+    sourceUrl?: string | null;
+  }>;
+  ensureBook?: Book;
+}): Promise<{
+  bookId: string;
+  created: boolean;
+  totalChapters: number;
+  addedMetas: ChapterMeta[];
+} | null> {
+  if (!params.chapters || params.chapters.length === 0) return null;
+
+  const coverResolved = params.ensureBook
+    ? await prepareCoverForStorage(params.ensureBook)
+    : null;
+  const now = Date.now();
+
+  const result = await runWithDbRetry(
+    (db) =>
+      new Promise<{
+        bookId: string;
+        created: boolean;
+        totalChapters: number;
+        addedMetas: ChapterMeta[];
+      } | null>((resolve, reject) => {
+        const tx = db.transaction(
+          ['books', 'chapterMeta', 'chapterBodies', 'chapterOriginals', 'images'],
+          'readwrite'
+        );
+        const bookStore = tx.objectStore('books');
+        const metaStore = tx.objectStore('chapterMeta');
+        const bodyStore = tx.objectStore('chapterBodies');
+        const origStore = tx.objectStore('chapterOriginals');
+        const imgStore = tx.objectStore('images');
+
+        let resultInfo: {
+          bookId: string;
+          created: boolean;
+          totalChapters: number;
+          addedMetas: ChapterMeta[];
+        } | null = null;
+
+        const bookReq = bookStore.get(params.bookId);
+        bookReq.onsuccess = () => {
+          const existingBook = bookReq.result as Book | undefined;
+          let targetBook: Book | undefined = existingBook;
+          let created = false;
+
+          if (!targetBook) {
+            if (!params.ensureBook || !coverResolved) {
+              return;
+            }
+            created = true;
+            if (coverResolved.coverRecord) {
+              imgStore.put(coverResolved.coverRecord);
+            }
+            targetBook = normalizeBook({
+              ...params.ensureBook,
+              addedAt: params.ensureBook.addedAt ?? now,
+              lastActivityAt: params.ensureBook.lastActivityAt ?? now,
+              cover: coverResolved.coverUrl,
+              coverImage: undefined,
+              coverImageId: coverResolved.coverImageId
+            });
+          }
+
+          const addedMetas: ChapterMeta[] = [];
+          let latestSourceUrl = targetBook.lastScrapedChapterUrl || null;
+
+          for (const ch of params.chapters) {
+            const chId = `${params.bookId}_${ch.chapterIndex}`;
+            const extracted = extractEmbeddedImagesFromHtml(
+              params.bookId,
+              ch.content || '',
+              ch.chapterIndex * 10
+            );
+            for (const asset of extracted.images) {
+              imgStore.put({
+                id: asset.id,
+                bookId: params.bookId,
+                kind: 'epub_image',
+                bytes: asset.bytes,
+                blob: asset.bytes ? undefined : asset.blob,
+                mimeType: asset.mimeType,
+                createdAt: now
+              } satisfies ImageRecord);
+            }
+
+            const metaRow: ChapterMeta = {
+              id: chId,
+              bookId: params.bookId,
+              index: ch.chapterIndex,
+              title: ch.title || `Bölüm ${ch.chapterIndex + 1}`,
+              status: 'pending',
+              translationStatus: 'pending',
+              wordCount: countWordsFromHtml(extracted.html),
+              isTranslated: false,
+              hasOriginal: false,
+              translationRepairAttempts: 0
+            };
+
+            metaStore.put(metaRow);
+            bodyStore.put({
+              id: chId,
+              bookId: params.bookId,
+              content: extracted.html
+            } satisfies ChapterBodyRecord);
+            origStore.delete(chId);
+            addedMetas.push(metaRow);
+            if (ch.sourceUrl) latestSourceUrl = ch.sourceUrl;
+          }
+
+          const countReq = metaStore.index('bookId').count(IDBKeyRange.only(params.bookId));
+          countReq.onsuccess = () => {
+            if (!targetBook) return;
+            const actualCount = Math.max(
+              existingBook?.totalChapters || 0,
+              addedMetas.length,
+              Number(countReq.result) || addedMetas.length
+            );
+            const updatedTarget = normalizeBook({
+              ...targetBook,
+              totalChapters: actualCount,
+              lastScrapedChapterUrl: latestSourceUrl
+            });
+            bookStore.put(updatedTarget);
+            resultInfo = {
+              bookId: params.bookId,
+              created,
+              totalChapters: actualCount,
+              addedMetas
+            };
+          };
+          countReq.onerror = () => reject(countReq.error);
+        };
+        bookReq.onerror = () => reject(bookReq.error);
+
+        tx.oncomplete = () => resolve(resultInfo);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error || new Error('Bölümler toplu kaydedilemedi.'));
+      })
+  );
+
+  if (result?.created) {
+    notifyBookCoverChanged(params.bookId);
+  }
+  return result;
+}
+
 export async function getBookMissingDownloadSummary(
   bookId: string
 ): Promise<BookMissingDownloadSummary> {
