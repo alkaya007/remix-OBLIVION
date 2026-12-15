@@ -3774,10 +3774,16 @@ export async function getStorageOverview(): Promise<StorageOverview> {
     bookCursor.onsuccess = (ev) => {
       const cursor = (ev.target as IDBRequest<IDBCursorWithValue | null>).result;
       if (!cursor) return;
-      const b = cursor.value as Book;
-      const entry = ensureEntry(b.id);
-      entry.title = b.title || 'Adsız Kitap';
-      entry.metaBytes += getUtf8ByteLength(JSON.stringify(b));
+      const b = cursor.value as Book | null | undefined;
+      if (b && typeof b === 'object' && b.id) {
+        const entry = ensureEntry(b.id);
+        entry.title = b.title || 'Adsız Kitap';
+        try {
+          entry.metaBytes += getUtf8ByteLength(JSON.stringify(b));
+        } catch {
+          // Ignore non-serializable legacy fields
+        }
+      }
       cursor.continue();
     };
 
@@ -3785,11 +3791,15 @@ export async function getStorageOverview(): Promise<StorageOverview> {
     metaCursor.onsuccess = (ev) => {
       const cursor = (ev.target as IDBRequest<IDBCursorWithValue | null>).result;
       if (!cursor) return;
-      const m = cursor.value as ChapterMeta;
-      if (m.bookId) {
+      const m = cursor.value as ChapterMeta | null | undefined;
+      if (m && typeof m === 'object' && m.bookId) {
         const entry = ensureEntry(m.bookId);
         entry.chapterCount += 1;
-        entry.metaBytes += getUtf8ByteLength(JSON.stringify(m));
+        try {
+          entry.metaBytes += getUtf8ByteLength(JSON.stringify(m));
+        } catch {
+          // Ignore non-serializable legacy fields
+        }
       }
       cursor.continue();
     };
@@ -3798,10 +3808,10 @@ export async function getStorageOverview(): Promise<StorageOverview> {
     bodyCursor.onsuccess = (ev) => {
       const cursor = (ev.target as IDBRequest<IDBCursorWithValue | null>).result;
       if (!cursor) return;
-      const b = cursor.value as ChapterBodyRecord;
-      if (b.bookId) {
+      const b = cursor.value as ChapterBodyRecord | null | undefined;
+      if (b && typeof b === 'object' && b.bookId) {
         const entry = ensureEntry(b.bookId);
-        entry.bodyBytes += getUtf8ByteLength(b.content || '');
+        entry.bodyBytes += getUtf8ByteLength(typeof b.content === 'string' ? b.content : '');
       }
       cursor.continue();
     };
@@ -3810,11 +3820,12 @@ export async function getStorageOverview(): Promise<StorageOverview> {
     origCursor.onsuccess = (ev) => {
       const cursor = (ev.target as IDBRequest<IDBCursorWithValue | null>).result;
       if (!cursor) return;
-      const o = cursor.value as ChapterOriginalRecord;
-      if (o.bookId) {
+      const o = cursor.value as ChapterOriginalRecord | null | undefined;
+      if (o && typeof o === 'object' && o.bookId) {
         const entry = ensureEntry(o.bookId);
         entry.originalBytes +=
-          getUtf8ByteLength(o.originalContent || '') + getUtf8ByteLength(o.originalTitle || '');
+          getUtf8ByteLength(typeof o.originalContent === 'string' ? o.originalContent : '') +
+          getUtf8ByteLength(typeof o.originalTitle === 'string' ? o.originalTitle : '');
       }
       cursor.continue();
     };
@@ -3823,8 +3834,8 @@ export async function getStorageOverview(): Promise<StorageOverview> {
     imgCursor.onsuccess = (ev) => {
       const cursor = (ev.target as IDBRequest<IDBCursorWithValue | null>).result;
       if (!cursor) return;
-      const img = cursor.value as ImageRecord;
-      if (img.bookId) {
+      const img = cursor.value as ImageRecord | null | undefined;
+      if (img && typeof img === 'object' && img.bookId) {
         const entry = ensureEntry(img.bookId);
         entry.imageBytes += img.bytes?.byteLength || img.blob?.size || 0;
       }

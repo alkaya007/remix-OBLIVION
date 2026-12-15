@@ -97,6 +97,105 @@ interface SettingsModalProps {
   onClose: () => void;
 }
 
+function safeReadBool(getter: () => boolean, fallback: boolean): boolean {
+  try {
+    const val = getter();
+    return typeof val === 'boolean' ? val : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function normalizeLocalKeyPoolSnapshot(
+  raw: Partial<LocalKeyPoolSnapshot> | null | undefined
+): LocalKeyPoolSnapshot {
+  const keys = Array.isArray(raw?.keys)
+    ? raw.keys.filter(
+        (entry): entry is LocalKeyPoolSnapshot['keys'][number] =>
+          Boolean(entry && typeof entry === 'object')
+      )
+    : [];
+  return {
+    totalKeys:
+      typeof raw?.totalKeys === 'number' && Number.isFinite(raw.totalKeys)
+        ? raw.totalKeys
+        : keys.length,
+    readyCount:
+      typeof raw?.readyCount === 'number' && Number.isFinite(raw.readyCount)
+        ? raw.readyCount
+        : 0,
+    cooldownCount:
+      typeof raw?.cooldownCount === 'number' && Number.isFinite(raw.cooldownCount)
+        ? raw.cooldownCount
+        : 0,
+    dailyExhaustedCount:
+      typeof raw?.dailyExhaustedCount === 'number' && Number.isFinite(raw.dailyExhaustedCount)
+        ? raw.dailyExhaustedCount
+        : 0,
+    invalidCount:
+      typeof raw?.invalidCount === 'number' && Number.isFinite(raw.invalidCount)
+        ? raw.invalidCount
+        : 0,
+    nextResetAt:
+      typeof raw?.nextResetAt === 'number' && Number.isFinite(raw.nextResetAt)
+        ? raw.nextResetAt
+        : null,
+    keys
+  };
+}
+
+function safeGetLocalKeyPoolSnapshot(): LocalKeyPoolSnapshot {
+  try {
+    return normalizeLocalKeyPoolSnapshot(getLocalKeyPoolSnapshot());
+  } catch {
+    return normalizeLocalKeyPoolSnapshot(null);
+  }
+}
+
+function normalizeServerPoolSnapshot(raw: unknown): PoolSnapshot | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Partial<PoolSnapshot>;
+  const keys = Array.isArray(obj.keys)
+    ? obj.keys.filter((k): k is PoolKeyStatusItem => Boolean(k && typeof k === 'object'))
+    : [];
+  return {
+    totalKeys:
+      typeof obj.totalKeys === 'number' && Number.isFinite(obj.totalKeys)
+        ? obj.totalKeys
+        : keys.length,
+    availableKeys:
+      typeof obj.availableKeys === 'number' && Number.isFinite(obj.availableKeys)
+        ? obj.availableKeys
+        : 0,
+    activeKeyId: typeof obj.activeKeyId === 'string' ? obj.activeKeyId : null,
+    keys
+  };
+}
+
+function normalizeStorageOverview(raw: StorageOverview | null | undefined): StorageOverview | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const perBook = Array.isArray(raw.perBook)
+    ? raw.perBook.filter((item) => Boolean(item && typeof item === 'object' && item.bookId))
+    : [];
+  return {
+    supported: Boolean(raw.supported),
+    persisted: typeof raw.persisted === 'boolean' ? raw.persisted : null,
+    usageBytes:
+      typeof raw.usageBytes === 'number' && Number.isFinite(raw.usageBytes)
+        ? raw.usageBytes
+        : null,
+    quotaBytes:
+      typeof raw.quotaBytes === 'number' && Number.isFinite(raw.quotaBytes)
+        ? raw.quotaBytes
+        : null,
+    appCalculatedBytes:
+      typeof raw.appCalculatedBytes === 'number' && Number.isFinite(raw.appCalculatedBytes)
+        ? raw.appCalculatedBytes
+        : 0,
+    perBook
+  };
+}
+
 export function SettingsModal({
   open,
   fontSize,
@@ -125,24 +224,26 @@ export function SettingsModal({
     }
   });
 
-  const [recapEnabled, setRecapEnabled] = useState<boolean>(() => loadRecapSettingEnabled());
+  const [recapEnabled, setRecapEnabled] = useState<boolean>(() =>
+    safeReadBool(() => loadRecapSettingEnabled(), true)
+  );
   const [recapIntroEnabled, setRecapIntroEnabled] = useState<boolean>(() =>
-    loadRecapIntroEnabled()
+    safeReadBool(() => loadRecapIntroEnabled(), true)
   );
   const [autoRadarOnStartup, setAutoRadarOnStartup] = useState<boolean>(() =>
-    loadAutoRadarOnStartupEnabled()
+    safeReadBool(() => loadAutoRadarOnStartupEnabled(), true)
   );
   const [headphoneProtect, setHeadphoneProtect] = useState<boolean>(() =>
-    FenrirTTS.getHeadphoneProtectEnabled()
+    safeReadBool(() => FenrirTTS.getHeadphoneProtectEnabled(), true)
   );
   const [volumeNormalize, setVolumeNormalize] = useState<boolean>(() =>
-    FenrirTTS.getVolumeNormalizeEnabled()
+    safeReadBool(() => FenrirTTS.getVolumeNormalizeEnabled(), true)
   );
-  const [chapterEndChime, setChapterEndChime] = useState<boolean>(
-    () => getGlobalTtsSnapshot().chapterEndChimeEnabled
+  const [chapterEndChime, setChapterEndChime] = useState<boolean>(() =>
+    safeReadBool(() => Boolean(getGlobalTtsSnapshot()?.chapterEndChimeEnabled ?? true), true)
   );
   const [downloadNotifsEnabled, setDownloadNotifsEnabled] = useState<boolean>(() =>
-    isDownloadNotificationsEnabled()
+    safeReadBool(() => isDownloadNotificationsEnabled(), false)
   );
   const [downloadNotifHint, setDownloadNotifHint] = useState<string | null>(null);
   const [poolSnapshot, setPoolSnapshot] = useState<PoolSnapshot | null>(null);
@@ -153,7 +254,7 @@ export function SettingsModal({
 
   // Local Gemini API Key Management State
   const [localKeyPool, setLocalKeyPool] = useState<LocalKeyPoolSnapshot>(() =>
-    getLocalKeyPoolSnapshot()
+    safeGetLocalKeyPoolSnapshot()
   );
   const [keysInput, setKeysInput] = useState('');
   const [keyFeedback, setKeyFeedback] = useState<{
@@ -168,8 +269,8 @@ export function SettingsModal({
         headers: buildApiHeaders()
       });
       if (!res.ok) return;
-      const data = (await res.json()) as PoolSnapshot;
-      setPoolSnapshot(data);
+      const raw = (await res.json()) as unknown;
+      setPoolSnapshot(normalizeServerPoolSnapshot(raw));
     } catch {
       // Ignore network errors
     }
@@ -179,7 +280,7 @@ export function SettingsModal({
     setLoadingStorage(true);
     try {
       const overview = await FenrirDB.getStorageOverview();
-      setStorageOverview(overview);
+      setStorageOverview(normalizeStorageOverview(overview));
     } catch {
       // Ignore storage inspection error
     } finally {
@@ -192,36 +293,49 @@ export function SettingsModal({
     try {
       setReaderTheme(localStorage.getItem(READER_THEME_KEY) === 'oled' ? 'oled' : 'oblivion');
       setUseSerif(localStorage.getItem(FONT_FAMILY_KEY) !== 'sans');
-      setRecapEnabled(loadRecapSettingEnabled());
-      setRecapIntroEnabled(loadRecapIntroEnabled());
-      setAutoRadarOnStartup(loadAutoRadarOnStartupEnabled());
-      setHeadphoneProtect(FenrirTTS.getHeadphoneProtectEnabled());
-      setVolumeNormalize(FenrirTTS.getVolumeNormalizeEnabled());
-      setDownloadNotifsEnabled(isDownloadNotificationsEnabled());
-      setDownloadNotifHint(null);
     } catch {
-      // Ignore
+      setReaderTheme('oblivion');
+      setUseSerif(true);
     }
-    setLocalKeyPool(getLocalKeyPoolSnapshot());
+    setRecapEnabled(safeReadBool(() => loadRecapSettingEnabled(), true));
+    setRecapIntroEnabled(safeReadBool(() => loadRecapIntroEnabled(), true));
+    setAutoRadarOnStartup(safeReadBool(() => loadAutoRadarOnStartupEnabled(), true));
+    setHeadphoneProtect(safeReadBool(() => FenrirTTS.getHeadphoneProtectEnabled(), true));
+    setVolumeNormalize(safeReadBool(() => FenrirTTS.getVolumeNormalizeEnabled(), true));
+    setChapterEndChime(
+      safeReadBool(() => Boolean(getGlobalTtsSnapshot()?.chapterEndChimeEnabled ?? true), true)
+    );
+    setDownloadNotifsEnabled(safeReadBool(() => isDownloadNotificationsEnabled(), false));
+    setDownloadNotifHint(null);
+    setLocalKeyPool(safeGetLocalKeyPoolSnapshot());
     setKeyFeedback(null);
     setConfirmClearKeys(false);
     void fetchPoolStatus();
     void fetchStorageOverview();
 
     const unsub = subscribeLocalKeyPool(() => {
-      setLocalKeyPool(getLocalKeyPoolSnapshot());
+      setLocalKeyPool(safeGetLocalKeyPoolSnapshot());
     });
     return () => unsub();
   }, [fetchPoolStatus, fetchStorageOverview, open]);
 
+  // Keep GlobalTts chime toggle synced without violating Rules of Hooks
+  useEffect(() => {
+    return subscribeGlobalTts(() => {
+      setChapterEndChime(
+        safeReadBool(() => Boolean(getGlobalTtsSnapshot()?.chapterEndChimeEnabled ?? true), true)
+      );
+    });
+  }, []);
+
   // Live 1s countdown ticker while any key is in temporary RPM cooldown or when API tab is open
   useEffect(() => {
-    if (!open || activeTab !== 'api' || localKeyPool.cooldownCount === 0) return;
+    if (!open || activeTab !== 'api' || (localKeyPool?.cooldownCount ?? 0) === 0) return;
     const timer = window.setInterval(() => {
-      setLocalKeyPool(getLocalKeyPoolSnapshot());
+      setLocalKeyPool(safeGetLocalKeyPoolSnapshot());
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [activeTab, localKeyPool.cooldownCount, open]);
+  }, [activeTab, localKeyPool?.cooldownCount, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -233,6 +347,25 @@ export function SettingsModal({
   }, [onClose, open]);
 
   if (!open) return null;
+
+  const safeFontSize = typeof fontSize === 'number' && Number.isFinite(fontSize) ? fontSize : 18;
+  const safeRecapServerAvailable = Boolean(recapServerAvailable);
+  const safeTranslationJob =
+    translationJob && typeof translationJob === 'object' ? translationJob : null;
+  const safeLocalPool = normalizeLocalKeyPoolSnapshot(localKeyPool);
+  const safeLocalKeys = Array.isArray(safeLocalPool.keys) ? safeLocalPool.keys : [];
+  const safeServerPool = normalizeServerPoolSnapshot(poolSnapshot);
+  const safeServerPoolKeys = Array.isArray(safeServerPool?.keys) ? safeServerPool.keys : [];
+  const safeStorage = normalizeStorageOverview(storageOverview);
+  const safePerBook = Array.isArray(safeStorage?.perBook) ? safeStorage.perBook : [];
+  const downloadNotifsSupported = safeReadBool(() => isDownloadNotificationSupported(), false);
+  const downloadNotifDenied = (() => {
+    try {
+      return getDownloadNotificationPermission() === 'denied';
+    } catch {
+      return false;
+    }
+  })();
 
   const handleSelectTheme = (next: 'oblivion' | 'oled') => {
     setReaderTheme(next);
@@ -256,7 +389,7 @@ export function SettingsModal({
     const next = !recapEnabled;
     setRecapEnabled(next);
     saveRecapSettingEnabled(next);
-    onRecapSettingChange(next);
+    onRecapSettingChange?.(next);
   };
 
   const handleToggleRecapIntro = () => {
@@ -281,12 +414,6 @@ export function SettingsModal({
     const next = FenrirTTS.setVolumeNormalizeEnabled(!volumeNormalize);
     setVolumeNormalize(next);
   };
-
-  useEffect(() => {
-    return subscribeGlobalTts(() => {
-      setChapterEndChime(getGlobalTtsSnapshot().chapterEndChimeEnabled);
-    });
-  }, []);
 
   const handleToggleChapterEndChime = () => {
     const next = GlobalTts.toggleChapterEndChime();
@@ -318,8 +445,8 @@ export function SettingsModal({
     try {
       const res = await apiFetch('/api/pool/reset', { method: 'POST' });
       if (res.ok) {
-        const data = (await res.json()) as PoolSnapshot;
-        setPoolSnapshot(data);
+        const raw = (await res.json()) as unknown;
+        setPoolSnapshot(normalizeServerPoolSnapshot(raw));
       }
     } catch {
       // Ignore
@@ -339,7 +466,7 @@ export function SettingsModal({
     }
 
     const res = addLocalGeminiKeys(trimmed);
-    setLocalKeyPool(getLocalKeyPoolSnapshot());
+    setLocalKeyPool(safeGetLocalKeyPoolSnapshot());
     setConfirmClearKeys(false);
 
     if (res.addedCount > 0) {
@@ -369,19 +496,21 @@ export function SettingsModal({
     }
   };
 
-  const hasNonActiveLocalKeys = localKeyPool.keys.some((k) => k.status !== 'active');
+  const hasNonActiveLocalKeys = safeLocalKeys.some((k) => k && k.status !== 'active');
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center sm:p-4"
+      className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="settings-modal-title"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
     >
-      <div className="w-full sm:max-w-md max-h-[90dvh] flex flex-col rounded-t-3xl sm:rounded-2xl bg-[#12101E]/98 border border-[#2A2442] shadow-[0_16px_48px_rgba(0,0,0,0.75)] overflow-hidden pb-[var(--safe-bottom)]">
+      <div
+        className="fixed inset-0 z-0 bg-black/75 backdrop-blur-sm"
+        aria-hidden="true"
+        onClick={onClose}
+      />
+      <div className="relative z-10 w-full sm:max-w-md max-h-[90dvh] flex flex-col rounded-t-3xl sm:rounded-2xl bg-[#12101E]/98 border border-[#2A2442] shadow-[0_16px_48px_rgba(0,0,0,0.75)] overflow-hidden pb-[var(--safe-bottom)] pointer-events-auto">
         <div className="px-4 sm:px-5 pt-3.5 pb-3 border-b border-[#2A2442] bg-[#0D0B16]/85 space-y-3 shrink-0">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
@@ -444,9 +573,9 @@ export function SettingsModal({
             >
               <KeyRound className="w-3.5 h-3.5 text-[#A855F7]" aria-hidden="true" />
               <span>API Yönetimi</span>
-              {localKeyPool.totalKeys > 0 && (
+              {safeLocalPool.totalKeys > 0 && (
                 <span className="px-1.5 py-0.5 rounded bg-[#8B5CF6]/20 border border-[#8B5CF6]/40 text-[10px] font-bold text-[#C4B5FD] tabular-nums">
-                  {localKeyPool.readyCount}/{localKeyPool.totalKeys}
+                  {safeLocalPool.readyCount}/{safeLocalPool.totalKeys}
                 </span>
               )}
             </button>
@@ -493,21 +622,21 @@ export function SettingsModal({
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-[#94A3B8]">Yazı Boyutu ve Tipi</span>
                   <span className="text-xs text-[#C4B5FD] font-semibold tabular-nums">
-                    {fontSize} px
+                    {safeFontSize} px
                   </span>
                 </div>
 
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => onChangeFontSize(-1)}
+                    onClick={() => onChangeFontSize?.(-1)}
                     className="min-h-[42px] px-4 rounded-xl bg-[#0D0B16]/80 hover:bg-[#1A172B] border border-[#2A2442] text-xs font-bold text-[#E2E8F0]"
                   >
                     A-
                   </button>
                   <button
                     type="button"
-                    onClick={() => onChangeFontSize(1)}
+                    onClick={() => onChangeFontSize?.(1)}
                     className="min-h-[42px] px-4 rounded-xl bg-[#0D0B16]/80 hover:bg-[#1A172B] border border-[#2A2442] text-xs font-bold text-[#E2E8F0]"
                   >
                     A+
@@ -550,8 +679,8 @@ export function SettingsModal({
                     <span>Gemini API Yönetimi (15 Anahtara Kadar)</span>
                   </div>
                   <p className="text-[11px] text-[#94A3B8] leading-snug">
-                    {localKeyPool.totalKeys > 0
-                      ? `${localKeyPool.readyCount}/${localKeyPool.totalKeys} yerel anahtar aktif — yönetmek için dokunun.`
+                    {safeLocalPool.totalKeys > 0
+                      ? `${safeLocalPool.readyCount}/${safeLocalPool.totalKeys} yerel anahtar aktif — yönetmek için dokunun.`
                       : 'Kendi Gemini API anahtarlarınızı ekleyip kotadan kesintisiz çeviri yapın.'}
                   </p>
                 </div>
@@ -620,7 +749,7 @@ export function SettingsModal({
               </div>
 
               {/* Notification Bar Live Download Tracking Toggle */}
-              {isDownloadNotificationSupported() && (
+              {downloadNotifsSupported && (
                 <div className="rounded-xl bg-[#0D0B16]/85 border border-[#2A2442] p-3.5 space-y-1.5">
                   <div className="flex items-center justify-between gap-3">
                     <div className="space-y-0.5 min-w-0">
@@ -650,7 +779,7 @@ export function SettingsModal({
                       />
                     </button>
                   </div>
-                  {(downloadNotifHint || getDownloadNotificationPermission() === 'denied') && (
+                  {(downloadNotifHint || downloadNotifDenied) && (
                     <p className="text-[11px] text-amber-300">
                       {downloadNotifHint || 'Bildirim izni tarayıcı ayarlarından engellenmiş.'}
                     </p>
@@ -743,7 +872,7 @@ export function SettingsModal({
               </div>
 
               {/* Recap Feature Toggle (Shown when AI recap is configured) */}
-              {recapServerAvailable && (
+              {safeRecapServerAvailable && (
                 <div className="rounded-xl bg-[#0D0B16]/85 border border-[#2A2442] p-3.5 flex items-center justify-between gap-3">
                   <div className="space-y-0.5 min-w-0">
                     <div className="text-xs sm:text-sm font-semibold text-[#E2E8F0]">
@@ -779,17 +908,17 @@ export function SettingsModal({
                     <span>Depolama ve Kalıcılık</span>
                   </div>
 
-                  {storageOverview && (
+                  {safeStorage && (
                     <span
                       className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-semibold whitespace-nowrap ${
-                        storageOverview.persisted
+                        safeStorage.persisted
                           ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
                           : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
                       }`}
                     >
                       <ShieldCheck className="w-3 h-3" aria-hidden="true" />
                       <span>
-                        {storageOverview.persisted === true
+                        {safeStorage.persisted === true
                           ? 'Kalıcı Depolama Aktif'
                           : 'Kalıcı Depolama Pasif'}
                       </span>
@@ -797,9 +926,9 @@ export function SettingsModal({
                   )}
                 </div>
 
-                {loadingStorage && !storageOverview ? (
+                {loadingStorage && !safeStorage ? (
                   <p className="text-[11px] text-[#94A3B8]">Depolama bilgisi hesaplanıyor...</p>
-                ) : storageOverview ? (
+                ) : safeStorage ? (
                   <div className="space-y-2.5">
                     <div className="space-y-1">
                       <div className="flex items-center justify-between text-[11px] text-[#94A3B8] tabular-nums">
@@ -807,18 +936,18 @@ export function SettingsModal({
                           Toplam Kullanım:{' '}
                           <strong className="text-[#E2E8F0]">
                             {formatBytes(
-                              storageOverview.usageBytes ?? storageOverview.appCalculatedBytes
+                              safeStorage.usageBytes ?? safeStorage.appCalculatedBytes
                             )}
                           </strong>
                         </span>
-                        {typeof storageOverview.quotaBytes === 'number' &&
-                          storageOverview.quotaBytes > 0 && (
-                            <span>Kota: {formatBytes(storageOverview.quotaBytes)}</span>
+                        {typeof safeStorage.quotaBytes === 'number' &&
+                          safeStorage.quotaBytes > 0 && (
+                            <span>Kota: {formatBytes(safeStorage.quotaBytes)}</span>
                           )}
                       </div>
 
-                      {typeof storageOverview.quotaBytes === 'number' &&
-                        storageOverview.quotaBytes > 0 && (
+                      {typeof safeStorage.quotaBytes === 'number' &&
+                        safeStorage.quotaBytes > 0 && (
                           <div className="w-full h-1.5 rounded-full bg-[#12101E] border border-[#2A2442]/70 overflow-hidden">
                             <div
                               className="h-full rounded-full bg-gradient-to-r from-[#8B5CF6] to-[#A855F7]"
@@ -828,9 +957,9 @@ export function SettingsModal({
                                   Math.max(
                                     1,
                                     Math.round(
-                                      ((storageOverview.usageBytes ??
-                                        storageOverview.appCalculatedBytes) /
-                                        storageOverview.quotaBytes) *
+                                      ((safeStorage.usageBytes ??
+                                        safeStorage.appCalculatedBytes) /
+                                        safeStorage.quotaBytes) *
                                         100
                                     )
                                   )
@@ -841,40 +970,45 @@ export function SettingsModal({
                         )}
                     </div>
 
-                    {storageOverview.perBook.length > 0 && (
+                    {safePerBook.length > 0 && (
                       <div className="space-y-1">
                         <div className="text-[11px] font-medium text-[#94A3B8] flex items-center gap-1">
                           <Database className="w-3 h-3 text-[#8B5CF6]" aria-hidden="true" />
-                          <span>Kitap Başına Boyut ({storageOverview.perBook.length} kitap)</span>
+                          <span>Kitap Başına Boyut ({safePerBook.length} kitap)</span>
                         </div>
                         <ul className="max-h-32 overflow-y-auto divide-y divide-[#2A2442]/60 rounded-lg bg-[#12101E] border border-[#2A2442]/80">
-                          {storageOverview.perBook.map((item) => (
-                            <li
-                              key={item.bookId}
-                              className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]"
-                            >
-                              <div className="min-w-0 flex-1">
-                                <div className="text-[#E2E8F0] font-medium truncate">{item.title}</div>
-                                <div className="text-[10px] text-[#94A3B8] tabular-nums">
-                                  {item.chapterCount} bölüm
-                                  {item.imageBytes > 0
-                                    ? ` · Görsel: ${formatBytes(item.imageBytes)}`
-                                    : ''}
-                                  {item.originalBytes > 0
-                                    ? ` · Orijinal yedek: ${formatBytes(item.originalBytes)}`
-                                    : ''}
+                          {safePerBook.map((item, idx) => {
+                            if (!item) return null;
+                            return (
+                              <li
+                                key={item.bookId || String(idx)}
+                                className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="text-[#E2E8F0] font-medium truncate">
+                                    {item.title || 'Adsız Kitap'}
+                                  </div>
+                                  <div className="text-[10px] text-[#94A3B8] tabular-nums">
+                                    {item.chapterCount || 0} bölüm
+                                    {(item.imageBytes || 0) > 0
+                                      ? ` · Görsel: ${formatBytes(item.imageBytes)}`
+                                      : ''}
+                                    {(item.originalBytes || 0) > 0
+                                      ? ` · Orijinal yedek: ${formatBytes(item.originalBytes)}`
+                                      : ''}
+                                  </div>
                                 </div>
-                              </div>
-                              <span className="text-[#C4B5FD] font-semibold tabular-nums shrink-0">
-                                {formatBytes(item.totalBytes)}
-                              </span>
-                            </li>
-                          ))}
+                                <span className="text-[#C4B5FD] font-semibold tabular-nums shrink-0">
+                                  {formatBytes(item.totalBytes)}
+                                </span>
+                              </li>
+                            );
+                          })}
                         </ul>
                       </div>
                     )}
 
-                    {storageOverview.persisted !== true && (
+                    {safeStorage.persisted !== true && (
                       <button
                         type="button"
                         disabled={requestingPersist}
@@ -899,8 +1033,9 @@ export function SettingsModal({
               </div>
 
               {/* Active/Paused Translation Status */}
-              {translationJob &&
-                (translationJob.status === 'paused' || translationJob.status === 'translating') && (
+              {safeTranslationJob &&
+                (safeTranslationJob.status === 'paused' ||
+                  safeTranslationJob.status === 'translating') && (
                   <div className="rounded-xl bg-[#0D0B16]/85 border border-[#2A2442] p-3.5 space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
                       <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#E2E8F0]">
@@ -908,15 +1043,17 @@ export function SettingsModal({
                         <span>Kitap Çevirisi</span>
                       </div>
                       <span className="text-[11px] text-[#C4B5FD] tabular-nums">
-                        {translationJob.done}/{translationJob.total} bölüm
+                        {safeTranslationJob.done ?? 0}/{safeTranslationJob.total ?? 0} bölüm
                       </span>
                     </div>
-                    <div className="text-xs text-[#94A3B8] truncate">{translationJob.bookTitle}</div>
-                    {translationJob.status === 'paused' && onResumeTranslation && (
+                    <div className="text-xs text-[#94A3B8] truncate">
+                      {safeTranslationJob.bookTitle || 'Adsız Kitap'}
+                    </div>
+                    {safeTranslationJob.status === 'paused' && onResumeTranslation && (
                       <button
                         type="button"
                         onClick={() => {
-                          onResumeTranslation(translationJob.bookId);
+                          onResumeTranslation(safeTranslationJob.bookId);
                           onClose();
                         }}
                         className="min-h-[38px] w-full px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"
@@ -940,7 +1077,7 @@ export function SettingsModal({
                     <span>Yerel Gemini API Anahtarları</span>
                   </div>
                   <span className="text-[11px] text-[#C4B5FD] font-semibold tabular-nums">
-                    {localKeyPool.totalKeys}/{MAX_LOCAL_GEMINI_KEYS} anahtar
+                    {safeLocalPool.totalKeys}/{MAX_LOCAL_GEMINI_KEYS} anahtar
                   </span>
                 </div>
 
@@ -958,9 +1095,9 @@ export function SettingsModal({
                       setKeysInput(e.target.value);
                       if (keyFeedback) setKeyFeedback(null);
                     }}
-                    disabled={localKeyPool.totalKeys >= MAX_LOCAL_GEMINI_KEYS}
+                    disabled={safeLocalPool.totalKeys >= MAX_LOCAL_GEMINI_KEYS}
                     placeholder={
-                      localKeyPool.totalKeys >= MAX_LOCAL_GEMINI_KEYS
+                      safeLocalPool.totalKeys >= MAX_LOCAL_GEMINI_KEYS
                         ? 'Maksimum 15 anahtar sınırına ulaşıldı.'
                         : 'AIzaSy... (Tek anahtar girin veya her satıra 1 anahtar yapıştırın)'
                     }
@@ -971,7 +1108,7 @@ export function SettingsModal({
                   <button
                     type="button"
                     disabled={
-                      !keysInput.trim() || localKeyPool.totalKeys >= MAX_LOCAL_GEMINI_KEYS
+                      !keysInput.trim() || safeLocalPool.totalKeys >= MAX_LOCAL_GEMINI_KEYS
                     }
                     onClick={handleAddLocalKeys}
                     className="min-h-[40px] w-full px-3.5 py-2 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] disabled:opacity-45 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shadow-[0_0_16px_rgba(139,92,246,0.3)] transition-all"
@@ -996,34 +1133,35 @@ export function SettingsModal({
                   </div>
                 )}
 
-                {localKeyPool.keys.length > 0 ? (
+                {safeLocalKeys.length > 0 ? (
                   <div className="space-y-2">
                     <div className="flex items-center justify-between text-[11px] text-[#94A3B8] tabular-nums">
-                      <span>Hazır: {localKeyPool.readyCount}</span>
+                      <span>Hazır: {safeLocalPool.readyCount}</span>
                       <span>
-                        {localKeyPool.cooldownCount > 0
-                          ? `Soğumada: ${localKeyPool.cooldownCount}`
+                        {safeLocalPool.cooldownCount > 0
+                          ? `Soğumada: ${safeLocalPool.cooldownCount}`
                           : ''}
-                        {localKeyPool.cooldownCount > 0 && localKeyPool.dailyExhaustedCount > 0
+                        {safeLocalPool.cooldownCount > 0 && safeLocalPool.dailyExhaustedCount > 0
                           ? ' · '
                           : ''}
-                        {localKeyPool.dailyExhaustedCount > 0
-                          ? `Günlük 429: ${localKeyPool.dailyExhaustedCount}`
+                        {safeLocalPool.dailyExhaustedCount > 0
+                          ? `Günlük 429: ${safeLocalPool.dailyExhaustedCount}`
                           : ''}
                       </span>
                     </div>
 
                     <ul className="max-h-52 overflow-y-auto space-y-1.5 pr-0.5">
-                      {localKeyPool.keys.map((entry, idx) => {
+                      {safeLocalKeys.map((entry, idx) => {
+                        if (!entry) return null;
                         let statusLabel = 'Aktif';
                         let badgeClass =
                           'bg-emerald-500/15 border-emerald-500/40 text-emerald-300';
 
                         if (entry.status === 'cooldown') {
-                          statusLabel = `Soğumada (${entry.cooldownRemainingSec}s)`;
+                          statusLabel = `Soğumada (${entry.cooldownRemainingSec || 0}s)`;
                           badgeClass = 'bg-amber-500/15 border-amber-500/40 text-amber-300';
                         } else if (entry.status === 'daily_exhausted') {
-                          statusLabel = `Günlük Kota Dolu (429) · ${entry.dailyResetLabel}`;
+                          statusLabel = `Günlük Kota Dolu (429) · ${entry.dailyResetLabel || '11:00 TRT'}`;
                           badgeClass = 'bg-rose-500/15 border-rose-500/40 text-rose-300';
                         } else if (entry.status === 'invalid') {
                           statusLabel = 'Geçersiz';
@@ -1032,7 +1170,7 @@ export function SettingsModal({
 
                         return (
                           <li
-                            key={entry.id}
+                            key={entry.id || String(idx)}
                             className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-[#12101E] border border-[#2A2442]/80 text-xs"
                           >
                             <div className="min-w-0 flex-1 flex items-center gap-2">
@@ -1040,7 +1178,7 @@ export function SettingsModal({
                                 #{idx + 1}
                               </span>
                               <span className="text-[#E2E8F0] font-mono text-[11px] truncate">
-                                {entry.masked}
+                                {entry.masked || '••••'}
                               </span>
                             </div>
 
@@ -1056,7 +1194,7 @@ export function SettingsModal({
                                 type="button"
                                 aria-label={`Anahtar #${idx + 1} sil`}
                                 title="Anahtarı sil"
-                                onClick={() => removeLocalGeminiKey(entry.id)}
+                                onClick={() => entry.id && removeLocalGeminiKey(entry.id)}
                                 className="min-h-[28px] min-w-[28px] rounded-lg bg-[#1A172B] hover:bg-red-500/20 text-[#94A3B8] hover:text-red-300 inline-flex items-center justify-center transition-colors"
                               >
                                 <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
@@ -1127,21 +1265,22 @@ export function SettingsModal({
                     <Database className="w-3.5 h-3.5 text-[#A855F7]" aria-hidden="true" />
                     <span>Sunucu Havuzu (Varsayılan Yedek)</span>
                   </div>
-                  {poolSnapshot && (
+                  {safeServerPool && (
                     <span className="text-[11px] text-[#C4B5FD] tabular-nums">
-                      {poolSnapshot.availableKeys}/{poolSnapshot.totalKeys} hazır
+                      {safeServerPool.availableKeys}/{safeServerPool.totalKeys} hazır
                     </span>
                   )}
                 </div>
 
-                {poolSnapshot && poolSnapshot.keys.length > 0 ? (
+                {safeServerPoolKeys.length > 0 ? (
                   <ul className="space-y-1.5">
-                    {poolSnapshot.keys.map((entry) => {
+                    {safeServerPoolKeys.map((entry, idx) => {
+                      if (!entry) return null;
                       const statusLabel =
                         entry.status === 'active'
                           ? 'Aktif'
                           : entry.status === 'rate_limited'
-                          ? `Kota Doldu (${entry.cooldownRemainingSec}s)`
+                          ? `Kota Doldu (${entry.cooldownRemainingSec || 0}s)`
                           : 'Beklemede';
                       const badgeClass =
                         entry.status === 'active'
@@ -1151,10 +1290,12 @@ export function SettingsModal({
                           : 'bg-[#8B5CF6]/15 border-[#8B5CF6]/35 text-[#C4B5FD]';
                       return (
                         <li
-                          key={entry.id}
+                          key={entry.id || String(idx)}
                           className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#12101E] border border-[#2A2442]/80 text-xs"
                         >
-                          <span className="text-[#E2E8F0] font-medium truncate">{entry.label}</span>
+                          <span className="text-[#E2E8F0] font-medium truncate">
+                            {entry.label || `Anahtar #${idx + 1}`}
+                          </span>
                           <span
                             className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold whitespace-nowrap ${badgeClass}`}
                           >
@@ -1170,7 +1311,7 @@ export function SettingsModal({
                   </p>
                 )}
 
-                {poolSnapshot && poolSnapshot.keys.some((k) => k.status === 'rate_limited') && (
+                {safeServerPoolKeys.some((k) => k && k.status === 'rate_limited') && (
                   <button
                     type="button"
                     disabled={resettingPool}
@@ -1184,8 +1325,9 @@ export function SettingsModal({
               </div>
 
               {/* Active/Paused Translation Status Shortcut inside API Tab */}
-              {translationJob &&
-                (translationJob.status === 'paused' || translationJob.status === 'translating') && (
+              {safeTranslationJob &&
+                (safeTranslationJob.status === 'paused' ||
+                  safeTranslationJob.status === 'translating') && (
                   <div className="rounded-xl bg-[#0D0B16]/85 border border-[#2A2442] p-3.5 space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
                       <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#E2E8F0]">
@@ -1193,15 +1335,17 @@ export function SettingsModal({
                         <span>Bekleyen Çeviri İşi</span>
                       </div>
                       <span className="text-[11px] text-[#C4B5FD] tabular-nums">
-                        {translationJob.done}/{translationJob.total} bölüm
+                        {safeTranslationJob.done ?? 0}/{safeTranslationJob.total ?? 0} bölüm
                       </span>
                     </div>
-                    <div className="text-xs text-[#94A3B8] truncate">{translationJob.bookTitle}</div>
-                    {translationJob.status === 'paused' && onResumeTranslation && (
+                    <div className="text-xs text-[#94A3B8] truncate">
+                      {safeTranslationJob.bookTitle || 'Adsız Kitap'}
+                    </div>
+                    {safeTranslationJob.status === 'paused' && onResumeTranslation && (
                       <button
                         type="button"
                         onClick={() => {
-                          onResumeTranslation(translationJob.bookId);
+                          onResumeTranslation(safeTranslationJob.bookId);
                           onClose();
                         }}
                         className="min-h-[38px] w-full px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"

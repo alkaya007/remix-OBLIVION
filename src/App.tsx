@@ -67,6 +67,7 @@ import { LibraryBackupModal } from './components/LibraryBackupModal';
 import { MobileBottomTabBar, type MainTab } from './components/MainTabBar';
 import { WebScraperScreen } from './components/WebScraperScreen';
 import { BookEditorScreen } from './components/BookEditorScreen';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { SettingsModal } from './components/SettingsModal';
 import { AccessPinModal } from './components/AccessPinModal';
 import { OfflineIndicator } from './components/PWAInstallButton';
@@ -117,6 +118,7 @@ export default function App() {
   const [deleteTarget, setDeleteTarget] = useState<Book | null>(null);
   const [backupModalOpen, setBackupModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [settingsResetVersion, setSettingsResetVersion] = useState(0);
   const [accessPinModalOpen, setAccessPinModalOpen] = useState(false);
   const [pronunciationModalOpen, setPronunciationModalOpen] = useState(false);
   const [readerBarsHidden, setReaderBarsHidden] = useState(false);
@@ -1386,17 +1388,36 @@ export default function App() {
         onShowToast={showToast}
       />
 
-      {/* Settings Modal */}
-      <SettingsModal
-        open={settingsModalOpen}
-        fontSize={fontSize}
-        recapServerAvailable={recapServerAvailable}
-        translationJob={translationJob}
-        onResumeTranslation={handleResumeTranslation}
-        onChangeFontSize={handleChangeFontSize}
-        onRecapSettingChange={setRecapSettingEnabled}
-        onClose={() => setSettingsModalOpen(false)}
-      />
+      {/* Settings Modal with ErrorBoundary Protection */}
+      <ErrorBoundary
+        variant="modal"
+        title="Ayarlar Açılamadı"
+        description="Ayarlar ekranı açılırken beklenmeyen bir hata oluştu. Kütüphaneye dönebilir veya ayarları sıfırlayıp tekrar deneyebilirsiniz."
+        resetKey={`${settingsModalOpen}-${settingsResetVersion}`}
+        onReturnToLibrary={() => {
+          setSettingsModalOpen(false);
+          setScreen('library');
+          setMainTab('library');
+        }}
+        onResetSettings={() => {
+          setFontSize(DEFAULT_FONT_SIZE);
+          setRecapSettingEnabled(true);
+          setSettingsResetVersion((prev) => prev + 1);
+          showToast('Ayarlar varsayılan değerlere sıfırlandı.');
+        }}
+      >
+        <SettingsModal
+          key={settingsResetVersion}
+          open={settingsModalOpen}
+          fontSize={fontSize}
+          recapServerAvailable={recapServerAvailable}
+          translationJob={translationJob}
+          onResumeTranslation={handleResumeTranslation}
+          onChangeFontSize={handleChangeFontSize}
+          onRecapSettingChange={setRecapSettingEnabled}
+          onClose={() => setSettingsModalOpen(false)}
+        />
+      </ErrorBoundary>
 
       {/* Optional Server Access PIN Modal */}
       <AccessPinModal

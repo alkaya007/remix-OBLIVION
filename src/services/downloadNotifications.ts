@@ -4,16 +4,24 @@ const DOWNLOAD_NOTIFICATION_KEY = 'oblivion_download_notifications';
 export const DOWNLOAD_NOTIFICATION_TAG = 'oblivion-download-progress';
 
 export function isDownloadNotificationSupported(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    'Notification' in window &&
-    'serviceWorker' in navigator
-  );
+  try {
+    return (
+      typeof window !== 'undefined' &&
+      'Notification' in window &&
+      'serviceWorker' in navigator
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function getDownloadNotificationPermission(): NotificationPermission | 'unsupported' {
   if (!isDownloadNotificationSupported()) return 'unsupported';
-  return Notification.permission;
+  try {
+    return Notification.permission;
+  } catch {
+    return 'unsupported';
+  }
 }
 
 export function isDownloadNotificationsEnabled(): boolean {
