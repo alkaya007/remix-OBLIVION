@@ -136,6 +136,35 @@ export async function inspectNovelHtml(
   return data;
 }
 
+export async function fetchRawHtmlSource(
+  rawUrl: string
+): Promise<{ finalUrl: string; html: string }> {
+  const trimmed = rawUrl.trim();
+  const normalizedUrl =
+    trimmed.startsWith('http://') || trimmed.startsWith('https://')
+      ? trimmed
+      : `https://${trimmed}`;
+
+  const res = await apiFetch('/api/fetch-html', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: normalizedUrl })
+  });
+  const data = await readApiJson<{ finalUrl?: string; html?: string; blocked?: boolean }>(res);
+  if (!res.ok || data.error || typeof data.html !== 'string') {
+    const message = data.error || 'Sayfa HTML kaynağı getirilemedi.';
+    throw new InspectApiError(
+      message,
+      res.status,
+      isBlockedMessageOrStatus(res.status, message, data.blocked)
+    );
+  }
+  return {
+    finalUrl: data.finalUrl || normalizedUrl,
+    html: data.html
+  };
+}
+
 function normalizeUrlForCompare(url: string): string {
   try {
     const u = new URL(url.trim());

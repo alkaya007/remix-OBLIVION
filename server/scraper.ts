@@ -2721,3 +2721,49 @@ export async function fetchChapterContent(rawUrl: string): Promise<ExtractedChap
     throw relayErr;
   }
 }
+
+export async function fetchRawHtmlSource(rawUrl: string): Promise<{
+  finalUrl: string;
+  html: string;
+}> {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed) {
+    throw new ScraperError('Lütfen geçerli bir sayfa adresi (URL) girin.', 400);
+  }
+  const normalizedUrl =
+    trimmed.startsWith('http://') || trimmed.startsWith('https://')
+      ? trimmed
+      : `https://${trimmed}`;
+
+  const direct = await safeFetchDirect(normalizedUrl, MAX_HTML_BYTES, {}, 10_000);
+  const html = direct.buffer.toString('utf-8');
+  const blocked =
+    direct.isBlocked ||
+    direct.isCloudflare ||
+    direct.status === 403 ||
+    direct.status === 429 ||
+    direct.status === 503 ||
+    isChallengeHtml(html);
+
+  if (blocked) {
+    const blockedStatus =
+      direct.status === 403 || direct.status === 429 || direct.status === 503
+        ? direct.status
+        : 403;
+    throw new ScraperError(
+      'Bu site otomatik HTML çekmeyi engelliyor (Cloudflare). Aşağıdaki Tarayıcı İçi İndirici (Yer İmi) kodunu kullanın.',
+      blockedStatus,
+      true
+    );
+  }
+
+  if (!html.trim()) {
+    throw new ScraperError('Sayfadan boş HTML yanıtı döndü.', 502);
+  }
+
+  return {
+    finalUrl: direct.finalUrl,
+    html
+  };
+}
+

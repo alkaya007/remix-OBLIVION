@@ -7,6 +7,7 @@ import express from 'express';
 import { GoogleGenAI, Type } from '@google/genai';
 import {
   fetchChapterContent,
+  fetchRawHtmlSource,
   inspectNovelFromHtml,
   inspectNovelUrl,
   ScraperError
@@ -1678,6 +1679,39 @@ async function startServer() {
           'Bölüm içeriği alınırken bir hata oluştu.',
           err
         );
+        res.status(status).json({ error: message, blocked });
+      }
+    }
+  );
+
+  app.post(
+    '/api/fetch-html',
+    scraperRateLimiter,
+    requireOptionalAccessPin,
+    async (req, res) => {
+      try {
+        const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+        if (!url) {
+          res.status(400).json({ error: 'Lütfen geçerli bir web adresi (URL) girin.', blocked: false });
+          return;
+        }
+        const result = await fetchRawHtmlSource(url);
+        res.json(result);
+      } catch (err: unknown) {
+        console.error('Fetch raw HTML API error:', err);
+        const status = err instanceof ScraperError ? err.statusCode : 400;
+        const blocked =
+          (err instanceof ScraperError && err.isCloudflareBlocked) ||
+          status === 403 ||
+          status === 429 ||
+          status === 503;
+        const message = blocked
+          ? 'Bu site otomatik HTML çekmeyi engelliyor (Cloudflare). Aşağıdaki Tarayıcı İçi İndirici (Yer İmi) kodunu kullanın.'
+          : getSafePublicErrorMessage(
+              status,
+              'Sayfanın HTML kaynağı getirilemedi.',
+              err
+            );
         res.status(status).json({ error: message, blocked });
       }
     }

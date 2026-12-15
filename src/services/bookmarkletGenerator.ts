@@ -4,108 +4,14 @@ export interface BookmarkletOptions {
   delayMs?: number;
 }
 
+const EXACT_BOOKMARKLET_CODE =
+  'javascript:(async()=>{const b=location.origin+location.pathname.replace(/\\/$/,"")+"/";const s=parseInt(prompt("Başlangıç bölümü:","1")||"0");const e=parseInt(prompt("Bitiş bölümü:","250")||"0");if(!s||!e)return;const d=document.createElement("div");d.style="position:fixed;top:10px;left:10px;right:10px;z-index:999999;background:#111;color:#0f0;padding:15px;border-radius:12px;font-family:sans-serif;font-size:14px;box-shadow:0 4px 20px #000";document.body.appendChild(d);let out="";for(let i=s;i<=e;i++){d.innerText=`İndiriliyor: ${i} / ${e}`;try{const r=await fetch(b+i);const h=await r.text();const doc=new DOMParser().parseFromString(h,"text/html");const ps=[...doc.querySelectorAll("p")].map(p=>p.innerText.trim()).filter(t=>t.length>20&&!t.includes("Yorum yapmak için")&&!t.includes("Hakaret/taciz"));const title=(doc.querySelector("h1")?.innerText||`Bölüm ${i}`).trim();out+=`\\n\\n=== ${title} ===\\n\\n`+ps.join("\\n\\n");}catch(err){out+=`\\n\\n=== Bölüm ${i} (Hata) ===\\n\\n`;}await new Promise(r=>setTimeout(r,350));}const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([out],{type:"text/plain;charset=utf-8"}));const slug=location.pathname.split("/").filter(Boolean).pop()||"Novel";a.download=`${slug}_${s}-${e}.txt`;a.click();d.innerText="Tamamlandı! Dosya indirildi.";})();';
+
 /**
- * Generates a compact, URI-encoded, Trusted-Types-safe Chrome bookmarklet
- * (zero '#', zero bare '%', zero innerHTML, wrapped in try/catch + void(0))
- * optimized for Android Chrome Omnibox / clipboard limits.
+ * Generates the single-line Chrome bookmarklet code.
  */
-export function generateNovelBookmarklet(options: BookmarkletOptions = {}): string {
-  const startPreset =
-    typeof options.startChapter === 'number' && options.startChapter >= 1
-      ? Math.floor(options.startChapter)
-      : 1;
-  const endPreset =
-    typeof options.endChapter === 'number' && options.endChapter >= startPreset
-      ? Math.floor(options.endChapter)
-      : 0;
-  const delayMs =
-    typeof options.delayMs === 'number' && options.delayMs >= 100 && options.delayMs <= 5000
-      ? Math.floor(options.delayMs)
-      : 450;
-
-  const lines = [
-    '(function(){try{',
-    'var D=document,L=location,W=window,old=D.getElementById(\'obl_bm\');',
-    'if(old){old.style.display=\'flex\';return;}',
-    `var PS=${startPreset},PE=${endPreset},DL=${delayMs};`,
-    'var tx=function(s){return String(s||\'\').replace(/\\s+/g,\' \').trim();};',
-    'var E=function(t,c,p,x){var e=D.createElement(t);if(c)e.style.cssText=c;if(x!=null)e.textContent=x;if(p)p.appendChild(e);return e;};',
-    'var ct=/(^|\\s)(bölüm|bolum|chapter|ch\\.|cilt|kısım|part|episode|ep\\.)(\\s|$|\\d)|^\\d+(\\s*[:.\\-]|$)/i;',
-    'var cp=/([\\/\\-_])(bolum|chapter|ch|part|ep|episode)[\\/\\-_]?\\d+/i;',
-    'var ex=/\\/(tag|tags|etiket|category|genre|author|yazar|login|register|feed|rss|search|contact|privacy|about|comments|share|library|facebook|twitter|instagram|discord)\\b/i;',
-    'var getL=function(){',
-    'var B=new URL(L.href),S={},A=[],as=D.querySelectorAll(\'a[href]\'),i,a,h,u,cu,lt;',
-    'for(i=0;i<as.length;i++){',
-    'a=as[i];h=(a.getAttribute(\'href\')||\'\').trim();',
-    'if(!h||h[0]===\'\\x23\'||!h.indexOf(\'javascript:\')||!h.indexOf(\'mailto:\'))continue;',
-    'try{u=new URL(h,B);}catch(z){continue;}',
-    'if((u.protocol!==\'http:\'&&u.protocol!==\'https:\')||u.origin!==B.origin)continue;',
-    'u.hash=\'\';cu=u.href;if(cu===B.origin+B.pathname+B.search||S[cu])continue;',
-    'lt=tx(a.textContent||a.getAttribute(\'title\')||\'\');',
-    'if(!lt||lt.length>150||ex.test(u.pathname))continue;',
-    'if(!a.closest(\'nav,footer,.menu,.sidebar,.social\')&&(ct.test(lt)||cp.test(u.pathname)||(a.closest(\'.chapter-list,.list-chapter,.chapters-list,.wp-manga-chapter,[id=chapterlist],.eplister,.chapter-item,main,article\')&&lt.length>=2))){',
-    'S[cu]=1;var m=lt.match(/\\d+/)||u.pathname.match(/(\\d+)/);A.push({u:cu,t:lt,n:m?+m[0]:null});',
-    '}}',
-    'var ns=A.map(function(x){return x.n;}).filter(function(n){return n!==null&&!isNaN(n);});',
-    'if(ns.length>=3){var ds=0;for(i=1;i<ns.length;i++)if(ns[i]<ns[i-1])ds++;if(ds>ns.length*0.65)A.reverse();}',
-    'return A;};',
-    'var nx=function(dc){try{var sc=dc.getElementById(\'__NEXT_DATA__\');if(!sc||!sc.textContent)return \'\';var d=JSON.parse(sc.textContent),q=[d],v=0,best=\'\';while(q.length&&v++<800){var o=q.shift();if(!o||typeof o!==\'object\')continue;if(Array.isArray(o)){if(o.length>=2&&o.every(function(x){return typeof x===\'string\';})){var j=o.map(tx).filter(Boolean).join(\'\\n\\n\');if(j.length>best.length)best=j;}for(var i=0;i<Math.min(o.length,25);i++)q.push(o[i]);}else{for(var k in o){if(!Object.prototype.hasOwnProperty.call(o,k))continue;var val=o[k],lk=k.toLowerCase();if(typeof val===\'string\'&&val.length>=160&&(lk===\'content\'||lk===\'chaptercontent\'||lk===\'body\'||lk===\'text\'||val.indexOf(\'\\n\')>=0||val.indexOf(\'p>\')>=0)){var st=val.replace(/\\x3c[^>]+>/g,\'\\n\').split(/\\n+/).map(tx).filter(Boolean).join(\'\\n\\n\');if(st.length>best.length)best=st;}else if(val&&typeof val===\'object\')q.push(val);}}}return best;}catch(z){return \'\';}};',
-    'var ext=function(dc,fb){',
-    'var te=dc.querySelector(\'.chapter-title,.chr-title,.entry-title,h1,h2\'),tt=tx((te&&te.textContent)||fb||dc.title||\'Bölüm\');',
-    'var nTxt=nx(dc);',
-    'var kl=dc.querySelectorAll(\'script,style,noscript,iframe,nav,header,footer,aside,svg,.comments,[id=comments],.comments-area,.comment-list,[class*=comment],[id*=comment],.ads,.chapter-nav,.nav-links,.navigation,.menu,.navbar,.site-footer,.cookie-banner\'),i;',
-    'for(i=0;i<kl.length;i++)if(kl[i].parentNode)kl[i].parentNode.removeChild(kl[i]);',
-    'var bs=dc.querySelector(\'[id=chapter-content],.chapter-content,.reading-content,[id=chr-content],.chr-c,.epcontent,.entry-content,.post-content,article,main,[id=content]\')||dc.body;',
-    'var ps=bs?bs.querySelectorAll(\'p,h1,h2,h3,blockquote\'):[],bl=[],pt;',
-    'for(i=0;i<ps.length;i++){pt=tx(ps[i].textContent);if(pt&&!/^(önceki|sonraki|prev|next|içindekiler|yorumlar|yorum yaz)$/i.test(pt))bl.push(pt);}',
-    'var dm=bl.join(\'\\n\\n\');if((!dm||dm.length<180)&&nTxt.length>dm.length)dm=nTxt;',
-    'if(!dm&&bs)dm=String(bs.innerText||bs.textContent||\'\').split(/\\n+/).map(tx).filter(Boolean).join(\'\\n\\n\');',
-    'return{title:tt,content:dm||\'(Metin bulunamadı.)\'};};',
-    'var nT=tx((D.querySelector(\'h1\')&&D.querySelector(\'h1\').textContent)||D.title||L.hostname);',
-    'var lk=getL(),R=\'rgb(\',B=\'border:1px solid \'+R+\'56,48,88);\',FG=R+\'226,232,240)\',C=\'padding:8px;border-radius:8px;box-sizing:border-box;\';',
-    'var rt=E(\'div\',\'position:fixed;inset:0;z-index:2147483647;background:rgba(9,8,14,.86);display:flex;align-items:center;justify-content:center;padding:12px;font-family:sans-serif;color:\'+FG,D.documentElement||D.body);rt.id=\'obl_bm\';',
-    'var cd=E(\'div\',\'width:100%;max-width:380px;max-height:90vh;overflow-y:auto;background:\'+R+\'18,16,30);\'+B+\'border-radius:14px;padding:14px;display:flex;flex-direction:column;gap:8px\',rt);',
-    'var hd=E(\'div\',\'display:flex;justify-content:space-between;align-items:center\',cd),tb=E(\'div\',\'\',hd);',
-    'E(\'div\',\'font-size:15px;font-weight:700\',tb,\'OBLIVION İndirici\');',
-    'var sb=E(\'div\',\'font-size:12px;color:\'+R+\'167,139,250)\',tb,lk.length+\' bölüm bulundu\');',
-    'var cl=E(\'button\',C+B+\'background:\'+R+\'29,25,48);color:\'+FG+\';min-width:36px;cursor:pointer\',hd,\'×\');cl.type=\'button\';',
-    'E(\'div\',\'font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap\',cd,nT);',
-    'var gr=E(\'div\',\'display:grid;grid-template-columns:1fr 1fr;gap:8px\',cd);',
-    'var sI=E(\'input\',C+B+\'width:100%;background:\'+R+\'9,8,14);color:\'+FG,gr),eI=E(\'input\',C+B+\'width:100%;background:\'+R+\'9,8,14);color:\'+FG,gr);',
-    'var iS=Math.min(Math.max(1,PS),Math.max(1,lk.length)),iE=PE>0?Math.min(Math.max(iS,PE),Math.max(1,lk.length)):lk.length;',
-    'sI.type=eI.type=\'number\';sI.value=String(iS);eI.value=String(iE);',
-    'var bs=E(\'div\',\'display:flex;gap:8px\',cd),rv=E(\'button\',C+B+\'flex:1;background:\'+R+\'29,25,48);color:\'+FG+\';cursor:pointer\',bs,\'Ters Çevir\'),go=E(\'button\',C+\'flex:2;border:none;background:\'+R+\'139,92,246);color:\'+R+\'255,255,255);font-weight:700;cursor:pointer\',bs,\'İndir\');rv.type=go.type=\'button\';',
-    'var st=E(\'div\',\'font-size:12px;color:\'+R+\'148,163,184)\',cd,lk.length?\'Hazır.\':\'Bölüm bulunamadı. İçindekiler sayfasında çalıştırın.\');',
-    'if(!lk.length){go.disabled=true;go.style.opacity=\'0.5\';}',
-    'var sp=false,rn=false;',
-    'cl.onclick=function(){sp=true;if(rt.parentNode)rt.parentNode.removeChild(rt);};',
-    'rv.onclick=function(){if(!rn){lk.reverse();st.textContent=\'Ters çevrildi. İlk: \'+(lk[0]?lk[0].t:\'-\');}};',
-    'var wt=function(m){return new Promise(function(r){W.setTimeout(r,m);});};',
-    'go.onclick=async function(){',
-    'if(rn){sp=true;go.textContent=\'Durduruluyor...\';return;}',
-    'var a=Math.max(1,+sI.value||1),b=Math.min(lk.length,Math.max(a,+eI.value||lk.length)),tg=lk.slice(a-1,b);if(!tg.length)return;',
-    'rn=true;sp=false;go.textContent=\'Durdur ve Kaydet\';go.style.background=R+\'220,38,38)\';',
-    'var out=[],fl=0,dp=new DOMParser();',
-    'for(var i=0;i<tg.length;i++){if(sp)break;var it=tg[i];st.textContent=(i+1)+\'/\'+tg.length+\': \'+it.t;try{var rp=await fetch(it.u,{credentials:\'include\'});if(rp.status===429){await wt(3000);rp=await fetch(it.u,{credentials:\'include\'});}if(!rp.ok)throw 0;var dc=dp.parseFromString(await rp.text(),\'text/html\'),xc=ext(dc,it.t);out.push({title:it.t||xc.title,content:xc.content,sourceUrl:it.u});}catch(z){fl++;}if(i<tg.length-1&&!sp)await wt(DL);}',
-    'rn=false;go.textContent=\'İndir\';go.style.background=R+\'139,92,246)\';',
-    'if(out.length){var pk={format:\'fenrir-novel-package\',version:1,title:nT,author:L.hostname,sourceUrl:L.href,lastScrapedChapterUrl:out[out.length-1].sourceUrl,createdAt:Date.now(),chapters:out},bl=new Blob([JSON.stringify(pk)],{type:\'application/json;charset=utf-8\'}),an=E(\'a\',\'\',D.body||D.documentElement);an.href=URL.createObjectURL(bl);an.download=(tx(nT).toLowerCase().replace(/[^a-z0-9]+/g,\'-\')||\'novel\').slice(0,48)+\'.fenrir.json\';an.click();if(an.parentNode)an.parentNode.removeChild(an);st.textContent=out.length+\' bölüm indirildi\'+(fl?\' (\'+fl+\' hata)\':\'\')+\'.\';}else st.textContent=\'Bölüm çekilemedi.\';};',
-    '}catch(e){try{window.alert(\'OBLIVION Hata: \'+(e&&e.message||e));}catch(z){}}',
-    '})();void(0);'
-  ];
-
-  const rawBody = lines.join('');
-  // Encode spaces, control/URL-sensitive chars while preserving JS syntax tokens ({, }, [, ], \, |)
-  // so Android Chrome clipboard / bookmark URL inputs stay compact and never truncate.
-  const uriEncoded = rawBody
-    .replace(/%/g, '%25')
-    .replace(/#/g, '%23')
-    .replace(/\?/g, '%3F')
-    .replace(/ /g, '%20')
-    .replace(/"/g, '%22')
-    .replace(/</g, '%3C')
-    .replace(/>/g, '%3E');
-
-  return `javascript:${uriEncoded}`;
+export function generateNovelBookmarklet(_options: BookmarkletOptions = {}): string {
+  return EXACT_BOOKMARKLET_CODE;
 }
 
 interface DiscoveredBookmarkletLink {
