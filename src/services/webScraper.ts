@@ -200,22 +200,7 @@ export function detectNewChaptersAfterExisting(
     return { candidateLinks, newLinks: [], matchedBy: 'none' };
   }
 
-  // 1. Exact/normalized URL match against book.lastScrapedChapterUrl
-  if (book.lastScrapedChapterUrl) {
-    const targetNorm = normalizeUrlForCompare(book.lastScrapedChapterUrl);
-    const matchIdx = candidateLinks.findIndex(
-      (l) => normalizeUrlForCompare(l.url) === targetNorm
-    );
-    if (matchIdx >= 0) {
-      return {
-        candidateLinks,
-        newLinks: candidateLinks.slice(matchIdx + 1),
-        matchedBy: 'url'
-      };
-    }
-  }
-
-  // 2. Chapter number detection from the tail of existingChapters
+  // Extract trailing existing chapter number before evaluating URL match
   let lastExistingNum: number | null = null;
   for (let i = existingChapters.length - 1; i >= Math.max(0, existingChapters.length - 5); i--) {
     const num = extractChapterNumberFromTitle(existingChapters[i].title || '');
@@ -224,6 +209,31 @@ export function detectNewChaptersAfterExisting(
       break;
     }
   }
+
+  // 1. Exact/normalized URL match against book.lastScrapedChapterUrl (only if tail isn't truncated/missing)
+  if (book.lastScrapedChapterUrl) {
+    const targetNorm = normalizeUrlForCompare(book.lastScrapedChapterUrl);
+    const matchIdx = candidateLinks.findIndex(
+      (l) => normalizeUrlForCompare(l.url) === targetNorm
+    );
+    if (matchIdx >= 0) {
+      const matchedCandidateNum = candidateLinks[matchIdx]?.chapterNumber ?? null;
+      const urlMatchIsStale =
+        existingChapters.length < matchIdx + 1 ||
+        (lastExistingNum !== null &&
+          matchedCandidateNum !== null &&
+          lastExistingNum < matchedCandidateNum);
+      if (!urlMatchIsStale) {
+        return {
+          candidateLinks,
+          newLinks: candidateLinks.slice(matchIdx + 1),
+          matchedBy: 'url'
+        };
+      }
+    }
+  }
+
+  // 2. Chapter number detection from the tail of existingChapters
 
   if (lastExistingNum !== null) {
     let lastMatchIdx = -1;

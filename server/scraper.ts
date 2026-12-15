@@ -44,7 +44,7 @@ export class ScraperError extends Error {
 
 const FETCH_TIMEOUT_MS = 12_000;
 const RELAY_TIMEOUT_MS = 12_000;
-const CLOUDFLARE_RELAY_TIMEOUT_MS = 4_500;
+const CLOUDFLARE_RELAY_TIMEOUT_MS = 9_000;
 const COVER_TIMEOUT_MS = 4_500;
 const MAX_HTML_BYTES = 6 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
@@ -649,7 +649,8 @@ async function fetchViaBrowserRelay(
       'User-Agent': DESKTOP_CHROME_HEADERS['User-Agent'],
       Accept: 'text/plain',
       'Accept-Encoding': 'gzip, deflate, br',
-      'X-Timeout': xTimeoutSec
+      'X-Timeout': xTimeoutSec,
+      'X-No-Cache': 'true'
     },
     MAX_HTML_BYTES,
     timeoutMs
@@ -1915,6 +1916,19 @@ export async function inspectNovelUrl(rawUrl: string): Promise<InspectNovelResul
     finalUrl = direct.finalUrl;
     parsedRaw = await parseInspectFromHtmlRaw(finalUrl, direct.buffer.toString('utf-8'));
   } else {
+    let triedWpInspect = false;
+    if (direct.isCloudflare) {
+      triedWpInspect = true;
+      try {
+        const wpFast = await tryWordPressAndFeedInspect(direct.finalUrl);
+        if (wpFast && wpFast.links.length > 0) {
+          return wpFast;
+        }
+      } catch {
+        // Fall through to browser relay
+      }
+    }
+
     usedRelay = true;
     try {
       const relayTimeout = direct.isCloudflare ? CLOUDFLARE_RELAY_TIMEOUT_MS : RELAY_TIMEOUT_MS;
@@ -1923,17 +1937,22 @@ export async function inspectNovelUrl(rawUrl: string): Promise<InspectNovelResul
       parsedRaw = await parseInspectFromMarkdownRaw(finalUrl, relay.markdown);
 
       const likelyChaptersCount = parsedRaw.rawLinks.filter((l) => l.isLikelyChapter).length;
-      if ((parsedRaw.rawLinks.length === 0 || likelyChaptersCount === 0) && !direct.isCloudflare) {
+      if ((parsedRaw.rawLinks.length === 0 || likelyChaptersCount === 0) && !triedWpInspect) {
+        triedWpInspect = true;
         const wpFallback = await tryWordPressAndFeedInspect(direct.finalUrl);
         if (wpFallback && wpFallback.links.length > 0) {
           return wpFallback;
         }
       }
     } catch (relayErr) {
-      if (!direct.isCloudflare) {
-        const wpFallback = await tryWordPressAndFeedInspect(direct.finalUrl);
-        if (wpFallback && wpFallback.links.length > 0) {
-          return wpFallback;
+      if (!triedWpInspect) {
+        try {
+          const wpFallback = await tryWordPressAndFeedInspect(direct.finalUrl);
+          if (wpFallback && wpFallback.links.length > 0) {
+            return wpFallback;
+          }
+        } catch {
+          // Ignore WP fallback error
         }
       }
       if (direct.isCloudflare && relayErr instanceof ScraperError) {
@@ -2803,9 +2822,11 @@ export async function fetchChapterContent(
     return extractChapterFromHtml(direct.finalUrl, html);
   }
 
+  let triedWpChapter = false;
   try {
     const origin = new URL(direct.finalUrl).origin;
     if (getCachedWpOrigin(origin)?.preferWpFirst) {
+      triedWpChapter = true;
       const wpFast = await tryWordPressAndFeedChapter(direct.finalUrl);
       if (wpFast) return wpFast;
     }
@@ -2818,10 +2839,14 @@ export async function fetchChapterContent(
     const relay = await fetchViaBrowserRelay(direct.finalUrl, relayTimeout);
     return extractChapterFromMarkdown(relay.finalUrl, relay.markdown);
   } catch (relayErr) {
-    if (!direct.isCloudflare) {
-      const wpFallback = await tryWordPressAndFeedChapter(direct.finalUrl);
-      if (wpFallback) {
-        return wpFallback;
+    if (!triedWpChapter) {
+      try {
+        const wpFallback = await tryWordPressAndFeedChapter(direct.finalUrl);
+        if (wpFallback) {
+          return wpFallback;
+        }
+      } catch {
+        // Ignore WP fallback error
       }
     }
     if (direct.isCloudflare) {

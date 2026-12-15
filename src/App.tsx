@@ -184,6 +184,7 @@ export default function App() {
     book: Book;
     chapters: Array<{ title: string; content: string }>;
     embeddedImages?: Array<{ id: string; blob: Blob; mimeType: string }>;
+    lastScrapedChapterUrl?: string | null;
   } | null>(null);
 
   const showToast = useCallback((message: string, isError = false) => {
@@ -660,7 +661,8 @@ export default function App() {
     async (
       bookId: string,
       chaptersToAppend: Array<{ title: string; content: string }>,
-      embeddedImages?: Array<{ id: string; blob: Blob; mimeType: string }>
+      embeddedImages?: Array<{ id: string; blob: Blob; mimeType: string }>,
+      lastScrapedChapterUrl?: string | null
     ) => {
       if (chaptersToAppend.length === 0) {
         showToast('Eklenecek yeni bölüm bulunamadı.');
@@ -669,12 +671,20 @@ export default function App() {
       setLoadingMessage('Bölümler ekleniyor...');
       try {
         const res = await FenrirDB.appendChaptersToBook(bookId, chaptersToAppend, {
-          embeddedImages
+          embeddedImages,
+          ...(lastScrapedChapterUrl ? { lastScrapedChapterUrl } : {})
         });
         if (res) {
           setDetailBook((prev) =>
-            prev && prev.id === bookId ? { ...prev, totalChapters: res.totalChapters } : prev
+            prev && prev.id === bookId
+              ? {
+                  ...prev,
+                  totalChapters: res.totalChapters,
+                  ...(lastScrapedChapterUrl ? { lastScrapedChapterUrl } : {})
+                }
+              : prev
           );
+          void loadLibrary();
           showToast(`${res.addedCount} yeni bölüm eklendi.`);
         }
       } catch (err) {
@@ -683,7 +693,7 @@ export default function App() {
         setLoadingMessage(null);
       }
     },
-    [showToast]
+    [loadLibrary, showToast]
   );
 
   const handleAppendFile = useCallback(
@@ -697,26 +707,41 @@ export default function App() {
           parsed = await parseEpubFile(file);
         } else if (ext === 'txt') {
           parsed = await parseTxtFile(file);
+        } else if (ext === 'json' || file.type === 'application/json') {
+          const pkg = await parseBookmarkletJsonPackage(file);
+          parsed = {
+            book: pkg.book,
+            chapters: pkg.chapters
+          };
         } else {
-          throw new Error(`Desteklenmeyen dosya biçimi: .${ext}`);
+          throw new Error(
+            `Desteklenmeyen dosya biçimi: .${ext || '?'} (.epub, .txt veya .json seçin)`
+          );
         }
 
         if (!parsed.chapters || parsed.chapters.length === 0) {
           throw new Error('Dosyada eklenecek bölüm bulunamadı.');
         }
 
+        const lastScrapedChapterUrl = parsed.book.lastScrapedChapterUrl || null;
         const existingCount = detailBook.totalChapters || 0;
         if (parsed.chapters.length > existingCount) {
           setLoadingMessage(null);
           setAppendPrompt({
             book: detailBook,
             chapters: parsed.chapters,
-            embeddedImages: parsed.embeddedImages
+            embeddedImages: parsed.embeddedImages,
+            lastScrapedChapterUrl
           });
           return;
         }
 
-        await executeAppendChapters(detailBook.id, parsed.chapters, parsed.embeddedImages);
+        await executeAppendChapters(
+          detailBook.id,
+          parsed.chapters,
+          parsed.embeddedImages,
+          lastScrapedChapterUrl
+        );
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Bölümler eklenemedi.', true);
       } finally {
@@ -1370,15 +1395,20 @@ export default function App() {
         cancelLabel="Tümünü Sona Ekle"
         onConfirm={() => {
           if (!appendPrompt) return;
-          const { book, chapters, embeddedImages } = appendPrompt;
+          const { book, chapters, embeddedImages, lastScrapedChapterUrl } = appendPrompt;
           setAppendPrompt(null);
-          void executeAppendChapters(book.id, chapters.slice(book.totalChapters), embeddedImages);
+          void executeAppendChapters(
+            book.id,
+            chapters.slice(book.totalChapters),
+            embeddedImages,
+            lastScrapedChapterUrl
+          );
         }}
         onCancel={() => {
           if (!appendPrompt) return;
-          const { book, chapters, embeddedImages } = appendPrompt;
+          const { book, chapters, embeddedImages, lastScrapedChapterUrl } = appendPrompt;
           setAppendPrompt(null);
-          void executeAppendChapters(book.id, chapters, embeddedImages);
+          void executeAppendChapters(book.id, chapters, embeddedImages, lastScrapedChapterUrl);
         }}
         onDismiss={() => setAppendPrompt(null)}
       />

@@ -1008,13 +1008,13 @@ export function BookDetailScreen({
               className="min-h-[44px] w-full px-4 py-2.5 rounded-xl bg-[#12101E]/85 hover:bg-[#1A172B] border border-[#2A2442] text-sm font-medium text-[#E2E8F0] inline-flex items-center justify-center gap-2 transition-colors"
             >
               <FilePlus2 className="w-4 h-4 text-[#A855F7]" aria-hidden="true" />
-              <span>Yeni Bölüm Ekle (.epub / .txt)</span>
+              <span>Yeni Bölüm Ekle (.epub / .txt / .json)</span>
             </button>
 
             <input
               ref={appendInputRef}
               type="file"
-              accept=".epub,.txt"
+              accept=".epub,.txt,.json,application/json"
               hidden
               onChange={(e) => {
                 const file = e.target.files?.[0];

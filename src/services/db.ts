@@ -3383,16 +3383,22 @@ export async function replaceBookChapters(
 
           const oldMetaReq = metaStore.index('bookId').getAll(IDBKeyRange.only(bookId));
           const oldOrigReq = origStore.index('bookId').getAll(IDBKeyRange.only(bookId));
+          const oldMetaKeysReq = metaStore.index('bookId').getAllKeys(IDBKeyRange.only(bookId));
+          const oldBodyKeysReq = bodyStore.index('bookId').getAllKeys(IDBKeyRange.only(bookId));
+          const oldOrigKeysReq = origStore.index('bookId').getAllKeys(IDBKeyRange.only(bookId));
           const progReq = progStore.get(bookId);
 
           let oldMetas: ChapterMeta[] = [];
           let oldOrigs: ChapterOriginalRecord[] = [];
+          let oldMetaKeys: IDBValidKey[] = [];
+          let oldBodyKeys: IDBValidKey[] = [];
+          let oldOrigKeys: IDBValidKey[] = [];
           let idbProgress: ReadingProgressRecord | undefined;
           let readsDone = 0;
 
           const finishReplace = () => {
             readsDone++;
-            if (readsDone < 3) return;
+            if (readsDone < 6) return;
 
             const oldMetaByIndex = new Map<number, ChapterMeta>();
             for (const m of oldMetas) {
@@ -3404,10 +3410,16 @@ export async function replaceBookChapters(
               oldOrigByChId.set(o.id, o);
             }
 
-            // Delete existing chapter rows for bookId
-            deleteByBookIdIndex(metaStore, bookId);
-            deleteByBookIdIndex(bodyStore, bookId);
-            deleteByBookIdIndex(origStore, bookId);
+            // Synchronously delete all previous keys before writing new records
+            for (const key of oldMetaKeys) {
+              metaStore.delete(key);
+            }
+            for (const key of oldBodyKeys) {
+              bodyStore.delete(key);
+            }
+            for (const key of oldOrigKeys) {
+              origStore.delete(key);
+            }
 
             const prevReadSet = new Set(normalizeReadChapters(book.readChapters, book.totalChapters));
             const nextReadChapters: number[] = [];
@@ -3528,6 +3540,13 @@ export async function replaceBookChapters(
               nextLastParagraphIndex = nextProgressRecord.paragraphIndex;
             }
 
+            const prevTotalChapters = book.totalChapters || oldMetas.length || 0;
+            const lastEditedChapter = chapters[chapters.length - 1];
+            const trailingDeletedOrReordered =
+              chapters.length < prevTotalChapters ||
+              (prevTotalChapters > 0 &&
+                lastEditedChapter?.previousIndex !== prevTotalChapters - 1);
+
             updatedBook = normalizeBook({
               ...book,
               totalChapters: chapters.length,
@@ -3535,7 +3554,10 @@ export async function replaceBookChapters(
               scrollProgress: nextScrollProgress,
               lastParagraphIndex: nextLastParagraphIndex,
               readChapters: nextReadChapters,
-              highlights: remappedHighlights
+              highlights: remappedHighlights,
+              lastScrapedChapterUrl: trailingDeletedOrReordered
+                ? null
+                : book.lastScrapedChapterUrl ?? null
             });
             bookStore.put(updatedBook);
           };
@@ -3546,6 +3568,18 @@ export async function replaceBookChapters(
           };
           oldOrigReq.onsuccess = () => {
             oldOrigs = (oldOrigReq.result || []) as ChapterOriginalRecord[];
+            finishReplace();
+          };
+          oldMetaKeysReq.onsuccess = () => {
+            oldMetaKeys = oldMetaKeysReq.result || [];
+            finishReplace();
+          };
+          oldBodyKeysReq.onsuccess = () => {
+            oldBodyKeys = oldBodyKeysReq.result || [];
+            finishReplace();
+          };
+          oldOrigKeysReq.onsuccess = () => {
+            oldOrigKeys = oldOrigKeysReq.result || [];
             finishReplace();
           };
           progReq.onsuccess = () => {
@@ -3568,25 +3602,6 @@ export async function replaceBookChapters(
     writeReadingProgressMirror(mirrorProgressToWrite);
   }
   return result;
-}
-
-function deleteBookInlineImagesOnly(
-  store: IDBObjectStore,
-  bookId: string,
-  preserveCoverId: string | null
-): void {
-  const index = store.index('bookId');
-  const req = index.openCursor(IDBKeyRange.only(bookId));
-  req.onsuccess = (event) => {
-    const cursor = (event.target as IDBRequest<IDBCursorWithValue | null>).result;
-    if (cursor) {
-      const val = cursor.value as ImageRecord | undefined;
-      if (!preserveCoverId || (val?.id !== preserveCoverId && val?.kind !== 'cover')) {
-        cursor.delete();
-      }
-      cursor.continue();
-    }
-  };
 }
 
 export async function restoreBookEntry(
@@ -3662,119 +3677,173 @@ export async function restoreBookEntry(
             exists &&
             !backupHasCover &&
             Boolean(existingBook?.coverImageId || existingBook?.cover);
+          const preserveCoverId = preserveExistingCover
+            ? existingBook?.coverImageId || `cover_${effectiveId}`
+            : null;
 
-          if (exists) {
-            deleteByBookIdIndex(metaStore, effectiveId);
-            deleteByBookIdIndex(bodyStore, effectiveId);
-            deleteByBookIdIndex(origStore, effectiveId);
-            deleteBookInlineImagesOnly(
-              imgStore,
-              effectiveId,
-              preserveExistingCover ? existingBook?.coverImageId || `cover_${effectiveId}` : null
-            );
-          }
+          const writeRestoredBookAndChapters = () => {
+            let finalCoverUrl: string | null = null;
+            let finalCoverImageId: string | null = null;
 
-          let finalCoverUrl: string | null = null;
-          let finalCoverImageId: string | null = null;
-
-          if (coverResolved.coverRecord) {
-            imgStore.put(coverResolved.coverRecord);
-            finalCoverUrl = null;
-            finalCoverImageId = coverResolved.coverImageId;
-          } else if (backupHasCover) {
-            finalCoverUrl = coverResolved.coverUrl;
-            finalCoverImageId = null;
-          } else if (preserveExistingCover) {
-            finalCoverUrl = existingBook?.cover ?? null;
-            finalCoverImageId = existingBook?.coverImageId ?? null;
-          } else if (generatedFallbackCoverRecord) {
-            imgStore.put(generatedFallbackCoverRecord);
-            finalCoverUrl = null;
-            finalCoverImageId = generatedFallbackCoverRecord.id;
-          }
-
-          const normalizedBook = normalizeBook({
-            ...book,
-            id: effectiveId,
-            addedAt: exists
-              ? existingBook?.addedAt ?? book.addedAt ?? book.createdAt ?? now
-              : book.addedAt ?? book.createdAt ?? now,
-            lastActivityAt: exists
-              ? Math.max(existingBook?.lastActivityAt || 0, book.lastActivityAt || 0) ||
-                undefined
-              : book.lastActivityAt ??
-                (typeof book.lastReadAt === 'number' ? book.lastReadAt : undefined) ??
-                now,
-            cover: finalCoverUrl,
-            coverImage: undefined,
-            coverImageId: finalCoverImageId,
-            totalChapters: sortedChapters.length
-          });
-          delete (normalizedBook as Book & { coverBase64?: unknown }).coverBase64;
-
-          let inlineImgSeq = 0;
-          sortedChapters.forEach((ch, idx) => {
-            const chRec = ch as {
-              index: number;
-              title: string;
-              content: string;
-              translationStatus?: 'pending' | 'translated' | 'faulty';
-              translatedAt?: number;
-              translationRepairAttempts?: number;
-              translationIssueReason?: string;
-              originalWordCount?: number;
-            };
-            const chId = `${effectiveId}_${idx}`;
-            const extracted = extractEmbeddedImagesFromHtml(
-              effectiveId,
-              chRec.content || '<p></p>',
-              inlineImgSeq
-            );
-            inlineImgSeq += extracted.images.length;
-
-            for (const asset of extracted.images) {
-              imgStore.put({
-                id: asset.id,
-                bookId: effectiveId,
-                kind: 'epub_image',
-                bytes: asset.bytes,
-                blob: asset.bytes ? undefined : asset.blob,
-                mimeType: asset.mimeType,
-                createdAt: now
-              } satisfies ImageRecord);
+            if (coverResolved.coverRecord) {
+              imgStore.put(coverResolved.coverRecord);
+              finalCoverUrl = null;
+              finalCoverImageId = coverResolved.coverImageId;
+            } else if (backupHasCover) {
+              finalCoverUrl = coverResolved.coverUrl;
+              finalCoverImageId = null;
+            } else if (preserveExistingCover) {
+              finalCoverUrl = existingBook?.cover ?? null;
+              finalCoverImageId = existingBook?.coverImageId ?? null;
+            } else if (generatedFallbackCoverRecord) {
+              imgStore.put(generatedFallbackCoverRecord);
+              finalCoverUrl = null;
+              finalCoverImageId = generatedFallbackCoverRecord.id;
             }
 
-            const status: ChapterTranslationStatus =
-              chRec.translationStatus === 'translated'
-                ? 'translated'
-                : chRec.translationStatus === 'faulty'
-                ? 'faulty'
-                : 'pending';
+            const normalizedBook = normalizeBook({
+              ...book,
+              id: effectiveId,
+              addedAt: exists
+                ? existingBook?.addedAt ?? book.addedAt ?? book.createdAt ?? now
+                : book.addedAt ?? book.createdAt ?? now,
+              lastActivityAt: exists
+                ? Math.max(existingBook?.lastActivityAt || 0, book.lastActivityAt || 0) ||
+                  undefined
+                : book.lastActivityAt ??
+                  (typeof book.lastReadAt === 'number' ? book.lastReadAt : undefined) ??
+                  now,
+              cover: finalCoverUrl,
+              coverImage: undefined,
+              coverImageId: finalCoverImageId,
+              totalChapters: sortedChapters.length
+            });
+            delete (normalizedBook as Book & { coverBase64?: unknown }).coverBase64;
 
-            metaStore.put({
-              id: chId,
-              bookId: effectiveId,
-              index: idx,
-              title: chRec.title || `Bölüm ${idx + 1}`,
-              status,
-              translationStatus: status,
-              wordCount: countWordsFromHtml(extracted.html),
-              isTranslated: status === 'translated',
-              hasOriginal: false,
-              translatedAt: chRec.translatedAt,
-              translationRepairAttempts: chRec.translationRepairAttempts || 0,
-              translationIssueReason: chRec.translationIssueReason,
-              originalWordCount: chRec.originalWordCount
-            } satisfies ChapterMeta);
+            let inlineImgSeq = 0;
+            sortedChapters.forEach((ch, idx) => {
+              const chRec = ch as {
+                index: number;
+                title: string;
+                content: string;
+                translationStatus?: 'pending' | 'translated' | 'faulty';
+                translatedAt?: number;
+                translationRepairAttempts?: number;
+                translationIssueReason?: string;
+                originalWordCount?: number;
+              };
+              const chId = `${effectiveId}_${idx}`;
+              const extracted = extractEmbeddedImagesFromHtml(
+                effectiveId,
+                chRec.content || '<p></p>',
+                inlineImgSeq
+              );
+              inlineImgSeq += extracted.images.length;
 
-            bodyStore.put({
-              id: chId,
-              bookId: effectiveId,
-              content: extracted.html
-            } satisfies ChapterBodyRecord);
-          });
+              for (const asset of extracted.images) {
+                imgStore.put({
+                  id: asset.id,
+                  bookId: effectiveId,
+                  kind: 'epub_image',
+                  bytes: asset.bytes,
+                  blob: asset.bytes ? undefined : asset.blob,
+                  mimeType: asset.mimeType,
+                  createdAt: now
+                } satisfies ImageRecord);
+              }
 
-          bookStore.put(normalizedBook);
+              const status: ChapterTranslationStatus =
+                chRec.translationStatus === 'translated'
+                  ? 'translated'
+                  : chRec.translationStatus === 'faulty'
+                  ? 'faulty'
+                  : 'pending';
+
+              metaStore.put({
+                id: chId,
+                bookId: effectiveId,
+                index: idx,
+                title: chRec.title || `Bölüm ${idx + 1}`,
+                status,
+                translationStatus: status,
+                wordCount: countWordsFromHtml(extracted.html),
+                isTranslated: status === 'translated',
+                hasOriginal: false,
+                translatedAt: chRec.translatedAt,
+                translationRepairAttempts: chRec.translationRepairAttempts || 0,
+                translationIssueReason: chRec.translationIssueReason,
+                originalWordCount: chRec.originalWordCount
+              } satisfies ChapterMeta);
+
+              bodyStore.put({
+                id: chId,
+                bookId: effectiveId,
+                content: extracted.html
+              } satisfies ChapterBodyRecord);
+            });
+
+            bookStore.put(normalizedBook);
+          };
+
+          if (!exists) {
+            writeRestoredBookAndChapters();
+            return;
+          }
+
+          const oldMetaKeysReq = metaStore.index('bookId').getAllKeys(IDBKeyRange.only(effectiveId));
+          const oldBodyKeysReq = bodyStore.index('bookId').getAllKeys(IDBKeyRange.only(effectiveId));
+          const oldOrigKeysReq = origStore.index('bookId').getAllKeys(IDBKeyRange.only(effectiveId));
+          const oldImgKeysReq = imgStore.index('bookId').getAllKeys(IDBKeyRange.only(effectiveId));
+
+          let oldMetaKeys: IDBValidKey[] = [];
+          let oldBodyKeys: IDBValidKey[] = [];
+          let oldOrigKeys: IDBValidKey[] = [];
+          let oldImgKeys: IDBValidKey[] = [];
+          let keyReadsDone = 0;
+
+          const finishKeyReads = () => {
+            keyReadsDone++;
+            if (keyReadsDone < 4) return;
+
+            for (const key of oldMetaKeys) {
+              metaStore.delete(key);
+            }
+            for (const key of oldBodyKeys) {
+              bodyStore.delete(key);
+            }
+            for (const key of oldOrigKeys) {
+              origStore.delete(key);
+            }
+            for (const key of oldImgKeys) {
+              const keyStr = String(key);
+              if (
+                preserveCoverId &&
+                (keyStr === preserveCoverId || keyStr === `cover_${effectiveId}`)
+              ) {
+                continue;
+              }
+              imgStore.delete(key);
+            }
+
+            writeRestoredBookAndChapters();
+          };
+
+          oldMetaKeysReq.onsuccess = () => {
+            oldMetaKeys = oldMetaKeysReq.result || [];
+            finishKeyReads();
+          };
+          oldBodyKeysReq.onsuccess = () => {
+            oldBodyKeys = oldBodyKeysReq.result || [];
+            finishKeyReads();
+          };
+          oldOrigKeysReq.onsuccess = () => {
+            oldOrigKeys = oldOrigKeysReq.result || [];
+            finishKeyReads();
+          };
+          oldImgKeysReq.onsuccess = () => {
+            oldImgKeys = oldImgKeysReq.result || [];
+            finishKeyReads();
+          };
         };
         existingReq.onerror = () => reject(existingReq.error);
 
