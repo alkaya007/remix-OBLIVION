@@ -991,21 +991,23 @@ async function startServer() {
       const model = modelsToTry[i];
       try {
         return await executeWithRequestKeyPool(req, res, 'text', (ai) =>
-          withGeminiTimeout((abortSignal) =>
-            ai.models.generateContent({
-              model,
-              contents: params.contents,
-              config: {
-                abortSignal,
-                systemInstruction: params.systemInstruction,
-                ...(params.responseSchema
-                  ? {
-                      responseMimeType: 'application/json',
-                      responseSchema: params.responseSchema as never,
-                    }
-                  : {}),
-              },
-            })
+          withGeminiTimeout(
+            (abortSignal) =>
+              ai.models.generateContent({
+                model,
+                contents: params.contents,
+                config: {
+                  abortSignal,
+                  systemInstruction: params.systemInstruction,
+                  ...(params.responseSchema
+                    ? {
+                        responseMimeType: 'application/json',
+                        responseSchema: params.responseSchema as never,
+                      }
+                    : {}),
+                },
+              }),
+            GEMINI_REQUEST_TIMEOUT_MS
           )
         );
       } catch (err) {
@@ -1265,7 +1267,10 @@ async function startServer() {
       const finishReason = response?.candidates?.[0]?.finishReason || 'STOP';
 
       if (!rawText) {
-        res.status(502).json({ error: 'Mega-Batch çeviri yanıtı boş döndü.' });
+        res.status(502).json({
+          error: 'Paket çeviri yanıtı alınamadı, tekli moda geçiliyor.',
+          code: 'MEGA_BATCH_FALLBACK',
+        });
         return;
       }
 
@@ -1276,6 +1281,17 @@ async function startServer() {
     } catch (err: unknown) {
       console.error('Mega-Batch translate API error:', err);
       const status = extractGeminiStatus(err);
+      const isTimeout =
+        status === 504 ||
+        status === 408 ||
+        /zaman aşımı|timeout|timed out/i.test(extractErrorMessageText(err));
+      if (isTimeout) {
+        res.status(502).json({
+          error: 'Paket çeviri yanıtı alınamadı, tekli moda geçiliyor.',
+          code: 'MEGA_BATCH_FALLBACK',
+        });
+        return;
+      }
       const code =
         err instanceof PoolExhaustedError
           ? err.code

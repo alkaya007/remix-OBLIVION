@@ -97,13 +97,13 @@ class TranslationApiError extends Error {
 
 const INTER_REQUEST_DELAY_MS = 1400;
 const METADATA_BATCH_SIZE = 50;
-const MEGA_BATCH_MAX_CHARS = 14000;
+const MEGA_BATCH_MAX_CHARS = 9000;
 const MEGA_BATCH_MIN_CHARS = 3500;
-const MEGA_BATCH_MAX_CHAPTERS = 5;
+const MEGA_BATCH_MAX_CHAPTERS = 3;
 const MEGA_BATCH_SINGLE_CHAPTER_HARD_LIMIT = 17000;
 const CHUNK_CHAR_LIMIT = 6500;
 const CHUNK_MAX_PARAGRAPHS = 50;
-const TRANSLATE_REQUEST_TIMEOUT_MS = 75_000;
+const TRANSLATE_REQUEST_TIMEOUT_MS = 70_000;
 
 let currentJob: TranslationJob | null = null;
 let currentAbortController: AbortController | null = null;
@@ -755,7 +755,7 @@ async function postTranslateJson<T>(
   } catch (err) {
     if (timedOut && !signal.aborted) {
       throw new TranslationApiError(
-        'Çeviri isteği zaman aşımına uğradı (75 sn). İnternet bağlantınızı kontrol edip tekrar deneyin.',
+        'Çeviri isteği zaman aşımına uğradı (70 sn). İnternet bağlantınızı kontrol edip tekrar deneyin.',
         408,
         'TIMEOUT'
       );
@@ -1328,6 +1328,38 @@ async function runTranslationForBook(
     let currentCharBudget = MEGA_BATCH_MAX_CHARS;
     let currentMaxChapters = MEGA_BATCH_MAX_CHAPTERS;
     const forceChunkedSingle = new Set<number>();
+    let consecutiveSingleServerErrors = 0;
+
+    const isTransientServerOrTimeoutError = (err: unknown): boolean => {
+      if (controller.signal.aborted) return false;
+      if (err instanceof DOMException && err.name === 'AbortError') return false;
+      if (!(err instanceof TranslationApiError)) return false;
+      if (
+        err.status === 429 ||
+        err.status === 401 ||
+        err.status === 403 ||
+        err.status === 0 ||
+        err.code === 'RATE_LIMIT' ||
+        err.code === 'ALL_KEYS_RATE_LIMITED' ||
+        err.code === 'OFFLINE' ||
+        err.code === 'NO_API_KEY' ||
+        err.code === 'ACCESS_PIN_REQUIRED'
+      ) {
+        return false;
+      }
+      if (
+        err.code === 'TIMEOUT' ||
+        err.code === 'MEGA_BATCH_FALLBACK' ||
+        err.status === 408 ||
+        err.status === 500 ||
+        err.status === 502 ||
+        err.status === 503 ||
+        err.status === 504
+      ) {
+        return true;
+      }
+      return /harici servis|yanıt vermiyor|zaman aşımı|timeout|paket çeviri/i.test(err.message);
+    };
 
     const recordCompletedOrFaultyChapter = async (
       prepared: PreparedChapterForBatch,
@@ -1456,14 +1488,50 @@ async function runTranslationForBook(
             : prev
         );
 
-        const singleResult = await translateSingleChapterChunked({
-          bookId,
-          bookTitle: book.title,
-          translationStyle: activeStyle,
-          termDictionary,
-          prepared: firstPrepared,
-          signal: controller.signal
-        });
+        let singleResult: { title: string; html: string };
+        try {
+          singleResult = await translateSingleChapterChunked({
+            bookId,
+            bookTitle: book.title,
+            translationStyle: activeStyle,
+            termDictionary,
+            prepared: firstPrepared,
+            signal: controller.signal
+          });
+        } catch (err) {
+          queue.unshift(firstIndex);
+          if (isTransientServerOrTimeoutError(err)) {
+            consecutiveSingleServerErrors++;
+            if (consecutiveSingleServerErrors < 2) {
+              setJobState((prev) =>
+                prev && prev.bookId === bookId
+                  ? {
+                      ...prev,
+                      currentChapterIndex: firstIndex,
+                      currentChapterTitle: `Sunucu yanıtı gecikti, tekrar deneniyor: ${firstChapter.title}`,
+                      updatedAt: Date.now()
+                    }
+                  : prev
+              );
+              const okRetry = await abortableDelay(2000, controller.signal);
+              if (!okRetry) {
+                await handlePauseOrFailure(pendingPauseReason || 'manual', pendingPauseMessage);
+                return;
+              }
+              continue;
+            }
+            const status = err instanceof TranslationApiError ? err.status : 502;
+            const code = err instanceof TranslationApiError ? err.code : undefined;
+            throw new TranslationApiError(
+              'Tekli bölüm çevirisi art arda 2 kez sunucu/zaman aşımı hatası verdi. Kısa bir süre sonra "Devam Et" ile kaldığınız bölümden sürdürebilirsiniz.',
+              status,
+              code
+            );
+          }
+          throw err;
+        }
+
+        consecutiveSingleServerErrors = 0;
 
         await recordCompletedOrFaultyChapter(
           firstPrepared,
@@ -1561,8 +1629,35 @@ async function runTranslationForBook(
         for (let i = packet.length - 1; i >= 0; i--) {
           queue.unshift(packet[i].chapterIndex);
         }
+
+        if (isTransientServerOrTimeoutError(err)) {
+          forceChunkedSingle.add(packet[0].chapterIndex);
+          currentCharBudget = Math.max(
+            MEGA_BATCH_MIN_CHARS,
+            Math.floor(currentCharBudget * 0.65)
+          );
+          currentMaxChapters = Math.max(1, currentMaxChapters - 1);
+          setJobState((prev) =>
+            prev && prev.bookId === bookId
+              ? {
+                  ...prev,
+                  currentChapterIndex: packet[0].chapterIndex,
+                  currentChapterTitle: `Paket yanıt vermedi, tekli moda geçiliyor: ${packet[0].originalTitle}`,
+                  updatedAt: Date.now()
+                }
+              : prev
+          );
+          const okFallback = await abortableDelay(1200, controller.signal);
+          if (!okFallback) {
+            await handlePauseOrFailure(pendingPauseReason || 'manual', pendingPauseMessage);
+            return;
+          }
+          continue;
+        }
         throw err;
       }
+
+      consecutiveSingleServerErrors = 0;
 
       const parsed = parseMegaBatchResponse(
         batchResponse.rawText,

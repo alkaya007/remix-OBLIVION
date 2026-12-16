@@ -97,6 +97,21 @@ function sleep(ms: number, job: ServerScrapeJob): Promise<void> {
 }
 
 function scheduleQueue(): void {
+  // Clean up any stale or aborted host locks so a new job for the same host is never stuck at 0
+  for (const [host, activeJobId] of Array.from(runningByHost.entries())) {
+    const activeJob = jobs.get(activeJobId);
+    if (!activeJob || activeJob.aborted || activeJob.status !== 'running') {
+      runningByHost.delete(host);
+    }
+  }
+
+  for (let i = pendingQueue.length - 1; i >= 0; i--) {
+    const queuedJob = jobs.get(pendingQueue[i]);
+    if (!queuedJob || queuedJob.aborted || queuedJob.status !== 'queued') {
+      pendingQueue.splice(i, 1);
+    }
+  }
+
   while (runningByHost.size < MAX_PARALLEL_DISTINCT_HOSTS) {
     let pickedQueueIdx = -1;
     for (let i = 0; i < pendingQueue.length; i++) {
@@ -305,8 +320,9 @@ async function executeServerJob(job: ServerScrapeJob): Promise<void> {
         ? 'İndirme durduruldu.'
         : 'Sunucu indirme kuyruğunda beklenmeyen bir hata oluştu.';
   } finally {
-    job.finishedAt = Date.now();
-    job.updatedAt = job.finishedAt;
+    const finishedAt = job.finishedAt ?? Date.now();
+    job.finishedAt = finishedAt;
+    job.updatedAt = Date.now();
     jobAbortControllers.delete(job.id);
     if (runningByHost.get(job.host) === job.id) {
       runningByHost.delete(job.host);
@@ -406,6 +422,7 @@ export function pollServerScrapeJob(
   id: string;
   host: string;
   status: ServerScrapeJobStatus;
+  queuePosition: number | null;
   total: number;
   done: number;
   savedCount: number;
@@ -422,15 +439,22 @@ export function pollServerScrapeJob(
   if (!job) return null;
   job.lastPolledAt = Date.now();
 
+  if (job.status === 'queued') {
+    scheduleQueue();
+  }
+
   const safeSince = Number.isFinite(sinceSeq) && sinceSeq >= 0 ? sinceSeq : 0;
   const safeLimit = Math.max(1, Math.min(40, Number.isFinite(limit) ? limit : 20));
   const pending = job.updates.filter((u) => u.seq > safeSince);
   const slice = pending.slice(0, safeLimit);
+  const queueIdx = job.status === 'queued' ? pendingQueue.indexOf(job.id) : -1;
+  const queuePosition = queueIdx >= 0 ? queueIdx + 1 : null;
 
   return {
     id: job.id,
     host: job.host,
     status: job.status,
+    queuePosition,
     total: job.targets.length,
     done: job.done,
     savedCount: job.savedCount,
@@ -460,13 +484,17 @@ export function stopServerScrapeJob(jobId: string): boolean {
   const job = jobs.get(jobId);
   if (!job) return false;
   abortJob(job);
-  if (job.status === 'queued') {
+  if (job.status === 'queued' || job.status === 'running') {
     job.status = 'stopped';
     job.finishedAt = Date.now();
     job.updatedAt = job.finishedAt;
     jobAbortControllers.delete(jobId);
     const idx = pendingQueue.indexOf(jobId);
     if (idx >= 0) pendingQueue.splice(idx, 1);
+    if (runningByHost.get(job.host) === jobId) {
+      runningByHost.delete(job.host);
+    }
+    scheduleQueue();
   }
   return true;
 }

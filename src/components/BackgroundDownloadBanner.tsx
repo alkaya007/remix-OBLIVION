@@ -281,10 +281,19 @@ export function BackgroundDownloadBanner({
                     {isRunning ? (
                       <>
                         {item.host !== 'unknown' ? `${item.host} · ` : ''}
-                        {item.savedCount > 0
-                          ? `${item.savedCount} bölüm kütüphanede hazır · `
-                          : 'İlk bölüm indiriliyor · '}
-                        {item.currentTitle}
+                        {item.savedCount > 0 ? (
+                          <>
+                            {`${item.savedCount} bölüm kütüphanede hazır · `}
+                            {item.currentTitle}
+                          </>
+                        ) : item.serverQueued ? (
+                          item.currentTitle || 'Sunucu kuyruğunda sıra bekleniyor...'
+                        ) : (
+                          <>
+                            {'İlk bölüm indiriliyor · '}
+                            {item.currentTitle}
+                          </>
+                        )}
                       </>
                     ) : isQueued ? (
                       <>
