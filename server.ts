@@ -19,6 +19,10 @@ import {
   stopServerScrapeJob
 } from './server/scrapeQueue.ts';
 import {
+  instantTranslateBatch,
+  InstantTranslateError
+} from './server/instantTranslate.ts';
+import {
   isValidTranslationModelName,
   normalizeTranslationModelName,
   normalizeTranslationStyleV2,
@@ -576,6 +580,12 @@ async function startServer() {
     name: 'translate',
     windowMs: 60_000,
     maxRequests: 90
+  });
+  const instantTranslateRateLimiter = createIpRateLimiter({
+    name: 'instant-translate',
+    windowMs: 60_000,
+    maxRequests: 45,
+    message: 'Anlık çeviri için çok fazla istek gönderildi. Lütfen kısa bir süre bekleyin.'
   });
   const summaryRateLimiter = createIpRateLimiter({
     name: 'summary',
@@ -1156,6 +1166,55 @@ async function startServer() {
           code: 'SERVER_ERROR',
           error: 'API bağlantı testi sırasında beklenmeyen bir hata oluştu.',
           detail,
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/v2/translate/instant',
+    instantTranslateRateLimiter,
+    requireOptionalAccessPin,
+    async (req, res) => {
+      try {
+        const title = typeof req.body?.title === 'string' ? req.body.title : undefined;
+        const paragraphs = Array.isArray(req.body?.paragraphs) ? req.body.paragraphs : null;
+        const targetLang =
+          typeof req.body?.targetLang === 'string' ? req.body.targetLang.trim().slice(0, 12) : 'tr';
+
+        if (!paragraphs) {
+          res.status(400).json({
+            ok: false,
+            code: 'BAD_REQUEST',
+            error: 'Çevrilecek paragraf listesi geçersiz.',
+          });
+          return;
+        }
+
+        const result = await instantTranslateBatch({
+          title,
+          paragraphs,
+          targetLang,
+        });
+
+        res.json(result);
+      } catch (err: unknown) {
+        if (err instanceof InstantTranslateError) {
+          res.status(err.statusCode).json({
+            ok: false,
+            code: err.code,
+            error: err.message,
+          });
+          return;
+        }
+        const detail = sanitizeTechnicalDetail(
+          err instanceof Error ? err.message : String(err || 'Unknown error')
+        );
+        console.error('Instant translate unexpected error:', detail);
+        res.status(502).json({
+          ok: false,
+          code: 'INSTANT_TRANSLATE_ERROR',
+          error: 'Anlık çeviri sırasında beklenmeyen bir hata oluştu.',
         });
       }
     }

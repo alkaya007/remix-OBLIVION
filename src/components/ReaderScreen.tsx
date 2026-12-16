@@ -7,6 +7,7 @@ import {
   Clock,
   Headphones,
   History,
+  Languages,
   List,
   Loader2,
   Moon,
@@ -27,6 +28,13 @@ import {
   subscribeGlobalTtsChapterAutoAdvanced
 } from '../services/globalTts';
 import { countWordsInText } from '../services/bookSearch';
+import {
+  getCachedInstantTranslation,
+  getInstantTranslateEnabled,
+  instantTranslateChapter,
+  setInstantTranslateEnabled,
+  type InstantTranslateProvider
+} from '../services/instantTranslate';
 import {
   generateRecapIntro,
   loadRecapIntroEnabled,
@@ -140,8 +148,23 @@ export function ReaderScreen({
   const [chapterTitle, setChapterTitle] = useState('');
   const [chapterHtml, setChapterHtml] = useState('');
   const [chapterHasOriginal, setChapterHasOriginal] = useState(false);
+  const [chapterIsPermanentlyTranslated, setChapterIsPermanentlyTranslated] = useState(false);
   const [revertingOriginal, setRevertingOriginal] = useState(false);
   const [chapterBlobUrls, setChapterBlobUrls] = useState<string[]>([]);
+
+  // Instant Translation ("Bu Sayfayı Çevir") ephemeral mode — never mutates IndexedDB isTranslated
+  const [instantTranslateEnabled, setInstantTranslateEnabledState] = useState<boolean>(() =>
+    getInstantTranslateEnabled()
+  );
+  const [viewOriginalWhileInstantOn, setViewOriginalWhileInstantOn] = useState(false);
+  const [instantStatus, setInstantStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>(
+    'idle'
+  );
+  const [instantProvider, setInstantProvider] = useState<InstantTranslateProvider | null>(null);
+  const [instantError, setInstantError] = useState<string | null>(null);
+  const [instantTitle, setInstantTitle] = useState<string | null>(null);
+  const [instantHtml, setInstantHtml] = useState<string | null>(null);
+  const [instantRetryNonce, setInstantRetryNonce] = useState(0);
   const [readChapters, setReadChapters] = useState<number[]>(book.readChapters || []);
   const [highlights, setHighlights] = useState<BookHighlight[]>(book.highlights || []);
   const [barsHidden, setBarsHidden] = useState(false);
@@ -219,6 +242,18 @@ export function ReaderScreen({
   const unmountedRef = useRef(false);
   const warnedBrowserBgRef = useRef(false);
   const loadChapterTokenRef = useRef(0);
+  const lastAppliedChapterLoadTokenRef = useRef(-1);
+  const instantTranslateEnabledRef = useRef(instantTranslateEnabled);
+  const chapterIsPermanentlyTranslatedRef = useRef(false);
+  const chapterOriginalTitleRef = useRef('');
+  const chapterSanitizedHtmlRef = useRef('');
+  const currentChapterMetaIndexRef = useRef(0);
+  const instantAbortRef = useRef<AbortController | null>(null);
+  const ttsSyncedRenderKeyRef = useRef('');
+
+  useEffect(() => {
+    instantTranslateEnabledRef.current = instantTranslateEnabled;
+  }, [instantTranslateEnabled]);
 
   useEffect(() => {
     currentChapterIndexRef.current = currentChapterIndex;
@@ -603,6 +638,12 @@ export function ReaderScreen({
         allowedBlobUrls: new Set(createdBlobUrls)
       });
 
+      const isPermTranslated = Boolean(
+        chapterData.isTranslated ||
+          chapterData.status === 'translated' ||
+          chapterData.translationStatus === 'translated'
+      );
+
       pendingRestoreRef.current = {
         scrollRatio: restoreScrollRatio,
         paragraphIndex: restoreParagraphIndex,
@@ -613,10 +654,49 @@ export function ReaderScreen({
       };
 
       currentChapterIndexRef.current = chapterIndex;
+      currentChapterMetaIndexRef.current = chapterMeta.index;
       chapterTitleRef.current = chapterData.title;
+      chapterOriginalTitleRef.current = chapterData.title;
+      chapterSanitizedHtmlRef.current = sanitizedForRender;
+      chapterIsPermanentlyTranslatedRef.current = isPermTranslated;
+
+      if (instantAbortRef.current) {
+        instantAbortRef.current.abort();
+        instantAbortRef.current = null;
+      }
+
+      setViewOriginalWhileInstantOn(false);
+      setInstantError(null);
+
+      if (instantTranslateEnabledRef.current && !isPermTranslated) {
+        const cacheId = `${book.id}_${chapterMeta.index}`;
+        const cachedInstant = getCachedInstantTranslation(
+          cacheId,
+          chapterData.title,
+          sanitizedForRender
+        );
+        if (cachedInstant) {
+          setInstantTitle(cachedInstant.translatedTitle);
+          setInstantHtml(cachedInstant.translatedHtml);
+          setInstantProvider(cachedInstant.provider);
+          setInstantStatus('ready');
+        } else {
+          setInstantTitle(null);
+          setInstantHtml(null);
+          setInstantProvider(null);
+          setInstantStatus('idle');
+        }
+      } else {
+        setInstantTitle(null);
+        setInstantHtml(null);
+        setInstantProvider(null);
+        setInstantStatus('idle');
+      }
+
       setCurrentChapterIndex(chapterIndex);
       setChapterTitle(chapterData.title);
       setChapterHasOriginal(Boolean(chapterData.hasOriginalContent));
+      setChapterIsPermanentlyTranslated(isPermTranslated);
       setChapterBlobUrls(createdBlobUrls);
       setChapterHtml(sanitizedForRender);
       setScrollRatioState(restoreScrollRatio);
@@ -624,14 +704,159 @@ export function ReaderScreen({
     [book.id, onShowToast]
   );
 
-  // When chapterHtml updates, collect paragraphs, sync view into GlobalTts (if safe), and restore scroll position
+  const showInstantTranslation =
+    instantTranslateEnabled &&
+    !chapterIsPermanentlyTranslated &&
+    !viewOriginalWhileInstantOn &&
+    Boolean(instantHtml);
+
+  const displayedTitle =
+    showInstantTranslation && instantTitle ? instantTitle : chapterTitle;
+
+  const renderedChapterHtml =
+    showInstantTranslation && instantHtml ? instantHtml : chapterHtml;
+
+  // Trigger AI-free instant translation in background when mode is ON and chapter isn't permanently AI-translated
   useEffect(() => {
-    if (!chapterHtml) return;
+    if (instantAbortRef.current) {
+      instantAbortRef.current.abort();
+      instantAbortRef.current = null;
+    }
+
+    if (!instantTranslateEnabled || chapterIsPermanentlyTranslated || !chapterHtml) {
+      if (!instantTranslateEnabled) {
+        setInstantStatus('idle');
+        setInstantError(null);
+      }
+      return;
+    }
+
+    const cacheId = `${book.id}_${currentChapterMetaIndexRef.current}`;
+    const sourceTitle = chapterOriginalTitleRef.current || chapterTitle;
+    const sourceHtml = chapterSanitizedHtmlRef.current || chapterHtml;
+
+    const cached = getCachedInstantTranslation(cacheId, sourceTitle, sourceHtml);
+    if (cached) {
+      setInstantTitle(cached.translatedTitle);
+      setInstantHtml(cached.translatedHtml);
+      setInstantProvider(cached.provider);
+      setInstantStatus('ready');
+      setInstantError(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    instantAbortRef.current = controller;
+    setInstantStatus('loading');
+    setInstantError(null);
+
+    void instantTranslateChapter(cacheId, sourceTitle, sourceHtml, {
+      signal: controller.signal
+    })
+      .then((res) => {
+        if (controller.signal.aborted || unmountedRef.current) return;
+        setInstantTitle(res.translatedTitle);
+        setInstantHtml(res.translatedHtml);
+        setInstantProvider(res.provider);
+        setInstantStatus('ready');
+        setInstantError(null);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || unmountedRef.current) return;
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        const msg = err instanceof Error ? err.message : 'Anlık çeviri yapılamadı.';
+        setInstantStatus('error');
+        setInstantError(msg);
+        if (msg.includes('internet bağlantısı')) {
+          onShowToast(msg, true);
+        }
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [
+    book.id,
+    chapterHtml,
+    chapterIsPermanentlyTranslated,
+    chapterTitle,
+    currentChapterIndex,
+    instantRetryNonce,
+    instantTranslateEnabled,
+    onShowToast
+  ]);
+
+  // Pre-warm the next untranslated chapter in session cache so next-chapter navigation & TTS sleep-check auto-advance switch seamlessly
+  useEffect(() => {
+    if (!instantTranslateEnabled || !chapterHtml) return;
+    if (!chapterIsPermanentlyTranslated && instantStatus !== 'ready') return;
+
+    const nextIdx = currentChapterIndex + 1;
+    const nextMeta = chaptersListRef.current[nextIdx];
+    if (!nextMeta) return;
+    if (
+      nextMeta.isTranslated ||
+      nextMeta.status === 'translated' ||
+      nextMeta.translationStatus === 'translated'
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (cancelled || unmountedRef.current) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+
+      void (async () => {
+        try {
+          const nextChapter = await FenrirDB.getChapter(book.id, nextMeta.index);
+          if (cancelled || unmountedRef.current || !nextChapter) return;
+          if (
+            nextChapter.isTranslated ||
+            nextChapter.status === 'translated' ||
+            nextChapter.translationStatus === 'translated'
+          ) {
+            return;
+          }
+          const nextSanitized = sanitizeChapterHtml(nextChapter.content, {
+            allowInternalImageRefs: true,
+            allowLocalBlobUrls: false
+          });
+          const nextCacheId = `${book.id}_${nextMeta.index}`;
+          if (getCachedInstantTranslation(nextCacheId, nextChapter.title, nextSanitized)) {
+            return;
+          }
+          await instantTranslateChapter(nextCacheId, nextChapter.title, nextSanitized);
+        } catch {
+          // Best-effort silent background pre-warm
+        }
+      })();
+    }, 1500);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    book.id,
+    chapterHtml,
+    chapterIsPermanentlyTranslated,
+    currentChapterIndex,
+    instantStatus,
+    instantTranslateEnabled
+  ]);
+
+  // When renderedChapterHtml updates (new chapter OR Original <-> Instant Translation swap),
+  // collect paragraphs, sync into GlobalTts, and restore scroll position only on new chapter loads
+  useEffect(() => {
+    if (!renderedChapterHtml) return;
     collectParagraphs();
     applySavedHighlightsToDom(currentChapterIndexRef.current, highlightsRef.current);
 
-    const { scrollRatio, paragraphIndex, autoPlayTTS, flashTarget, resetTts, isInitialOpen } =
-      pendingRestoreRef.current;
+    const isNewChapterLoad = lastAppliedChapterLoadTokenRef.current !== loadChapterTokenRef.current;
+    const renderModeKey = `${book.id}:${currentChapterIndexRef.current}:${
+      showInstantTranslation ? 'instant' : 'original'
+    }:${loadChapterTokenRef.current}`;
 
     const currentGlobal = GlobalTts.getSnapshot().session;
     const isPlayingThisChapter = Boolean(
@@ -641,6 +866,46 @@ export function ReaderScreen({
         (currentGlobal.status === 'playing' || currentGlobal.status === 'paused')
     );
 
+    if (!isNewChapterLoad) {
+      // Same chapter swapped between Original and Instant Translation — preserve scroll position & keep TTS language in sync!
+      if (isPlayingThisChapter && currentGlobal) {
+        if (ttsSyncedRenderKeyRef.current !== renderModeKey && paragraphTextsRef.current.length > 0) {
+          ttsSyncedRenderKeyRef.current = renderModeKey;
+          const clampedPIdx = Math.min(
+            Math.max(0, currentGlobal.currentParagraphIndex),
+            Math.max(0, paragraphTextsRef.current.length - 1)
+          );
+          void GlobalTts.openOrStartBookChapter({
+            book,
+            chaptersList: chaptersListRef.current,
+            chapterIndex: currentChapterIndexRef.current,
+            chapterTitle: displayedTitle,
+            paragraphs: paragraphTextsRef.current,
+            startParagraphIndex: clampedPIdx,
+            coverSrc: resolvedCoverUrl,
+            autoPlay: currentGlobal.status === 'playing'
+          });
+        }
+      } else if (!currentGlobal || currentGlobal.status === 'stopped') {
+        ttsSyncedRenderKeyRef.current = renderModeKey;
+        GlobalTts.syncViewChapterForActiveBook({
+          book,
+          chaptersList: chaptersListRef.current,
+          chapterIndex: currentChapterIndexRef.current,
+          chapterTitle: displayedTitle,
+          paragraphs: paragraphTextsRef.current,
+          startParagraphIndex: getFirstVisibleParagraphIndex(),
+          coverSrc: resolvedCoverUrl
+        });
+      }
+      return;
+    }
+
+    lastAppliedChapterLoadTokenRef.current = loadChapterTokenRef.current;
+
+    const { scrollRatio, paragraphIndex, autoPlayTTS, flashTarget, resetTts, isInitialOpen } =
+      pendingRestoreRef.current;
+
     const initialParagraphIdx =
       typeof paragraphIndex === 'number'
         ? paragraphIndex
@@ -649,23 +914,45 @@ export function ReaderScreen({
         : 0;
 
     if (autoPlayTTS) {
+      ttsSyncedRenderKeyRef.current = renderModeKey;
       void GlobalTts.openOrStartBookChapter({
         book,
         chaptersList: chaptersListRef.current,
         chapterIndex: currentChapterIndexRef.current,
-        chapterTitle,
+        chapterTitle: displayedTitle,
         paragraphs: paragraphTextsRef.current,
         startSentenceIndex: 0,
         startParagraphIndex: 0,
         coverSrc: resolvedCoverUrl,
         autoPlay: true
       });
+    } else if (isPlayingThisChapter && showInstantTranslation && currentGlobal) {
+      // GlobalTts just auto-advanced (e.g. chapter end or wake-check) with original DB text,
+      // while Instant Translation is already ready in cache -> seamlessly switch TTS to Turkish!
+      if (ttsSyncedRenderKeyRef.current !== renderModeKey && paragraphTextsRef.current.length > 0) {
+        ttsSyncedRenderKeyRef.current = renderModeKey;
+        const clampedPIdx = Math.min(
+          Math.max(0, currentGlobal.currentParagraphIndex),
+          Math.max(0, paragraphTextsRef.current.length - 1)
+        );
+        void GlobalTts.openOrStartBookChapter({
+          book,
+          chaptersList: chaptersListRef.current,
+          chapterIndex: currentChapterIndexRef.current,
+          chapterTitle: displayedTitle,
+          paragraphs: paragraphTextsRef.current,
+          startParagraphIndex: clampedPIdx,
+          coverSrc: resolvedCoverUrl,
+          autoPlay: currentGlobal.status === 'playing'
+        });
+      }
     } else if (!isPlayingThisChapter) {
+      ttsSyncedRenderKeyRef.current = renderModeKey;
       GlobalTts.syncViewChapterForActiveBook({
         book,
         chaptersList: chaptersListRef.current,
         chapterIndex: currentChapterIndexRef.current,
-        chapterTitle,
+        chapterTitle: displayedTitle,
         paragraphs: paragraphTextsRef.current,
         startSentenceIndex: resetTts ? 0 : null,
         startParagraphIndex: initialParagraphIdx,
@@ -732,7 +1019,7 @@ export function ReaderScreen({
       }, 60);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chapterHtml]);
+  }, [renderedChapterHtml]);
 
   useEffect(() => {
     applySavedHighlightsToDom(currentChapterIndex, highlights);
@@ -855,7 +1142,7 @@ export function ReaderScreen({
       return;
     }
     highlightParagraph(boundParagraphIdx, true);
-  }, [boundParagraphIdx, chapterHtml, clearParagraphHighlight, highlightParagraph, isCurrentChapterBoundToTts]);
+  }, [boundParagraphIdx, renderedChapterHtml, clearParagraphHighlight, highlightParagraph, isCurrentChapterBoundToTts]);
 
   // Scroll listener + instant save on visibilitychange (hidden), pagehide, beforeunload
   useEffect(() => {
@@ -1127,7 +1414,7 @@ export function ReaderScreen({
         book,
         chaptersList: chaptersListRef.current,
         chapterIndex: currentChapterIndexRef.current,
-        chapterTitle,
+        chapterTitle: displayedTitle,
         paragraphs,
         startParagraphIndex: resumeParagraphIdx,
         coverSrc: resolvedCoverUrl,
@@ -1136,6 +1423,23 @@ export function ReaderScreen({
       });
       onShowToast('Özet tamamlandı, kaldığınız yerden sesli okumaya geçildi.');
     });
+  };
+
+  const handleToggleInstantTranslate = () => {
+    const next = !instantTranslateEnabled;
+    instantTranslateEnabledRef.current = next;
+    setInstantTranslateEnabled(next);
+    setInstantTranslateEnabledState(next);
+    setViewOriginalWhileInstantOn(false);
+    if (next) {
+      if (chapterIsPermanentlyTranslated) {
+        onShowToast('Anlık Çeviri açıldı (bu bölüm zaten kalıcı Türkçe).');
+      } else {
+        onShowToast('Anlık Çeviri açıldı — çevrilmemiş bölümler anında Türkçeye çevrilecek.');
+      }
+    } else {
+      onShowToast('Anlık Çeviri kapatıldı.');
+    }
   };
 
   const toggleFontFamily = () => {
@@ -1232,8 +1536,6 @@ export function ReaderScreen({
       label: formatEstimatedTime(minutesExact, remainingWords)
     };
   }, [chapterWordStats, isCurrentChapterBoundToTts, scrollRatioState, ttsActiveIdx, ttsRate, ttsVoiceURI]);
-
-  const renderedChapterHtml = chapterHtml;
 
   const currentChapterHighlightCount = useMemo(
     () => highlights.filter((hl) => hl.chapterIndex === currentChapterIndex).length,
@@ -1415,11 +1717,35 @@ export function ReaderScreen({
         <div className="flex-1 min-w-0">
           <div className="text-[11px] text-[#94A3B8] truncate">{book.title}</div>
           <div className="font-brand-gothic text-sm font-semibold text-[#E2E8F0] truncate">
-            {chapterTitle}
+            {displayedTitle}
           </div>
         </div>
 
         <div className="relative flex items-center gap-0.5 shrink-0">
+          <button
+            type="button"
+            onClick={handleToggleInstantTranslate}
+            aria-pressed={instantTranslateEnabled}
+            aria-label="Anlık Çeviri"
+            title={
+              instantTranslateEnabled
+                ? 'Anlık Çeviri Açık (Kapatmak için dokunun)'
+                : 'Anlık Çeviri (Çevrilmemiş bölümleri Google ile anında Türkçeye çevir)'
+            }
+            className={`relative min-h-[40px] px-2 sm:px-2.5 rounded-full inline-flex items-center justify-center gap-1.5 text-xs font-medium transition-colors ${
+              instantTranslateEnabled
+                ? 'text-[#E9D5FF] bg-[#8B5CF6]/25 border border-[#8B5CF6]/55 shadow-[0_0_10px_rgba(139,92,246,0.28)]'
+                : 'text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#1A172B] border border-transparent'
+            }`}
+          >
+            {instantTranslateEnabled && instantStatus === 'loading' ? (
+              <Loader2 className="w-4 h-4 animate-spin text-[#C4B5FD] shrink-0" aria-hidden="true" />
+            ) : (
+              <Languages className="w-4 h-4 shrink-0" aria-hidden="true" />
+            )}
+            <span className="hidden md:inline whitespace-nowrap">Anlık Çeviri</span>
+          </button>
+
           <button
             type="button"
             onClick={toggleFontFamily}
@@ -1502,7 +1828,7 @@ export function ReaderScreen({
                 book,
                 chaptersList: chaptersListRef.current,
                 chapterIndex: currentChapterIndexRef.current,
-                chapterTitle,
+                chapterTitle: displayedTitle,
                 paragraphs: paragraphTextsRef.current,
                 startParagraphIndex: getFirstVisibleParagraphIndex(),
                 coverSrc: resolvedCoverUrl
@@ -1599,28 +1925,56 @@ export function ReaderScreen({
                 <span>Son Okuma Konumları / Kurtar</span>
               </button>
 
+              <div className="my-1 border-t border-[#2A2442]/80" />
+              <div className="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">
+                Çeviri
+              </div>
+
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={instantTranslateEnabled}
+                onClick={() => {
+                  handleToggleInstantTranslate();
+                  setThemeMenuOpen(false);
+                }}
+                className={`w-full min-h-[42px] px-2.5 py-2 rounded-xl flex items-center justify-between gap-2 text-left text-xs font-medium transition-colors ${
+                  instantTranslateEnabled
+                    ? 'bg-[#8B5CF6]/20 border border-[#8B5CF6]/50 text-[#E2E8F0]'
+                    : 'border border-transparent text-[#CBD5E1] hover:bg-[#1A172B]'
+                }`}
+              >
+                <span className="inline-flex items-center gap-2.5">
+                  <Languages className="w-4 h-4 text-[#A855F7] shrink-0" aria-hidden="true" />
+                  <span>Anlık Çeviri (Google)</span>
+                </span>
+                <span
+                  className={`text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded ${
+                    instantTranslateEnabled
+                      ? 'bg-[#8B5CF6]/30 text-[#E9D5FF]'
+                      : 'bg-[#1A172B] text-[#94A3B8]'
+                  }`}
+                >
+                  {instantTranslateEnabled ? 'Açık' : 'Kapalı'}
+                </span>
+              </button>
+
               {chapterHasOriginal && (
-                <>
-                  <div className="my-1 border-t border-[#2A2442]/80" />
-                  <div className="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">
-                    Çeviri
-                  </div>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    disabled={revertingOriginal}
-                    onClick={() => void handleRevertToOriginal()}
-                    className="w-full min-h-[42px] px-2.5 py-2 rounded-xl flex items-center gap-2.5 text-left text-xs font-medium text-[#E2E8F0] hover:bg-[#8B5CF6]/20 border border-transparent hover:border-[#8B5CF6]/45 disabled:opacity-60 transition-colors"
-                  >
-                    <RotateCcw
-                      className={`w-4 h-4 text-[#A855F7] shrink-0 ${
-                        revertingOriginal ? 'animate-spin' : ''
-                      }`}
-                      aria-hidden="true"
-                    />
-                    <span>Orijinal Metne Dön</span>
-                  </button>
-                </>
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={revertingOriginal}
+                  onClick={() => void handleRevertToOriginal()}
+                  className="w-full min-h-[42px] px-2.5 py-2 rounded-xl flex items-center gap-2.5 text-left text-xs font-medium text-[#E2E8F0] hover:bg-[#8B5CF6]/20 border border-transparent hover:border-[#8B5CF6]/45 disabled:opacity-60 transition-colors"
+                >
+                  <RotateCcw
+                    className={`w-4 h-4 text-[#A855F7] shrink-0 ${
+                      revertingOriginal ? 'animate-spin' : ''
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span>Orijinal Metne Dön</span>
+                </button>
               )}
             </div>
           )}
@@ -1645,8 +1999,69 @@ export function ReaderScreen({
           }`}
         >
           <h1 className="font-brand-gothic text-xl sm:text-2xl font-bold text-[#E2E8F0] leading-snug">
-            {chapterTitle}
+            {displayedTitle}
           </h1>
+
+          {/* Non-intrusive Instant Translation Status / One-Tap Original-Translated Toggle */}
+          {instantTranslateEnabled && !chapterIsPermanentlyTranslated && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="flex flex-wrap items-center justify-between gap-2 pt-0.5"
+            >
+              {instantStatus === 'loading' ? (
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#C4B5FD]">
+                  <Loader2 className="w-3 h-3 animate-spin text-[#A855F7]" aria-hidden="true" />
+                  <span>Anlık çevriliyor (Google)...</span>
+                </span>
+              ) : instantStatus === 'ready' ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1 text-[11px] text-[#94A3B8]">
+                    <Languages className="w-3 h-3 text-[#A855F7]" aria-hidden="true" />
+                    <span>
+                      {instantProvider === 'fallback'
+                        ? 'Anlık Çeviri (Yedek)'
+                        : 'Anlık Çeviri (Google)'}
+                    </span>
+                  </span>
+                  <div className="inline-flex items-center rounded-lg bg-[#0D0B16] border border-[#2A2442] p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setViewOriginalWhileInstantOn(true)}
+                      className={`min-h-[26px] px-2.5 py-0.5 rounded-md text-[11px] font-medium transition-colors ${
+                        viewOriginalWhileInstantOn
+                          ? 'bg-[#8B5CF6]/25 text-[#F3E8FF] border border-[#8B5CF6]/45'
+                          : 'text-[#94A3B8] hover:text-[#E2E8F0] border border-transparent'
+                      }`}
+                    >
+                      Orijinal
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setViewOriginalWhileInstantOn(false)}
+                      className={`min-h-[26px] px-2.5 py-0.5 rounded-md text-[11px] font-medium transition-colors ${
+                        !viewOriginalWhileInstantOn
+                          ? 'bg-[#8B5CF6]/25 text-[#F3E8FF] border border-[#8B5CF6]/45'
+                          : 'text-[#94A3B8] hover:text-[#E2E8F0] border border-transparent'
+                      }`}
+                    >
+                      Anlık Çeviri
+                    </button>
+                  </div>
+                </div>
+              ) : instantStatus === 'error' ? (
+                <div className="flex flex-wrap items-center gap-2 text-[11px] text-amber-200">
+                  <span>{instantError || 'Anlık çeviri yapılamadı.'}</span>
+                  <button
+                    type="button"
+                    onClick={() => setInstantRetryNonce((n) => n + 1)}
+                    className="min-h-[26px] px-2 py-0.5 rounded-md bg-amber-500/18 hover:bg-amber-500/28 border border-amber-400/40 text-[11px] font-medium text-amber-100 transition-colors"
+                  >
+                    Tekrar Dene
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          )}
 
           {readingEstimate.label && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] sm:text-xs text-[#94A3B8] tabular-nums">
@@ -1923,7 +2338,7 @@ export function ReaderScreen({
             book,
             chaptersList: chaptersListRef.current,
             chapterIndex: currentChapterIndexRef.current,
-            chapterTitle,
+            chapterTitle: displayedTitle,
             paragraphs: paragraphTextsRef.current,
             startParagraphIndex: idx,
             coverSrc: resolvedCoverUrl,

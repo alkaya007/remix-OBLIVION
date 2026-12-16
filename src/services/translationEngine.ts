@@ -162,7 +162,7 @@ const CHUNK_TARGET_MIN_CHARS = 2400;
 const CHUNK_TARGET_MAX_CHARS = 3200;
 const CHUNK_HARD_LIMIT_CHARS = 3400;
 const INTER_CHUNK_DELAY_MS = 1500;
-const CLIENT_FETCH_TIMEOUT_MS = 55_000;
+const CLIENT_FETCH_TIMEOUT_MS = 65_000;
 const MAX_CONSECUTIVE_429_PER_CHUNK = 4;
 const TRANSIENT_RETRY_DELAYS_MS = [2000, 5000] as const;
 const OVERLOADED_RETRY_DELAYS_SEC = [10, 20, 30, 45] as const;
@@ -1738,7 +1738,7 @@ export async function testTranslationApiConnection(
   const modelToTest = selected && selected !== 'auto' ? selected : undefined;
 
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 45_000);
+  const timer = window.setTimeout(() => controller.abort(), 90_000);
 
   try {
     const headers: Record<string, string> = {
@@ -1832,7 +1832,7 @@ export async function testTranslationApiConnection(
       keyLabel,
       code: isAbort ? 'TIMEOUT' : 'NETWORK_ERROR',
       error: isAbort
-        ? 'API bağlantı testi zaman aşımına uğradı (45 sn).'
+        ? 'API bağlantı testi zaman aşımına uğradı (90 sn).'
         : 'Test isteği sırasında sunucuya ulaşılamadı.',
       detail: err instanceof Error ? err.message : undefined
     };

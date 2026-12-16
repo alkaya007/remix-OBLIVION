@@ -60,15 +60,15 @@ export interface TestConnectionResultV2 {
 }
 
 export const MAX_CHUNK_CHARS_V2 = 3500;
-export const GEMINI_CHUNK_TIMEOUT_MS_V2 = 30_000;
-export const GEMINI_CHUNK_TOTAL_BUDGET_MS_V2 = 46_000;
-export const GEMINI_TEST_PROBE_TIMEOUT_MS_V2 = 12_000;
+export const GEMINI_CHUNK_TIMEOUT_MS_V2 = 35_000;
+export const GEMINI_CHUNK_TOTAL_BUDGET_MS_V2 = 55_000;
+export const GEMINI_TEST_PROBE_TIMEOUT_MS_V2 = 25_000;
 export const MODEL_DISCOVERY_TIMEOUT_MS_V2 = 12_000;
 export const MODEL_DISCOVERY_CACHE_TTL_MS = 30 * 60_000;
 export const MODEL_NOT_FOUND_SKIP_TTL_MS = 30 * 60_000;
 export const OVERLOADED_SINGLE_RETRY_DELAY_MS = 2_000;
-export const MAX_MODELS_PER_CHUNK_ATTEMPT = 6;
-export const MAX_MODELS_PER_TEST_PROBE = 5;
+export const MAX_MODELS_PER_CHUNK_ATTEMPT = 10;
+export const MAX_MODELS_PER_TEST_PROBE = 10;
 
 export const VALID_TEXT_MODEL_RE = /^(gemini|gemma)-[a-z0-9.-]+$/;
 
@@ -96,6 +96,7 @@ const EMERGENCY_DISCOVERY_FALLBACK_MODELS = [
   'gemini-3.8-flash',
   'gemma-3-27b-it',
   'gemma-3-12b-it',
+  'gemma-3-4b-it',
   'gemini-4-hydrogen',
 ] as const;
 
@@ -480,8 +481,10 @@ function parseModelNumericVersion(name: string): number {
       return major + minor / 100;
     }
   }
-  if (name.includes('-latest')) {
-    return 3.9;
+  // Rank unversioned -latest aliases behind explicit current versioned models
+  // so versioned models are preferred first and -latest 404s don't waste the top slot.
+  if (name.endsWith('-latest')) {
+    return 2.9;
   }
   return 0;
 }
@@ -500,7 +503,7 @@ function stabilityScore(name: string): number {
     score += 2;
   }
   if (name.endsWith('-latest')) {
-    score += 1;
+    score -= 2;
   }
   return score;
 }
@@ -528,6 +531,9 @@ function sortDiscoveredTextModels(rawModels: string[]): string[] {
   }
 
   const compareGemini = (a: string, b: string) => {
+    const aLatest = a.endsWith('-latest') ? 1 : 0;
+    const bLatest = b.endsWith('-latest') ? 1 : 0;
+    if (aLatest !== bLatest) return aLatest - bLatest;
     const vDiff = parseModelNumericVersion(b) - parseModelNumericVersion(a);
     if (Math.abs(vDiff) > 1e-6) return vDiff;
     const sDiff = stabilityScore(b) - stabilityScore(a);
@@ -545,19 +551,31 @@ function sortDiscoveredTextModels(rawModels: string[]): string[] {
   });
 
   gemma.sort((a, b) => {
-    // Explicitly prefer gemma-3-27b-it and gemma-3-12b-it at the top of the Gemma pool
-    const preferredOrder = ['gemma-3-27b-it', 'gemma-3-12b-it'];
-    const idxA = preferredOrder.indexOf(a);
-    const idxB = preferredOrder.indexOf(b);
-    if (idxA !== -1 || idxB !== -1) {
-      if (idxA === -1) return 1;
-      if (idxB === -1) return -1;
-      return idxA - idxB;
-    }
-
+    // Prefer instruct (-it) models over base models
     const aIt = a.endsWith('-it') || a.includes('-it-') ? 1 : 0;
     const bIt = b.endsWith('-it') || b.includes('-it-') ? 1 : 0;
     if (aIt !== bIt) return bIt - aIt;
+
+    // Prefer fast, reliable, low-congestion Gemma instruct tiers across 3.x and 4.x
+    const preferredOrder = [
+      'gemma-3-27b-it',
+      'gemma-3-12b-it',
+      'gemma-3-4b-it',
+    ];
+    const idxA = preferredOrder.indexOf(a);
+    const idxB = preferredOrder.indexOf(b);
+    if (idxA !== -1 || idxB !== -1) {
+      if (idxA === -1) {
+        // Place newer gemma-4-* instruct models right alongside top gemma-3-* models
+        const vA = parseModelNumericVersion(a);
+        return vA >= 4 ? -1 : 1;
+      }
+      if (idxB === -1) {
+        const vB = parseModelNumericVersion(b);
+        return vB >= 4 ? 1 : -1;
+      }
+      return idxA - idxB;
+    }
 
     const vDiff = parseModelNumericVersion(b) - parseModelNumericVersion(a);
     if (Math.abs(vDiff) > 1e-6) return vDiff;
@@ -568,8 +586,8 @@ function sortDiscoveredTextModels(rawModels: string[]): string[] {
     return a.localeCompare(b);
   });
 
-  // Interleave top Flash-Lite and Flash models so the leading slots cover separate pools,
-  // then immediately surface top Gemma instruct models so 503 failover escapes the Flash pool fast.
+  // Interleave across distinct capacity pools so the top 10 models cover:
+  // Flash-Lite -> Flash -> diverse Gemma instruct models (including smaller fast 12b/4b & gemma-4) -> remaining Flash -> other Gemini.
   const ordered: string[] = [];
   const pushUnique = (name?: string) => {
     if (name && !ordered.includes(name)) {
@@ -577,7 +595,6 @@ function sortDiscoveredTextModels(rawModels: string[]): string[] {
     }
   };
 
-  // Top 3 Flash-family slots (newest Flash-Lite + newest Flash)
   const flashFamilyInterleaved: string[] = [];
   const maxFlashPairs = Math.max(flashLite.length, flash.length);
   for (let i = 0; i < maxFlashPairs; i++) {
@@ -585,19 +602,20 @@ function sortDiscoveredTextModels(rawModels: string[]): string[] {
     if (flash[i]) flashFamilyInterleaved.push(flash[i]);
   }
 
+  // Slots 1-3: newest versioned Flash-Lite & Flash models
   for (const m of flashFamilyInterleaved.slice(0, 3)) {
     pushUnique(m);
   }
-  // Top 2 Gemma instruct models right after top Flash slots (within top 5!)
-  for (const m of gemma.slice(0, 2)) {
+  // Slots 4-7: diverse Gemma instruct models (e.g. gemma-4-*, gemma-3-27b-it, gemma-3-12b-it, gemma-3-4b-it)
+  for (const m of gemma.slice(0, 4)) {
     pushUnique(m);
   }
-  // Remaining Flash-Lite & Flash models
+  // Next slots: remaining Flash-Lite & Flash models
   for (const m of flashFamilyInterleaved.slice(3)) {
     pushUnique(m);
   }
   // Remaining Gemma models
-  for (const m of gemma.slice(2)) {
+  for (const m of gemma.slice(4)) {
     pushUnique(m);
   }
   // Other eligible Gemini text models
@@ -874,15 +892,29 @@ function buildCandidateModelsForExecution(
     if (list.length >= maxCount) break;
   }
 
-  // Ensure at least one Gemma model is included in the candidate window if available in discovered pool
-  const hasGemmaInList = list.some((m) => m.startsWith('gemma-'));
-  if (!hasGemmaInList) {
-    const firstGemma = pool.find((m) => m.startsWith('gemma-'));
-    if (firstGemma) {
+  // Ensure at least two diverse Gemma instruct models (including smaller fast tiers) are included if available
+  const gemmaInPool = pool.filter((m) => m.startsWith('gemma-'));
+  const desiredGemmaCount = Math.min(2, gemmaInPool.length);
+  let currentGemmaCount = list.filter((m) => m.startsWith('gemma-')).length;
+  for (const gemmaModel of gemmaInPool) {
+    if (currentGemmaCount >= desiredGemmaCount) break;
+    if (!list.includes(gemmaModel)) {
       if (list.length >= maxCount) {
-        list[list.length - 1] = firstGemma;
+        // Replace the last non-gemma model in the candidate window
+        let replaceIdx = -1;
+        for (let idx = list.length - 1; idx >= 1; idx--) {
+          if (!list[idx].startsWith('gemma-')) {
+            replaceIdx = idx;
+            break;
+          }
+        }
+        if (replaceIdx !== -1) {
+          list[replaceIdx] = gemmaModel;
+          currentGemmaCount++;
+        }
       } else {
-        list.push(firstGemma);
+        list.push(gemmaModel);
+        currentGemmaCount++;
       }
     }
   }
@@ -1127,6 +1159,7 @@ export async function translateChunkV2(
 
   const ai = new GoogleGenAI({
     apiKey: input.apiKey,
+    apiVersion: 'v1beta',
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
 
@@ -1253,6 +1286,7 @@ export async function testTranslationConnectionV2(options: {
 
   const ai = new GoogleGenAI({
     apiKey: options.apiKey,
+    apiVersion: 'v1beta',
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
 
