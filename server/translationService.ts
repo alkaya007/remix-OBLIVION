@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 
 export type TranslationStyleV2 = 'litrpg' | 'xianxia' | 'dark_fantasy' | 'modern';
@@ -5,6 +6,7 @@ export type TranslationStyleV2 = 'litrpg' | 'xianxia' | 'dark_fantasy' | 'modern
 export type TranslationErrorCodeV2 =
   | 'INVALID_KEY'
   | 'RATE_LIMIT'
+  | 'OVERLOADED'
   | 'MODEL_NOT_FOUND'
   | 'SAFETY_BLOCK'
   | 'TIMEOUT'
@@ -36,23 +38,66 @@ export interface TranslateChunkResultV2 {
   latencyMs: number;
 }
 
-export interface TestConnectionResultV2 {
-  ok: true;
+export interface ModelProbeDiagnosticV2 {
   model: string;
+  status: number | string;
+  message: string;
+}
+
+export interface TestConnectionResultV2 {
+  ok: boolean;
+  httpStatus: number;
+  workingModel: string | null;
+  model?: string;
   latencyMs: number;
+  availableModels: string[];
+  diagnostics: ModelProbeDiagnosticV2[];
+  code?: TranslationErrorCodeV2;
+  error?: string;
+  detail?: string;
+  retryAfterSec?: number;
+  isDailyQuota?: boolean;
 }
 
 export const MAX_CHUNK_CHARS_V2 = 3500;
-export const GEMINI_CHUNK_TIMEOUT_MS_V2 = 35_000;
-export const GEMINI_TEST_TIMEOUT_MS_V2 = 20_000;
+export const GEMINI_CHUNK_TIMEOUT_MS_V2 = 30_000;
+export const GEMINI_CHUNK_TOTAL_BUDGET_MS_V2 = 46_000;
+export const GEMINI_TEST_PROBE_TIMEOUT_MS_V2 = 12_000;
+export const MODEL_DISCOVERY_TIMEOUT_MS_V2 = 12_000;
+export const MODEL_DISCOVERY_CACHE_TTL_MS = 30 * 60_000;
+export const MODEL_NOT_FOUND_SKIP_TTL_MS = 30 * 60_000;
+export const OVERLOADED_SINGLE_RETRY_DELAY_MS = 2_000;
+export const MAX_MODELS_PER_CHUNK_ATTEMPT = 6;
+export const MAX_MODELS_PER_TEST_PROBE = 5;
 
-export const TRANSLATION_MODEL_CHAIN_V2 = [
-  'gemini-3.8-flash',
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
+export const VALID_TEXT_MODEL_RE = /^(gemini|gemma)-[a-z0-9.-]+$/;
+
+const EXCLUDED_MODEL_KEYWORDS = [
+  'embedding',
+  'imagen',
+  'veo',
+  'tts',
+  'audio',
+  'aqa',
+  'robotics',
+  'computer-use',
+  'deep-research',
+  'lyria',
+  'transcribe',
+  'live',
+  'image',
+  'nano-banana',
+  'decision',
 ] as const;
 
-export const ALLOWED_MODELS = new Set<string>(TRANSLATION_MODEL_CHAIN_V2);
+// Used ONLY if Google's live models list endpoint is temporarily unreachable.
+const EMERGENCY_DISCOVERY_FALLBACK_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.8-flash',
+  'gemma-3-27b-it',
+  'gemma-3-12b-it',
+  'gemini-4-hydrogen',
+] as const;
 
 const STYLE_INSTRUCTIONS_V2: Record<TranslationStyleV2, string> = {
   litrpg:
@@ -65,10 +110,74 @@ const STYLE_INSTRUCTIONS_V2: Record<TranslationStyleV2, string> = {
     'ÜSLUP — MODERN / AKICI: Karakter diyaloglarını ve anlatımı yapay çeviri kalıplarından uzak, doğal, akıcı ve güncel konuşma Türkçesine uyarla.',
 };
 
+interface ModelDiscoveryCacheEntry {
+  models: string[];
+  expiresAt: number;
+}
+
+const discoveryCache = new Map<string, ModelDiscoveryCacheEntry>();
+const skippedNotFoundModels = new Map<string, number>();
+
+function hashApiKeyForCache(apiKey: string): string {
+  return crypto.createHash('sha256').update(apiKey).digest('hex').slice(0, 24);
+}
+
+function pruneMapIfLarge<K, V>(map: Map<K, V>, maxSize: number, isExpired: (v: V) => boolean): void {
+  if (map.size <= maxSize) return;
+  for (const [k, v] of map.entries()) {
+    if (isExpired(v)) {
+      map.delete(k);
+    }
+  }
+  while (map.size > maxSize) {
+    const firstKey = map.keys().next().value;
+    if (firstKey === undefined) break;
+    map.delete(firstKey);
+  }
+}
+
+export function normalizeTranslationModelName(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/^models\//i, '')
+    .toLowerCase();
+}
+
+export function isValidTranslationModelName(raw: unknown): boolean {
+  if (typeof raw !== 'string') return false;
+  const name = normalizeTranslationModelName(raw);
+  if (!name || name === 'auto' || name.length > 90) return false;
+  if (!VALID_TEXT_MODEL_RE.test(name)) return false;
+  for (const kw of EXCLUDED_MODEL_KEYWORDS) {
+    if (name.includes(kw)) return false;
+  }
+  return true;
+}
+
+function markModelNotFound(apiKey: string, model: string): void {
+  const keyHash = hashApiKeyForCache(apiKey);
+  const now = Date.now();
+  pruneMapIfLarge(skippedNotFoundModels, 250, (exp) => now >= exp);
+  skippedNotFoundModels.set(`${keyHash}:${model}`, now + MODEL_NOT_FOUND_SKIP_TTL_MS);
+}
+
+function isModelSkippedAsNotFound(apiKey: string, model: string): boolean {
+  const keyHash = hashApiKeyForCache(apiKey);
+  const cacheKey = `${keyHash}:${model}`;
+  const exp = skippedNotFoundModels.get(cacheKey);
+  if (!exp) return false;
+  if (Date.now() >= exp) {
+    skippedNotFoundModels.delete(cacheKey);
+    return false;
+  }
+  return true;
+}
+
 export class TranslationServiceError extends Error {
   public readonly code: TranslationErrorCodeV2;
   public readonly httpStatus: number;
   public readonly detail: string;
+  public readonly rawMessage: string;
   public readonly retryAfterSec?: number;
   public readonly isDailyQuota?: boolean;
 
@@ -77,6 +186,7 @@ export class TranslationServiceError extends Error {
     httpStatus: number;
     message: string;
     detail: string;
+    rawMessage?: string;
     retryAfterSec?: number;
     isDailyQuota?: boolean;
   }) {
@@ -85,6 +195,7 @@ export class TranslationServiceError extends Error {
     this.code = options.code;
     this.httpStatus = options.httpStatus;
     this.detail = sanitizeTechnicalDetail(options.detail);
+    this.rawMessage = sanitizeRawGoogleMessage(options.rawMessage || options.detail);
     this.retryAfterSec = options.retryAfterSec;
     this.isDailyQuota = options.isDailyQuota;
   }
@@ -112,13 +223,47 @@ export function sanitizeGlossaryRulesV2(raw: unknown): GlossaryRuleV2[] {
   return rules;
 }
 
-export function sanitizeTechnicalDetail(raw: string): string {
+function maskSecrets(raw: string): string {
   return String(raw || '')
-    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[API_KEY_REDACTED]')
-    .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/AIza[0-9A-Za-z_-]{15,}/g, '[API_KEY_REDACTED]')
+    .replace(/([?&]key=)[^&\s"'<>]+/gi, '$1[API_KEY_REDACTED]')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]');
+}
+
+export function sanitizeTechnicalDetail(raw: string): string {
+  return maskSecrets(raw)
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 420);
+    .slice(0, 650);
+}
+
+export function sanitizeRawGoogleMessage(raw: string): string {
+  const masked = maskSecrets(raw).replace(/\s+/g, ' ').trim();
+  if (!masked) return '';
+
+  // Extract clean Google API error message when SDK wraps JSON inside Error.message
+  const jsonStart = masked.indexOf('{');
+  if (jsonStart !== -1) {
+    try {
+      const parsed = JSON.parse(masked.slice(jsonStart)) as {
+        error?: { message?: unknown; status?: unknown };
+        message?: unknown;
+      };
+      const innerMsg =
+        typeof parsed?.error?.message === 'string'
+          ? parsed.error.message
+          : typeof parsed?.message === 'string'
+          ? parsed.message
+          : '';
+      if (innerMsg.trim()) {
+        return maskSecrets(innerMsg).replace(/\s+/g, ' ').trim().slice(0, 180);
+      }
+    } catch {
+      // Fall through to plain message
+    }
+  }
+
+  return masked.slice(0, 180);
 }
 
 function extractErrorMessage(err: unknown): string {
@@ -128,6 +273,10 @@ function extractErrorMessage(err: unknown): string {
   if (typeof err === 'object') {
     const rec = err as Record<string, unknown>;
     if (typeof rec.message === 'string') return rec.message;
+    const nested = rec.error;
+    if (nested && typeof nested === 'object' && typeof (nested as Record<string, unknown>).message === 'string') {
+      return String((nested as Record<string, unknown>).message);
+    }
     try {
       return JSON.stringify(rec);
     } catch {
@@ -153,11 +302,12 @@ function extractHttpStatus(err: unknown): number {
   }
   const msg = extractErrorMessage(err);
   if (/\b429\b|RESOURCE_EXHAUSTED|quota|rate.?limit/i.test(msg)) return 429;
+  if (/\b503\b|UNAVAILABLE|overloaded|high demand|service unavailable/i.test(msg)) return 503;
   if (/\b401\b|UNAUTHENTICATED/i.test(msg)) return 401;
   if (/\b403\b|PERMISSION_DENIED|API_KEY_INVALID/i.test(msg)) return 403;
   if (/\b404\b|NOT_FOUND/i.test(msg)) return 404;
-  if (/\b503\b|UNAVAILABLE|overloaded/i.test(msg)) return 503;
   if (/\b504\b|DEADLINE_EXCEEDED|timeout|timed out|AbortError/i.test(msg)) return 504;
+  if (/\b400\b|INVALID_ARGUMENT/i.test(msg)) return 400;
   return 0;
 }
 
@@ -202,12 +352,10 @@ function isModelNotFoundError(err: unknown, status: number): boolean {
   );
 }
 
-function isModelUnavailableOrOverloaded(err: unknown, status: number): boolean {
+function isOverloadedError(err: unknown, status: number): boolean {
+  if (status === 503) return true;
   const msg = extractErrorMessage(err);
-  if (status === 404 || status === 503) return true;
-  return /model.*not found|not supported for generateContent|overloaded|UNAVAILABLE|model.*unavailable/i.test(
-    msg
-  );
+  return /\b503\b|UNAVAILABLE|overloaded|high demand|service unavailable|try again later/i.test(msg);
 }
 
 function isTimeoutError(err: unknown, status: number): boolean {
@@ -217,14 +365,21 @@ function isTimeoutError(err: unknown, status: number): boolean {
   return /DEADLINE_EXCEEDED|zaman aşımı|timed out|timeout|aborted/i.test(msg);
 }
 
+function isSystemInstructionUnsupportedError(err: unknown, status: number): boolean {
+  if (status !== 400) return false;
+  const msg = extractErrorMessage(err);
+  return /developer instruction is not enabled|system.?instruction.*not supported/i.test(msg);
+}
+
 function classifyGeminiError(err: unknown, model: string): TranslationServiceError {
   if (err instanceof TranslationServiceError) {
     return err;
   }
 
   const status = extractHttpStatus(err);
-  const rawMsg = extractErrorMessage(err) || 'Bilinmeyen Gemini API hatası';
-  const detail = sanitizeTechnicalDetail(`[${model}] ${status ? `HTTP ${status}: ` : ''}${rawMsg}`);
+  const rawFull = extractErrorMessage(err) || 'Bilinmeyen Google AI API hatası';
+  const rawShort = sanitizeRawGoogleMessage(rawFull) || 'Bilinmeyen Google AI API hatası';
+  const detail = sanitizeTechnicalDetail(`[${model}] ${status ? `HTTP ${status}: ` : ''}${rawShort}`);
 
   if (isInvalidApiKeyError(err, status)) {
     return new TranslationServiceError({
@@ -232,12 +387,23 @@ function classifyGeminiError(err: unknown, model: string): TranslationServiceErr
       httpStatus: status === 401 ? 401 : 403,
       message: 'Gemini API anahtarı geçersiz veya yetkisiz. Ayarlar > API Yönetimi bölümünü kontrol edin.',
       detail,
+      rawMessage: rawShort,
     });
   }
 
-  if (status === 429 || /RESOURCE_EXHAUSTED|quota|rate.?limit/i.test(rawMsg)) {
+  if (isOverloadedError(err, status)) {
+    return new TranslationServiceError({
+      code: 'OVERLOADED',
+      httpStatus: 503,
+      message: 'Google AI sunucuları şu anda aşırı yoğun (503).',
+      detail,
+      rawMessage: rawShort,
+    });
+  }
+
+  if (status === 429 || /RESOURCE_EXHAUSTED|quota|rate.?limit/i.test(rawFull)) {
     const retryAfterSec = parseRetryAfterSec(err);
-    const isDailyQuota = isDailyQuotaMessage(rawMsg);
+    const isDailyQuota = isDailyQuotaMessage(rawFull);
     return new TranslationServiceError({
       code: 'RATE_LIMIT',
       httpStatus: 429,
@@ -245,6 +411,7 @@ function classifyGeminiError(err: unknown, model: string): TranslationServiceErr
         ? 'Gemini API günlük kullanım kotası doldu.'
         : `Gemini API hız limiti (429) aşıldı. ${retryAfterSec} sn sonra tekrar denenebilir.`,
       detail,
+      rawMessage: rawShort,
       retryAfterSec,
       isDailyQuota,
     });
@@ -254,8 +421,9 @@ function classifyGeminiError(err: unknown, model: string): TranslationServiceErr
     return new TranslationServiceError({
       code: 'MODEL_NOT_FOUND',
       httpStatus: 404,
-      message: `Gemini modeli (${model}) bulunamadı veya kullanımdan kaldırıldı (404).`,
+      message: `Model (${model}) bulunamadı veya erişilemiyor (404).`,
       detail,
+      rawMessage: rawShort,
     });
   }
 
@@ -263,26 +431,300 @@ function classifyGeminiError(err: unknown, model: string): TranslationServiceErr
     return new TranslationServiceError({
       code: 'TIMEOUT',
       httpStatus: 504,
-      message: `Gemini API ${Math.round(GEMINI_CHUNK_TIMEOUT_MS_V2 / 1000)} saniye içinde yanıt vermedi (Zaman aşımı).`,
+      message: `Model (${model}) zaman aşımına uğradı.`,
       detail,
+      rawMessage: rawShort,
     });
   }
 
-  if (/SAFETY|PROHIBITED_CONTENT|BLOCKLIST|RECITATION|HARM_CATEGORY/i.test(rawMsg)) {
+  if (/SAFETY|PROHIBITED_CONTENT|BLOCKLIST|RECITATION|HARM_CATEGORY/i.test(rawFull)) {
     return new TranslationServiceError({
       code: 'SAFETY_BLOCK',
       httpStatus: 422,
-      message: 'Bu metin parçası Gemini güvenlik filtresi tarafından engellendi.',
+      message: 'Bu metin parçası güvenlik filtresi tarafından engellendi.',
       detail,
+      rawMessage: rawShort,
+    });
+  }
+
+  if (status === 400) {
+    return new TranslationServiceError({
+      code: 'BAD_REQUEST',
+      httpStatus: 400,
+      message: `Model (${model}) isteği geçersiz parametre nedeniyle reddetti (400).`,
+      detail,
+      rawMessage: rawShort,
     });
   }
 
   return new TranslationServiceError({
     code: 'SERVER_ERROR',
     httpStatus: status >= 400 && status < 600 ? status : 502,
-    message: 'Gemini çeviri servisiyle iletişim sırasında teknik bir hata oluştu.',
+    message: 'Google AI çeviri servisiyle iletişim sırasında teknik bir hata oluştu.',
     detail,
+    rawMessage: rawShort,
   });
+}
+
+function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseModelNumericVersion(name: string): number {
+  const match = name.match(/^(?:gemini|gemma)-(\d+)(?:\.(\d+))?/);
+  if (match) {
+    const major = Number(match[1]);
+    const minor = match[2] ? Number(match[2]) : 0;
+    if (Number.isFinite(major) && Number.isFinite(minor)) {
+      return major + minor / 100;
+    }
+  }
+  if (name.includes('-latest')) {
+    return 3.9;
+  }
+  return 0;
+}
+
+function parseGemmaParamBillions(name: string): number {
+  const match = name.match(/-(\d+)b(?:-|$)/);
+  return match ? Number(match[1]) : 0;
+}
+
+function stabilityScore(name: string): number {
+  let score = 0;
+  if (!name.includes('preview') && !name.includes('exp') && !name.includes('experimental')) {
+    score += 3;
+  }
+  if (!/-\d{2}-\d{4}|-\d{4}|-\d{3}$/.test(name)) {
+    score += 2;
+  }
+  if (name.endsWith('-latest')) {
+    score += 1;
+  }
+  return score;
+}
+
+function sortDiscoveredTextModels(rawModels: string[]): string[] {
+  const unique = Array.from(new Set(rawModels.map(normalizeTranslationModelName))).filter(
+    isValidTranslationModelName
+  );
+
+  const flashLite: string[] = [];
+  const flash: string[] = [];
+  const gemma: string[] = [];
+  const otherGemini: string[] = [];
+
+  for (const name of unique) {
+    if (name.startsWith('gemma-')) {
+      gemma.push(name);
+    } else if (name.startsWith('gemini-') && name.includes('flash-lite')) {
+      flashLite.push(name);
+    } else if (name.startsWith('gemini-') && name.includes('flash')) {
+      flash.push(name);
+    } else if (name.startsWith('gemini-')) {
+      otherGemini.push(name);
+    }
+  }
+
+  const compareGemini = (a: string, b: string) => {
+    const vDiff = parseModelNumericVersion(b) - parseModelNumericVersion(a);
+    if (Math.abs(vDiff) > 1e-6) return vDiff;
+    const sDiff = stabilityScore(b) - stabilityScore(a);
+    if (sDiff !== 0) return sDiff;
+    return a.length - b.length || a.localeCompare(b);
+  };
+
+  flashLite.sort(compareGemini);
+  flash.sort(compareGemini);
+  otherGemini.sort((a, b) => {
+    const aHyd = a.includes('hydrogen') ? 1 : 0;
+    const bHyd = b.includes('hydrogen') ? 1 : 0;
+    if (aHyd !== bHyd) return bHyd - aHyd;
+    return compareGemini(a, b);
+  });
+
+  gemma.sort((a, b) => {
+    // Explicitly prefer gemma-3-27b-it and gemma-3-12b-it at the top of the Gemma pool
+    const preferredOrder = ['gemma-3-27b-it', 'gemma-3-12b-it'];
+    const idxA = preferredOrder.indexOf(a);
+    const idxB = preferredOrder.indexOf(b);
+    if (idxA !== -1 || idxB !== -1) {
+      if (idxA === -1) return 1;
+      if (idxB === -1) return -1;
+      return idxA - idxB;
+    }
+
+    const aIt = a.endsWith('-it') || a.includes('-it-') ? 1 : 0;
+    const bIt = b.endsWith('-it') || b.includes('-it-') ? 1 : 0;
+    if (aIt !== bIt) return bIt - aIt;
+
+    const vDiff = parseModelNumericVersion(b) - parseModelNumericVersion(a);
+    if (Math.abs(vDiff) > 1e-6) return vDiff;
+
+    const pDiff = parseGemmaParamBillions(b) - parseGemmaParamBillions(a);
+    if (pDiff !== 0) return pDiff;
+
+    return a.localeCompare(b);
+  });
+
+  // Interleave top Flash-Lite and Flash models so the leading slots cover separate pools,
+  // then immediately surface top Gemma instruct models so 503 failover escapes the Flash pool fast.
+  const ordered: string[] = [];
+  const pushUnique = (name?: string) => {
+    if (name && !ordered.includes(name)) {
+      ordered.push(name);
+    }
+  };
+
+  // Top 3 Flash-family slots (newest Flash-Lite + newest Flash)
+  const flashFamilyInterleaved: string[] = [];
+  const maxFlashPairs = Math.max(flashLite.length, flash.length);
+  for (let i = 0; i < maxFlashPairs; i++) {
+    if (flashLite[i]) flashFamilyInterleaved.push(flashLite[i]);
+    if (flash[i]) flashFamilyInterleaved.push(flash[i]);
+  }
+
+  for (const m of flashFamilyInterleaved.slice(0, 3)) {
+    pushUnique(m);
+  }
+  // Top 2 Gemma instruct models right after top Flash slots (within top 5!)
+  for (const m of gemma.slice(0, 2)) {
+    pushUnique(m);
+  }
+  // Remaining Flash-Lite & Flash models
+  for (const m of flashFamilyInterleaved.slice(3)) {
+    pushUnique(m);
+  }
+  // Remaining Gemma models
+  for (const m of gemma.slice(2)) {
+    pushUnique(m);
+  }
+  // Other eligible Gemini text models
+  for (const m of otherGemini) {
+    pushUnique(m);
+  }
+
+  return ordered;
+}
+
+interface GoogleModelListResponse {
+  models?: Array<{
+    name?: unknown;
+    supportedGenerationMethods?: unknown;
+  }>;
+  nextPageToken?: unknown;
+  error?: {
+    code?: unknown;
+    message?: unknown;
+    status?: unknown;
+  };
+}
+
+export async function discoverAvailableTextModels(
+  apiKey: string,
+  options?: { forceRefresh?: boolean }
+): Promise<string[]> {
+  const keyHash = hashApiKeyForCache(apiKey);
+  const now = Date.now();
+
+  if (!options?.forceRefresh) {
+    const cached = discoveryCache.get(keyHash);
+    if (cached && now < cached.expiresAt && cached.models.length > 0) {
+      return cached.models.slice();
+    }
+  }
+
+  const collected: string[] = [];
+  let pageToken = '';
+
+  try {
+    for (let page = 0; page < 3; page++) {
+      const url = new URL('https://generativelanguage.googleapis.com/v1beta/models');
+      url.searchParams.set('key', apiKey);
+      url.searchParams.set('pageSize', '100');
+      if (pageToken) {
+        url.searchParams.set('pageToken', pageToken);
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), MODEL_DISCOVERY_TIMEOUT_MS_V2);
+
+      let res: Response;
+      try {
+        res = await fetch(url.toString(), {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            'User-Agent': 'aistudio-build',
+          },
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+
+      const body = (await res.json().catch(() => ({}))) as GoogleModelListResponse;
+
+      if (!res.ok) {
+        const rawErrMsg =
+          typeof body?.error?.message === 'string'
+            ? body.error.message
+            : `HTTP ${res.status}`;
+        if (
+          res.status === 401 ||
+          res.status === 403 ||
+          (res.status === 400 && /API_KEY_INVALID|API key not valid|API key expired/i.test(rawErrMsg))
+        ) {
+          throw new TranslationServiceError({
+            code: 'INVALID_KEY',
+            httpStatus: res.status === 401 ? 401 : 403,
+            message: 'Gemini API anahtarı geçersiz veya yetkisiz. Ayarlar > API Yönetimi bölümünü kontrol edin.',
+            detail: `Model keşfi reddedildi (HTTP ${res.status}): ${sanitizeRawGoogleMessage(rawErrMsg)}`,
+            rawMessage: rawErrMsg,
+          });
+        }
+        throw new Error(`Model discovery HTTP ${res.status}: ${rawErrMsg}`);
+      }
+
+      const items = Array.isArray(body.models) ? body.models : [];
+      for (const item of items) {
+        const rawName = typeof item?.name === 'string' ? item.name : '';
+        const methods = Array.isArray(item?.supportedGenerationMethods)
+          ? item.supportedGenerationMethods
+          : [];
+        if (!methods.includes('generateContent')) continue;
+        const normalized = normalizeTranslationModelName(rawName);
+        if (isValidTranslationModelName(normalized)) {
+          collected.push(normalized);
+        }
+      }
+
+      const nextToken = typeof body.nextPageToken === 'string' ? body.nextPageToken.trim() : '';
+      if (!nextToken) break;
+      pageToken = nextToken;
+    }
+
+    const sorted = sortDiscoveredTextModels(collected);
+    if (sorted.length > 0) {
+      pruneMapIfLarge(discoveryCache, 50, (entry) => Date.now() >= entry.expiresAt);
+      discoveryCache.set(keyHash, {
+        models: sorted,
+        expiresAt: Date.now() + MODEL_DISCOVERY_CACHE_TTL_MS,
+      });
+      return sorted.slice();
+    }
+  } catch (err) {
+    if (err instanceof TranslationServiceError && err.code === 'INVALID_KEY') {
+      throw err;
+    }
+    const cached = discoveryCache.get(keyHash);
+    if (cached && cached.models.length > 0) {
+      return cached.models.slice();
+    }
+  }
+
+  return [...EMERGENCY_DISCOVERY_FALLBACK_MODELS];
 }
 
 interface ModelAttemptFailure {
@@ -293,15 +735,12 @@ interface ModelAttemptFailure {
 function formatModelAttemptSummary(attempts: ModelAttemptFailure[]): string {
   return attempts
     .map(({ model, error }) => {
-      if (error.code === 'MODEL_NOT_FOUND') {
-        return `${model}: MODEL_NOT_FOUND (404)`;
-      }
-      if (error.code === 'SERVER_ERROR' && error.httpStatus >= 400) {
-        return `${model}: SERVER_ERROR (${error.httpStatus})`;
-      }
-      return `${model}: ${error.code}`;
+      const statusLabel =
+        error.httpStatus >= 400 ? `${error.code} (${error.httpStatus})` : error.code;
+      const snippet = error.rawMessage ? `: ${error.rawMessage.slice(0, 110)}` : '';
+      return `${model} -> ${statusLabel}${snippet}`;
     })
-    .join(', ');
+    .join(' | ');
 }
 
 function buildExhaustedChainError(
@@ -313,25 +752,32 @@ function buildExhaustedChainError(
       code: 'SERVER_ERROR',
       httpStatus: 502,
       message: fallbackMessage,
-      detail: 'Exhausted fallback model chain without result',
+      detail: 'Exhausted dynamic model pool without result',
     });
-  }
-  if (attempts.length === 1) {
-    return attempts[0].error;
   }
 
   const summary = formatModelAttemptSummary(attempts);
 
-  // If ANY model hit 429 RATE_LIMIT (even if fallback models returned 404/503),
-  // classify as RATE_LIMIT so the client triggers key rotation & quota countdown.
+  // If ANY model returned 503 OVERLOADED, classify as OVERLOADED so client runs smooth countdown retries.
+  const overloadedAttempts = attempts.filter((a) => a.error.code === 'OVERLOADED');
+  if (overloadedAttempts.length > 0) {
+    return new TranslationServiceError({
+      code: 'OVERLOADED',
+      httpStatus: 503,
+      message: 'Google AI sunucuları şu anda aşırı yoğun (503). Otomatik tekrar denenecek.',
+      detail: summary,
+      rawMessage: overloadedAttempts[0].error.rawMessage,
+    });
+  }
+
+  // If ANY model returned 429 RATE_LIMIT, classify as RATE_LIMIT for key rotation / cooldown.
   const rateLimitAttempts = attempts.filter((a) => a.error.code === 'RATE_LIMIT');
   if (rateLimitAttempts.length > 0) {
     const isDailyQuota = rateLimitAttempts.every((a) => Boolean(a.error.isDailyQuota));
     const retryCandidates = rateLimitAttempts
       .map((a) => a.error.retryAfterSec)
       .filter((sec): sec is number => typeof sec === 'number' && Number.isFinite(sec) && sec > 0);
-    const retryAfterSec =
-      retryCandidates.length > 0 ? Math.min(...retryCandidates) : 20;
+    const retryAfterSec = retryCandidates.length > 0 ? Math.min(...retryCandidates) : 20;
 
     return new TranslationServiceError({
       code: 'RATE_LIMIT',
@@ -340,6 +786,7 @@ function buildExhaustedChainError(
         ? 'Gemini API günlük kullanım kotası doldu.'
         : `Gemini API hız limiti (429) aşıldı. ${retryAfterSec} sn sonra tekrar denenebilir.`,
       detail: summary,
+      rawMessage: rateLimitAttempts[0].error.rawMessage,
       retryAfterSec,
       isDailyQuota,
     });
@@ -349,8 +796,9 @@ function buildExhaustedChainError(
     return new TranslationServiceError({
       code: 'MODEL_NOT_FOUND',
       httpStatus: 404,
-      message: 'Denenen hiçbir Gemini çeviri modeli erişilebilir değil (404).',
+      message: 'Denenen hiçbir çeviri modeli erişilebilir değil (404).',
       detail: summary,
+      rawMessage: attempts[0].error.rawMessage,
     });
   }
 
@@ -363,6 +811,7 @@ function buildExhaustedChainError(
     httpStatus: primaryFailure.httpStatus,
     message: primaryFailure.message || fallbackMessage,
     detail: summary,
+    rawMessage: primaryFailure.rawMessage,
     retryAfterSec: primaryFailure.retryAfterSec,
     isDailyQuota: primaryFailure.isDailyQuota,
   });
@@ -380,8 +829,9 @@ async function runWithAbortTimeout<T>(
       const timeoutErr = new TranslationServiceError({
         code: 'TIMEOUT',
         httpStatus: 504,
-        message: `Gemini API ${Math.round(timeoutMs / 1000)} saniye içinde yanıt vermedi (Zaman aşımı).`,
-        detail: `Client-enforced request timeout after ${timeoutMs}ms`,
+        message: `Google AI API ${Math.round(timeoutMs / 1000)} saniye içinde yanıt vermedi (Zaman aşımı).`,
+        detail: `Request timeout after ${timeoutMs}ms`,
+        rawMessage: `Timeout after ${Math.round(timeoutMs / 1000)}s`,
       });
       controller.abort(timeoutErr);
       reject(timeoutErr);
@@ -398,16 +848,45 @@ async function runWithAbortTimeout<T>(
   }
 }
 
-function buildModelFallbackList(requestedModel?: string): string[] {
+function buildCandidateModelsForExecution(
+  apiKey: string,
+  discoveredModels: string[],
+  requestedModel?: string,
+  maxCount = MAX_MODELS_PER_CHUNK_ATTEMPT
+): string[] {
   const list: string[] = [];
-  if (requestedModel && ALLOWED_MODELS.has(requestedModel.trim())) {
-    list.push(requestedModel.trim());
+  const normalizedReq =
+    typeof requestedModel === 'string' && requestedModel.trim() && requestedModel.trim() !== 'auto'
+      ? normalizeTranslationModelName(requestedModel)
+      : '';
+
+  if (normalizedReq && isValidTranslationModelName(normalizedReq)) {
+    list.push(normalizedReq);
   }
-  for (const model of TRANSLATION_MODEL_CHAIN_V2) {
+
+  const activeDiscovered = discoveredModels.filter((m) => !isModelSkippedAsNotFound(apiKey, m));
+  const pool = activeDiscovered.length > 0 ? activeDiscovered : discoveredModels;
+
+  for (const model of pool) {
     if (!list.includes(model)) {
       list.push(model);
     }
+    if (list.length >= maxCount) break;
   }
+
+  // Ensure at least one Gemma model is included in the candidate window if available in discovered pool
+  const hasGemmaInList = list.some((m) => m.startsWith('gemma-'));
+  if (!hasGemmaInList) {
+    const firstGemma = pool.find((m) => m.startsWith('gemma-'));
+    if (firstGemma) {
+      if (list.length >= maxCount) {
+        list[list.length - 1] = firstGemma;
+      } else {
+        list.push(firstGemma);
+      }
+    }
+  }
+
   return list;
 }
 
@@ -428,7 +907,9 @@ function buildSystemInstruction(
   ];
 
   if (titleOnly) {
-    rules.push('6. Sana yalnızca bir bölüm başlığı verilecek. SADECE çevrilmiş Türkçe bölüm başlığını tek satır halinde döndür.');
+    rules.push(
+      '6. Sana yalnızca bir bölüm başlığı verilecek. SADECE çevrilmiş Türkçe bölüm başlığını tek satır halinde döndür.'
+    );
   } else if (withTitleMarkers) {
     rules.push(
       '6. Sana bölüm başlığı ve metin birlikte verilecek. Çıktını KESİNLİKLE şu iki ayırıcı etiketle döndür:\n<<<TITLE>>>\n<çevrilmiş bölüm başlığı>\n<<<BODY>>>\n<çevrilmiş bölüm metni>'
@@ -495,8 +976,9 @@ function inspectCandidateSafetyOrEmpty(
     throw new TranslationServiceError({
       code: 'SAFETY_BLOCK',
       httpStatus: 422,
-      message: 'Metin parçası Gemini güvenlik politikası nedeniyle engellendi.',
+      message: 'Metin parçası güvenlik politikası nedeniyle engellendi.',
       detail: `[${model}] promptFeedback.blockReason=${promptBlock}`,
+      rawMessage: `promptFeedback.blockReason=${promptBlock}`,
     });
   }
 
@@ -508,8 +990,9 @@ function inspectCandidateSafetyOrEmpty(
     throw new TranslationServiceError({
       code: 'SAFETY_BLOCK',
       httpStatus: 422,
-      message: 'Metin parçası Gemini güvenlik filtresine takıldı.',
+      message: 'Metin parçası güvenlik filtresine takıldı.',
       detail: `[${model}] candidate.finishReason=${finishReason}`,
+      rawMessage: `candidate.finishReason=${finishReason}`,
     });
   }
 
@@ -518,12 +1001,65 @@ function inspectCandidateSafetyOrEmpty(
     throw new TranslationServiceError({
       code: 'EMPTY_RESPONSE',
       httpStatus: 502,
-      message: 'Gemini API boş çeviri yanıtı döndürdü.',
+      message: 'Model boş çeviri yanıtı döndürdü.',
       detail: `[${model}] Empty text output (finishReason=${finishReason || 'UNKNOWN'})`,
+      rawMessage: `Empty output (finishReason=${finishReason || 'UNKNOWN'})`,
     });
   }
 
   return text;
+}
+
+async function generateTranslationWithModel(params: {
+  ai: GoogleGenAI;
+  model: string;
+  systemInstruction: string;
+  userContents: string;
+  timeoutMs: number;
+}): Promise<{
+  text?: string;
+  promptFeedback?: { blockReason?: string };
+  candidates?: Array<{ finishReason?: string }>;
+}> {
+  const { ai, model, systemInstruction, userContents, timeoutMs } = params;
+  const isGemma = model.startsWith('gemma-');
+  const isGemini4 = model.startsWith('gemini-4-');
+
+  const callApi = (inlineSystemPrompt: boolean) =>
+    runWithAbortTimeout(timeoutMs, (abortSignal) => {
+      const contents = inlineSystemPrompt
+        ? `${systemInstruction}\n\n---\n\n${userContents}`
+        : userContents;
+      const config: {
+        abortSignal: AbortSignal;
+        systemInstruction?: string;
+        temperature?: number;
+      } = {
+        abortSignal,
+        ...(inlineSystemPrompt ? {} : { systemInstruction }),
+        ...(isGemini4 ? {} : { temperature: 0.3 }),
+      };
+
+      return ai.models.generateContent({
+        model,
+        contents,
+        config,
+      });
+    });
+
+  if (isGemma) {
+    return callApi(true);
+  }
+
+  try {
+    return await callApi(false);
+  } catch (err) {
+    const status = extractHttpStatus(err);
+    if (isSystemInstructionUnsupportedError(err, status)) {
+      return callApi(true);
+    }
+    throw err;
+  }
 }
 
 export async function translateChunkV2(
@@ -579,103 +1115,123 @@ export async function translateChunkV2(
   } else {
     userParts.push(cleanText);
   }
-  const contents = userParts.join('\n\n');
+  const userContents = userParts.join('\n\n');
 
-  const models = buildModelFallbackList(input.model);
+  const discoveredModels = await discoverAvailableTextModels(input.apiKey);
+  const models = buildCandidateModelsForExecution(
+    input.apiKey,
+    discoveredModels,
+    input.model,
+    MAX_MODELS_PER_CHUNK_ATTEMPT
+  );
+
   const ai = new GoogleGenAI({
     apiKey: input.apiKey,
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
 
   const attemptLogs: ModelAttemptFailure[] = [];
+  const overallStartedAt = Date.now();
 
   for (let i = 0; i < models.length; i++) {
     const model = models[i];
-    const startedAt = Date.now();
-    try {
-      const response = await runWithAbortTimeout(GEMINI_CHUNK_TIMEOUT_MS_V2, (abortSignal) =>
-        ai.models.generateContent({
+    const elapsedTotal = Date.now() - overallStartedAt;
+    if (i > 0 && elapsedTotal >= GEMINI_CHUNK_TOTAL_BUDGET_MS_V2) {
+      break;
+    }
+
+    let retried503 = false;
+
+    while (true) {
+      const remainingBudget = GEMINI_CHUNK_TOTAL_BUDGET_MS_V2 - (Date.now() - overallStartedAt);
+      const attemptTimeoutMs = Math.max(
+        10_000,
+        Math.min(GEMINI_CHUNK_TIMEOUT_MS_V2, remainingBudget > 0 ? remainingBudget : 10_000)
+      );
+      const startedAt = Date.now();
+
+      try {
+        const response = await generateTranslationWithModel({
+          ai,
           model,
-          contents,
-          config: {
-            abortSignal,
-            systemInstruction,
-            temperature: 0.3,
-          },
-        })
-      );
+          systemInstruction,
+          userContents,
+          timeoutMs: attemptTimeoutMs,
+        });
 
-      const rawText = inspectCandidateSafetyOrEmpty(response, model);
-      const latencyMs = Date.now() - startedAt;
+        const rawText = inspectCandidateSafetyOrEmpty(response, model);
+        const latencyMs = Math.max(1, Date.now() - startedAt);
 
-      if (titleOnly) {
-        const cleanedTitle = stripCodeFences(rawText)
-          .replace(/^<<<TITLE>>>\s*/i, '')
-          .split(/\r?\n/)[0]
-          .trim()
-          .replace(/^["'«]+|["'»]+$/g, '');
-        return {
-          translatedText: cleanedTitle || cleanTitle,
-          translatedTitle: cleanedTitle || cleanTitle,
-          usedModel: model,
-          latencyMs,
-        };
-      }
-
-      if (withTitleMarkers) {
-        const parsed = parseTitleAndBody(rawText);
-        if (!parsed.translatedText) {
-          throw new TranslationServiceError({
-            code: 'EMPTY_RESPONSE',
-            httpStatus: 502,
-            message: 'Gemini API boş gövde yanıtı döndürdü.',
-            detail: `[${model}] Missing body content after <<<BODY>>> marker`,
-          });
+        if (titleOnly) {
+          const cleanedTitle = stripCodeFences(rawText)
+            .replace(/^<<<TITLE>>>\s*/i, '')
+            .split(/\r?\n/)[0]
+            .trim()
+            .replace(/^["'«]+|["'»]+$/g, '');
+          return {
+            translatedText: cleanedTitle || cleanTitle,
+            translatedTitle: cleanedTitle || cleanTitle,
+            usedModel: model,
+            latencyMs,
+          };
         }
+
+        if (withTitleMarkers) {
+          const parsed = parseTitleAndBody(rawText);
+          if (!parsed.translatedText) {
+            throw new TranslationServiceError({
+              code: 'EMPTY_RESPONSE',
+              httpStatus: 502,
+              message: 'Model boş gövde yanıtı döndürdü.',
+              detail: `[${model}] Missing body content after <<<BODY>>> marker`,
+              rawMessage: 'Missing body content after <<<BODY>>> marker',
+            });
+          }
+          return {
+            translatedText: parsed.translatedText,
+            translatedTitle: parsed.translatedTitle,
+            usedModel: model,
+            latencyMs,
+          };
+        }
+
         return {
-          translatedText: parsed.translatedText,
-          translatedTitle: parsed.translatedTitle,
+          translatedText: stripCodeFences(rawText),
+          translatedTitle: null,
           usedModel: model,
           latencyMs,
         };
+      } catch (err) {
+        const classified = classifyGeminiError(err, model);
+
+        // Never fall back across models on invalid key or content safety block
+        if (classified.code === 'INVALID_KEY' || classified.code === 'SAFETY_BLOCK') {
+          throw classified;
+        }
+
+        // On 503 OVERLOADED: retry the same model ONCE after 2s, then immediately jump to next model
+        if (classified.code === 'OVERLOADED' && !retried503) {
+          const timeLeft = GEMINI_CHUNK_TOTAL_BUDGET_MS_V2 - (Date.now() - overallStartedAt);
+          if (timeLeft > OVERLOADED_SINGLE_RETRY_DELAY_MS + 4_000) {
+            retried503 = true;
+            await sleepMs(OVERLOADED_SINGLE_RETRY_DELAY_MS);
+            continue;
+          }
+        }
+
+        if (classified.code === 'MODEL_NOT_FOUND') {
+          markModelNotFound(input.apiKey, model);
+        }
+
+        attemptLogs.push({ model, error: classified });
+        break;
       }
-
-      return {
-        translatedText: stripCodeFences(rawText),
-        translatedTitle: null,
-        usedModel: model,
-        latencyMs,
-      };
-    } catch (err) {
-      const classified = classifyGeminiError(err, model);
-      attemptLogs.push({ model, error: classified });
-
-      // Never fall back on invalid key or safety block
-      if (classified.code === 'INVALID_KEY' || classified.code === 'SAFETY_BLOCK') {
-        throw classified;
-      }
-
-      const status = extractHttpStatus(err);
-      const canFallback =
-        i < models.length - 1 &&
-        (classified.code === 'MODEL_NOT_FOUND' ||
-          isModelUnavailableOrOverloaded(err, status) ||
-          classified.code === 'RATE_LIMIT');
-
-      if (canFallback) {
-        continue;
-      }
-
-      throw buildExhaustedChainError(
-        attemptLogs,
-        'Çeviri isteği tüm modellerde başarısız oldu.'
-      );
     }
   }
 
   throw buildExhaustedChainError(
     attemptLogs,
-    'Çeviri isteği tüm modellerde başarısız oldu.'
+    'Çeviri isteği mevcut tüm modellerde başarısız oldu.'
   );
 }
 
@@ -683,62 +1239,103 @@ export async function testTranslationConnectionV2(options: {
   apiKey: string;
   model?: string;
 }): Promise<TestConnectionResultV2> {
-  const models = buildModelFallbackList(options.model);
+  const overallStart = Date.now();
+  const availableModels = await discoverAvailableTextModels(options.apiKey, {
+    forceRefresh: true,
+  });
+
+  const probeModels = buildCandidateModelsForExecution(
+    options.apiKey,
+    availableModels,
+    options.model,
+    MAX_MODELS_PER_TEST_PROBE
+  );
+
   const ai = new GoogleGenAI({
     apiKey: options.apiKey,
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
 
+  const diagnostics: ModelProbeDiagnosticV2[] = [];
   const attemptLogs: ModelAttemptFailure[] = [];
 
-  for (let i = 0; i < models.length; i++) {
-    const model = models[i];
+  for (const model of probeModels) {
     const startedAt = Date.now();
+    const isGemini4 = model.startsWith('gemini-4-');
     try {
-      const response = await runWithAbortTimeout(GEMINI_TEST_TIMEOUT_MS_V2, (abortSignal) =>
+      const response = await runWithAbortTimeout(GEMINI_TEST_PROBE_TIMEOUT_MS_V2, (abortSignal) =>
         ai.models.generateContent({
           model,
           contents: 'Translate the single word "Hello" to Turkish. Reply with one word only.',
           config: {
             abortSignal,
-            temperature: 0,
+            ...(isGemini4 ? {} : { temperature: 0 }),
           },
         })
       );
       inspectCandidateSafetyOrEmpty(response, model);
+      const latencyMs = Math.max(1, Date.now() - startedAt);
+      diagnostics.push({
+        model,
+        status: 200,
+        message: `OK (${latencyMs} ms)`,
+      });
+
       return {
         ok: true,
+        httpStatus: 200,
+        workingModel: model,
         model,
-        latencyMs: Math.max(1, Date.now() - startedAt),
+        latencyMs,
+        availableModels,
+        diagnostics,
       };
     } catch (err) {
       const classified = classifyGeminiError(err, model);
       attemptLogs.push({ model, error: classified });
 
+      if (classified.code === 'MODEL_NOT_FOUND') {
+        markModelNotFound(options.apiKey, model);
+      }
+
+      diagnostics.push({
+        model,
+        status: classified.httpStatus >= 400 ? classified.httpStatus : classified.code,
+        message: classified.rawMessage || classified.message,
+      });
+
       if (classified.code === 'INVALID_KEY') {
-        throw classified;
+        return {
+          ok: false,
+          httpStatus: classified.httpStatus,
+          workingModel: null,
+          latencyMs: Math.max(1, Date.now() - overallStart),
+          availableModels,
+          diagnostics,
+          code: classified.code,
+          error: classified.message,
+          detail: classified.detail,
+        };
       }
-
-      const status = extractHttpStatus(err);
-      const canFallback =
-        i < models.length - 1 &&
-        (classified.code === 'MODEL_NOT_FOUND' ||
-          isModelUnavailableOrOverloaded(err, status) ||
-          classified.code === 'RATE_LIMIT');
-
-      if (canFallback) {
-        continue;
-      }
-
-      throw buildExhaustedChainError(
-        attemptLogs,
-        'API bağlantı testi başarısız oldu.'
-      );
     }
   }
 
-  throw buildExhaustedChainError(
+  const exhausted = buildExhaustedChainError(
     attemptLogs,
-    'API bağlantı testi başarısız oldu.'
+    'Test edilen hiçbir model yanıt veremedi.'
   );
+
+  return {
+    ok: false,
+    httpStatus: exhausted.httpStatus,
+    workingModel: null,
+    latencyMs: Math.max(1, Date.now() - overallStart),
+    availableModels,
+    diagnostics,
+    code: exhausted.code,
+    error: exhausted.message,
+    detail: exhausted.detail,
+    retryAfterSec: exhausted.retryAfterSec,
+    isDailyQuota: exhausted.isDailyQuota,
+  };
 }

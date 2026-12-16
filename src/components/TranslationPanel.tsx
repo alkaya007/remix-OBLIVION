@@ -15,8 +15,11 @@ import {
 import type { Book, TranslationStyleId } from '../types';
 import { buildAndDownloadBookEpub } from '../services/backgroundScraper';
 import {
+  getCachedAvailableTranslationModels,
+  getSelectedTranslationModel,
   repairBrokenTranslations,
   scanBookBrokenTranslations,
+  setSelectedTranslationModel,
   testTranslationApiConnection,
   verifyBookFullyTranslated,
   type ApiConnectionTestResult,
@@ -78,6 +81,10 @@ export function TranslationPanel({
 
   const [testingApi, setTestingApi] = useState(false);
   const [apiTestResult, setApiTestResult] = useState<ApiConnectionTestResult | null>(null);
+  const [selectedModel, setSelectedModel] = useState<string>(() => getSelectedTranslationModel());
+  const [availableModels, setAvailableModels] = useState<string[]>(() =>
+    getCachedAvailableTranslationModels()
+  );
 
   useEffect(() => {
     setAutoDownloadAfterTrans(Boolean(book.autoDownloadTranslatedEpub));
@@ -124,7 +131,8 @@ export function TranslationPanel({
     const startOpts: StartTranslationOptions = {
       scope,
       startFromChapterIndex: book.currentChapterIndex || 0,
-      autoDownloadTranslatedEpub: autoDownloadAfterTrans
+      autoDownloadTranslatedEpub: autoDownloadAfterTrans,
+      model: selectedModel
     };
 
     if ((hasPartialProgress || isPaused) && scope === (translationJob?.scope || 'all')) {
@@ -178,12 +186,27 @@ export function TranslationPanel({
     setTestingApi(true);
     setApiTestResult(null);
     try {
-      const res = await testTranslationApiConnection();
+      const res = await testTranslationApiConnection(selectedModel);
+      if (res.availableModels && res.availableModels.length > 0) {
+        setAvailableModels(res.availableModels);
+      }
       setApiTestResult(res);
     } finally {
       setTestingApi(false);
     }
   };
+
+  const handleModelChange = (nextModel: string) => {
+    setSelectedTranslationModel(nextModel);
+    setSelectedModel(nextModel);
+  };
+
+  const modelDropdownOptions = Array.from(
+    new Set([
+      ...availableModels,
+      ...(selectedModel && selectedModel !== 'auto' ? [selectedModel] : [])
+    ])
+  );
 
   const handleDownloadVerifiedTurkishEpub = async () => {
     if (exportingTurkishEpub) return;
@@ -336,6 +359,37 @@ export function TranslationPanel({
               </select>
             </div>
             <p className="text-[11px] text-[#94A3B8] leading-snug">{activeProfile.description}</p>
+          </div>
+
+          {/* Model Selector */}
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label
+                htmlFor="detail-translation-model"
+                className="text-[11px] font-semibold text-[#94A3B8]"
+              >
+                Çeviri Modeli
+              </label>
+              <select
+                id="detail-translation-model"
+                value={selectedModel}
+                disabled={isThisTranslating}
+                onChange={(e) => handleModelChange(e.target.value)}
+                className="min-h-[34px] max-w-[230px] bg-[#09080E] text-[#E2E8F0] border border-[#2A2442] focus:border-[#8B5CF6] rounded-lg px-2.5 py-1 text-xs outline-none disabled:opacity-60"
+              >
+                <option value="auto">Otomatik (Çalışan İlk Model)</option>
+                {modelDropdownOptions.map((modelName) => (
+                  <option key={modelName} value={modelName}>
+                    {modelName}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <p className="text-[11px] text-[#94A3B8] leading-snug">
+              {modelDropdownOptions.length > 0
+                ? `${modelDropdownOptions.length} aktif model keşfedildi. Otomatik mod yoğunlukta Flash-Lite ve Gemma havuzuna anında geçer.`
+                : 'Hesabınıza açık modelleri listelemek için "API Bağlantısını Test Et" düğmesini kullanabilirsiniz.'}
+            </p>
           </div>
 
           {/* Scope Selector */}
@@ -546,10 +600,10 @@ export function TranslationPanel({
         </div>
       )}
 
-      {/* Compact API Test Result Badge */}
+      {/* Compact API Test Result Badge & Diagnostics */}
       {apiTestResult && (
         <div
-          className={`rounded-lg px-3 py-2 border text-xs flex items-start gap-2 ${
+          className={`rounded-lg px-3 py-2.5 border text-xs flex items-start gap-2 ${
             apiTestResult.ok
               ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-200'
               : 'bg-red-500/10 border-red-500/35 text-red-200'
@@ -560,24 +614,58 @@ export function TranslationPanel({
           ) : (
             <XCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" aria-hidden="true" />
           )}
-          <div className="min-w-0 space-y-0.5">
+          <div className="min-w-0 flex-1 space-y-1">
             {apiTestResult.ok ? (
-              <div className="font-medium">
-                API bağlantısı başarılı ·{' '}
-                <span className="font-mono text-emerald-300">{apiTestResult.model}</span>
-                {typeof apiTestResult.latencyMs === 'number'
-                  ? ` · ${apiTestResult.latencyMs} ms`
-                  : ''}
-                {apiTestResult.keyLabel ? ` (${apiTestResult.keyLabel})` : ''}
-              </div>
+              <>
+                <div className="font-medium leading-snug">
+                  Bağlantı başarılı · Aktif model:{' '}
+                  <span className="font-mono text-emerald-300">
+                    {apiTestResult.workingModel || apiTestResult.model}
+                  </span>
+                  {typeof apiTestResult.latencyMs === 'number'
+                    ? ` · ${apiTestResult.latencyMs} ms`
+                    : ''}
+                  {apiTestResult.keyLabel ? ` (${apiTestResult.keyLabel})` : ''}
+                </div>
+                {apiTestResult.diagnostics && apiTestResult.diagnostics.length > 1 && (
+                  <div className="space-y-0.5 pt-1 border-t border-emerald-500/20 text-[11px] font-mono text-emerald-200/80">
+                    {apiTestResult.diagnostics.map((d, idx) => (
+                      <div key={`${d.model}-${idx}`} className="break-words leading-snug">
+                        <span>{d.model}</span>
+                        <span
+                          className={
+                            d.status === 200 ? ' text-emerald-300 font-semibold' : ' text-amber-300'
+                          }
+                        >
+                          {' '}
+                          [{d.status}]
+                        </span>
+                        {d.message ? <span className="opacity-85">: {d.message}</span> : null}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
             ) : (
               <>
-                <div className="font-medium">{apiTestResult.error}</div>
-                {(apiTestResult.code || apiTestResult.detail) && (
-                  <div className="text-[11px] font-mono text-red-200/80 break-words">
-                    {apiTestResult.code ? `[${apiTestResult.code}] ` : ''}
-                    {apiTestResult.detail || ''}
+                <div className="font-medium leading-snug">{apiTestResult.error}</div>
+                {apiTestResult.diagnostics && apiTestResult.diagnostics.length > 0 ? (
+                  <div className="space-y-1 pt-1 border-t border-red-500/25 text-[11px] font-mono text-red-200/90">
+                    {apiTestResult.diagnostics.map((d, idx) => (
+                      <div key={`${d.model}-${idx}`} className="break-words leading-snug">
+                        <span className="text-red-100 font-semibold">{d.model}</span>
+                        <span className="text-red-300"> [{d.status}]</span>
+                        {d.message ? <span className="text-red-200/80">: {d.message}</span> : null}
+                      </div>
+                    ))}
                   </div>
+                ) : (
+                  (apiTestResult.code || apiTestResult.detail) && (
+                    <div className="text-[11px] font-mono text-red-200/80 break-words">
+                      {apiTestResult.code ? `[${apiTestResult.code}] ` : ''}
+                      {apiTestResult.detail || ''}
+                    </div>
+                  )
                 )}
               </>
             )}

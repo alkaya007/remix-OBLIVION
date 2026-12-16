@@ -66,6 +66,7 @@ export interface StartTranslationOptions {
   startFromChapterIndex?: number;
   targetIndices?: number[];
   autoDownloadTranslatedEpub?: boolean;
+  model?: string;
 }
 
 export interface BrokenTranslationIssue {
@@ -81,11 +82,20 @@ export interface BrokenTranslationScanResult {
   issues: BrokenTranslationIssue[];
 }
 
+export interface ApiModelDiagnostic {
+  model: string;
+  status: number | string;
+  message: string;
+}
+
 export interface ApiConnectionTestResult {
   ok: boolean;
+  workingModel?: string | null;
   model?: string;
   latencyMs?: number;
   keyLabel?: string;
+  availableModels?: string[];
+  diagnostics?: ApiModelDiagnostic[];
   code?: string;
   error?: string;
   detail?: string;
@@ -98,6 +108,7 @@ interface QueuedTranslationRequest {
   startFromChapterIndex?: number;
   targetIndices?: number[];
   autoDownloadTranslatedEpub?: boolean;
+  model?: string;
 }
 
 interface ChunkApiSuccess {
@@ -151,17 +162,86 @@ const CHUNK_TARGET_MIN_CHARS = 2400;
 const CHUNK_TARGET_MAX_CHARS = 3200;
 const CHUNK_HARD_LIMIT_CHARS = 3400;
 const INTER_CHUNK_DELAY_MS = 1500;
-const CLIENT_FETCH_TIMEOUT_MS = 45_000;
+const CLIENT_FETCH_TIMEOUT_MS = 55_000;
 const MAX_CONSECUTIVE_429_PER_CHUNK = 4;
 const TRANSIENT_RETRY_DELAYS_MS = [2000, 5000] as const;
+const OVERLOADED_RETRY_DELAYS_SEC = [10, 20, 30, 45] as const;
+
+const SELECTED_MODEL_STORAGE_KEY = 'oblivion_translation_selected_model_v2';
+const AVAILABLE_MODELS_STORAGE_KEY = 'oblivion_translation_available_models_v2';
+const VALID_CLIENT_MODEL_RE = /^(gemini|gemma)-[a-z0-9.-]+$/;
 
 let currentJob: TranslationJob | null = null;
 let activeAbortController: AbortController | null = null;
 let isRunnerActive = false;
 let pendingQueue: QueuedTranslationRequest[] = [];
 let lastPausedRequest: QueuedTranslationRequest | null = null;
+let lastWorkingModel: string | null = null;
 let onlineListenerBound = false;
 let keyReadyListenerBound = false;
+
+export function getSelectedTranslationModel(): string {
+  if (typeof window === 'undefined') return 'auto';
+  try {
+    const raw = (window.localStorage.getItem(SELECTED_MODEL_STORAGE_KEY) || '').trim().toLowerCase();
+    if (!raw || raw === 'auto') return 'auto';
+    if (VALID_CLIENT_MODEL_RE.test(raw)) return raw;
+  } catch {
+    // Ignore storage read failures
+  }
+  return 'auto';
+}
+
+export function setSelectedTranslationModel(model: string): void {
+  const normalized = String(model || 'auto').trim().toLowerCase();
+  const valueToSave =
+    normalized === 'auto' || !VALID_CLIENT_MODEL_RE.test(normalized) ? 'auto' : normalized;
+  lastWorkingModel = null;
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(SELECTED_MODEL_STORAGE_KEY, valueToSave);
+    } catch {
+      // Ignore storage write failures
+    }
+  }
+}
+
+export function getCachedAvailableTranslationModels(): string[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(AVAILABLE_MODELS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return Array.from(
+      new Set(
+        parsed
+          .filter((item): item is string => typeof item === 'string')
+          .map((item) => item.trim().toLowerCase())
+          .filter((item) => VALID_CLIENT_MODEL_RE.test(item))
+      )
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function setCachedAvailableTranslationModels(models: string[]): void {
+  if (typeof window === 'undefined' || !Array.isArray(models)) return;
+  const cleaned = Array.from(
+    new Set(
+      models
+        .filter((item): item is string => typeof item === 'string')
+        .map((item) => item.trim().toLowerCase())
+        .filter((item) => VALID_CLIENT_MODEL_RE.test(item))
+    )
+  );
+  try {
+    window.localStorage.setItem(AVAILABLE_MODELS_STORAGE_KEY, JSON.stringify(cleaned));
+  } catch {
+    // Ignore storage write failures
+  }
+}
 
 const jobListeners = new Set<() => void>();
 const bookTranslatedListeners = new Set<(event: BookTranslatedEvent) => void>();
@@ -592,6 +672,7 @@ async function postTranslateChunkRequest(params: {
   style: TranslationStyleId;
   glossary: Array<{ find: string; replaceWith: string }>;
   apiKey?: string;
+  model?: string;
   chapterContext?: string;
   signal: AbortSignal;
 }): Promise<ChunkApiSuccess> {
@@ -624,6 +705,7 @@ async function postTranslateChunkRequest(params: {
         style: params.style,
         glossary: params.glossary,
         ...(params.apiKey ? { apiKey: params.apiKey } : {}),
+        ...(params.model && params.model !== 'auto' ? { model: params.model } : {}),
         ...(params.chapterContext ? { chapterContext: params.chapterContext } : {})
       }),
       signal: combined.signal
@@ -643,7 +725,9 @@ async function postTranslateChunkRequest(params: {
       throw new ChunkRequestError({
         code:
           data.code ||
-          (res.status === 429
+          (res.status === 503
+            ? 'OVERLOADED'
+            : res.status === 429
             ? 'RATE_LIMIT'
             : res.status === 404
             ? 'MODEL_NOT_FOUND'
@@ -674,7 +758,10 @@ async function postTranslateChunkRequest(params: {
         typeof data.translatedTitle === 'string' && data.translatedTitle.trim()
           ? data.translatedTitle.trim()
           : null,
-      usedModel: typeof data.usedModel === 'string' ? data.usedModel : 'gemini-3.8-flash',
+      usedModel:
+        typeof data.usedModel === 'string' && data.usedModel.trim()
+          ? data.usedModel.trim()
+          : params.model || 'auto',
       latencyMs: typeof data.latencyMs === 'number' ? data.latencyMs : undefined
     };
   } catch (err) {
@@ -688,8 +775,8 @@ async function postTranslateChunkRequest(params: {
       throw new ChunkRequestError({
         code: 'TIMEOUT',
         httpStatus: 504,
-        message: 'Çeviri isteği zaman aşımına uğradı (45 sn).',
-        detail: 'Client fetch timeout exceeded 45000ms'
+        message: `Çeviri isteği zaman aşımına uğradı (${Math.round(CLIENT_FETCH_TIMEOUT_MS / 1000)} sn).`,
+        detail: `Client fetch timeout exceeded ${CLIENT_FETCH_TIMEOUT_MS}ms`
       });
     }
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -773,18 +860,30 @@ async function translateChunkWithRecovery(params: {
   titleOnly?: boolean;
   style: TranslationStyleId;
   glossary: Array<{ find: string; replaceWith: string }>;
+  preferredModel?: string;
   chapterContext?: string;
   signal: AbortSignal;
   allowSplitOnFailure: boolean;
   chunkDisplayLabel: string;
 }): Promise<ChunkApiSuccess> {
   let consecutive429 = 0;
+  let overloadedRetries = 0;
   let transientRetries = 0;
 
   while (true) {
     if (params.signal.aborted) throw new UserAbortError();
 
     const { keyEntry, keyLabel } = await selectActiveApiKeyForAttempt(params.signal);
+    const configuredModel =
+      params.preferredModel && params.preferredModel !== 'auto'
+        ? params.preferredModel
+        : getSelectedTranslationModel();
+    // Prioritize explicit model, or stick to the last 200 OK working model in auto mode
+    const modelForAttempt =
+      configuredModel !== 'auto'
+        ? configuredModel
+        : lastWorkingModel || undefined;
+
     patchCurrentJob({
       activeKeyLabel: keyLabel,
       cooldownRemainingSec: 0,
@@ -799,12 +898,16 @@ async function translateChunkWithRecovery(params: {
         style: params.style,
         glossary: params.glossary,
         apiKey: keyEntry?.key,
+        model: modelForAttempt,
         chapterContext: params.chapterContext,
         signal: params.signal
       });
 
       if (keyEntry) {
         markLocalKeyActive(keyEntry.id);
+      }
+      if (res.usedModel && res.usedModel !== 'auto') {
+        lastWorkingModel = res.usedModel;
       }
       patchCurrentJob({
         usedModel: res.usedModel,
@@ -840,7 +943,25 @@ async function translateChunkWithRecovery(params: {
         throw err;
       }
 
-      // 3. Rate limit (429)
+      if (err.code === 'MODEL_NOT_FOUND') {
+        lastWorkingModel = null;
+      }
+
+      // 3. OVERLOADED (503) -> live countdown retries up to 4x (10s, 20s, 30s, 45s) before pausing
+      if (err.code === 'OVERLOADED' || err.httpStatus === 503) {
+        if (configuredModel === 'auto') {
+          lastWorkingModel = null;
+        }
+        if (overloadedRetries < OVERLOADED_RETRY_DELAYS_SEC.length) {
+          const waitSec = OVERLOADED_RETRY_DELAYS_SEC[overloadedRetries];
+          overloadedRetries += 1;
+          await waitWithLiveCountdown(waitSec, 'Sunucular yoğun, tekrar deneniyor', params.signal);
+          continue;
+        }
+        throw err;
+      }
+
+      // 4. Rate limit (429)
       if (err.code === 'RATE_LIMIT') {
         consecutive429 += 1;
         const totalLocalKeys = getTotalConfiguredLocalKeyCount();
@@ -885,7 +1006,7 @@ async function translateChunkWithRecovery(params: {
         continue;
       }
 
-      // 4. Timeout / Empty Response / Transient 5xx / Network -> retry 2x (2s, 5s), then split chunk in half
+      // 5. Timeout / Empty Response / Transient 5xx / Network -> retry 2x (2s, 5s), then split chunk in half
       const isTransient =
         err.code === 'TIMEOUT' ||
         err.code === 'EMPTY_RESPONSE' ||
@@ -933,7 +1054,7 @@ async function translateChunkWithRecovery(params: {
         }
       }
 
-      // 5. Safety block or exhausted retries -> bubble up transparently
+      // 6. Safety block or exhausted retries -> bubble up transparently
       throw err;
     }
   }
@@ -1139,6 +1260,7 @@ async function runTranslationRequest(req: QueuedTranslationRequest): Promise<voi
           title: cIdx === 0 ? sourceTitle : undefined,
           style,
           glossary,
+          preferredModel: req.model,
           chapterContext,
           signal,
           allowSplitOnFailure: true,
@@ -1166,6 +1288,7 @@ async function runTranslationRequest(req: QueuedTranslationRequest): Promise<voi
             titleOnly: true,
             style,
             glossary,
+            preferredModel: req.model,
             chapterContext,
             signal,
             allowSplitOnFailure: false,
@@ -1354,7 +1477,8 @@ export function startBookTranslation(
     scope: options?.scope || 'all',
     startFromChapterIndex: options?.startFromChapterIndex,
     targetIndices: options?.targetIndices,
-    autoDownloadTranslatedEpub: options?.autoDownloadTranslatedEpub
+    autoDownloadTranslatedEpub: options?.autoDownloadTranslatedEpub,
+    model: options?.model
   };
 
   if (isRunnerActive && currentJob?.status === 'translating') {
@@ -1390,7 +1514,8 @@ export function resumeBookTranslation(
     startFromChapterIndex: options?.startFromChapterIndex ?? prev?.startFromChapterIndex,
     targetIndices: options?.targetIndices ?? prev?.targetIndices,
     autoDownloadTranslatedEpub:
-      options?.autoDownloadTranslatedEpub ?? prev?.autoDownloadTranslatedEpub
+      options?.autoDownloadTranslatedEpub ?? prev?.autoDownloadTranslatedEpub,
+    model: options?.model ?? prev?.model
   });
 }
 
@@ -1574,10 +1699,13 @@ export async function scanAndQueueBrokenTranslations(bookId: string): Promise<{
   };
 }
 
-export async function testTranslationApiConnection(): Promise<ApiConnectionTestResult> {
+export async function testTranslationApiConnection(
+  preferredModel?: string
+): Promise<ApiConnectionTestResult> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return {
       ok: false,
+      workingModel: null,
       code: 'OFFLINE',
       error: 'İnternet bağlantısı yok.',
       detail: 'navigator.onLine === false'
@@ -1593,6 +1721,7 @@ export async function testTranslationApiConnection(): Promise<ApiConnectionTestR
       const snap = getLocalKeyPoolSnapshot();
       return {
         ok: false,
+        workingModel: null,
         code: snap.invalidCount === snap.totalKeys ? 'INVALID_KEY' : 'RATE_LIMIT',
         error:
           snap.invalidCount === snap.totalKeys
@@ -1605,8 +1734,11 @@ export async function testTranslationApiConnection(): Promise<ApiConnectionTestR
   }
 
   const keyLabel = chosenKey ? `Anahtar #${chosenKey.keyNumber}` : 'Sunucu Havuzu';
+  const selected = preferredModel ?? getSelectedTranslationModel();
+  const modelToTest = selected && selected !== 'auto' ? selected : undefined;
+
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 25_000);
+  const timer = window.setTimeout(() => controller.abort(), 45_000);
 
   try {
     const headers: Record<string, string> = {
@@ -1619,26 +1751,62 @@ export async function testTranslationApiConnection(): Promise<ApiConnectionTestR
     const res = await apiFetch('/api/v2/translate/test', {
       method: 'POST',
       headers,
-      body: JSON.stringify(chosenKey ? { apiKey: chosenKey.key } : {}),
+      body: JSON.stringify({
+        ...(chosenKey ? { apiKey: chosenKey.key } : {}),
+        ...(modelToTest ? { model: modelToTest } : {})
+      }),
       signal: controller.signal
     });
 
     const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
+      workingModel?: string | null;
       model?: string;
       latencyMs?: number;
+      availableModels?: unknown;
+      diagnostics?: unknown;
       code?: string;
       error?: string;
       detail?: string;
     };
 
-    if (res.ok && data.ok) {
+    const availableModels = Array.isArray(data.availableModels)
+      ? data.availableModels.filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+      : [];
+
+    if (availableModels.length > 0) {
+      setCachedAvailableTranslationModels(availableModels);
+    }
+
+    const diagnostics: ApiModelDiagnostic[] = Array.isArray(data.diagnostics)
+      ? data.diagnostics
+          .filter((d): d is Record<string, unknown> => Boolean(d && typeof d === 'object'))
+          .map((d) => ({
+            model: typeof d.model === 'string' ? d.model : 'unknown',
+            status:
+              typeof d.status === 'number' || typeof d.status === 'string' ? d.status : 'ERROR',
+            message: typeof d.message === 'string' ? d.message : ''
+          }))
+      : [];
+
+    const workingModel =
+      (typeof data.workingModel === 'string' && data.workingModel.trim()) ||
+      (typeof data.model === 'string' && data.model.trim()) ||
+      null;
+
+    if (res.ok && data.ok && workingModel) {
       if (chosenKey) markLocalKeyActive(chosenKey.id);
+      if (getSelectedTranslationModel() === 'auto') {
+        lastWorkingModel = workingModel;
+      }
       return {
         ok: true,
-        model: data.model || 'gemini-3.8-flash',
+        workingModel,
+        model: workingModel,
         latencyMs: data.latencyMs,
-        keyLabel
+        keyLabel,
+        availableModels,
+        diagnostics
       };
     }
 
@@ -1648,8 +1816,11 @@ export async function testTranslationApiConnection(): Promise<ApiConnectionTestR
 
     return {
       ok: false,
+      workingModel: null,
       keyLabel,
-      code: data.code || `HTTP_${res.status}`,
+      availableModels,
+      diagnostics,
+      code: data.code || (res.status === 503 ? 'OVERLOADED' : `HTTP_${res.status}`),
       error: data.error || `API bağlantı testi başarısız (HTTP ${res.status}).`,
       detail: data.detail
     };
@@ -1657,10 +1828,11 @@ export async function testTranslationApiConnection(): Promise<ApiConnectionTestR
     const isAbort = err instanceof DOMException && err.name === 'AbortError';
     return {
       ok: false,
+      workingModel: null,
       keyLabel,
       code: isAbort ? 'TIMEOUT' : 'NETWORK_ERROR',
       error: isAbort
-        ? 'API bağlantı testi zaman aşımına uğradı (25 sn).'
+        ? 'API bağlantı testi zaman aşımına uğradı (45 sn).'
         : 'Test isteği sırasında sunucuya ulaşılamadı.',
       detail: err instanceof Error ? err.message : undefined
     };

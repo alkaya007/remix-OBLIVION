@@ -19,7 +19,8 @@ import {
   stopServerScrapeJob
 } from './server/scrapeQueue.ts';
 import {
-  ALLOWED_MODELS,
+  isValidTranslationModelName,
+  normalizeTranslationModelName,
   normalizeTranslationStyleV2,
   sanitizeGlossaryRulesV2,
   sanitizeTechnicalDetail,
@@ -1024,8 +1025,11 @@ async function startServer() {
         const style = normalizeTranslationStyleV2(req.body?.style);
         const glossary = sanitizeGlossaryRulesV2(req.body?.glossary);
         const rawModel =
-          typeof req.body?.model === 'string' ? req.body.model.trim().slice(0, 80) : undefined;
-        const model = rawModel && ALLOWED_MODELS.has(rawModel) ? rawModel : undefined;
+          typeof req.body?.model === 'string' ? req.body.model.trim().slice(0, 100) : undefined;
+        const model =
+          rawModel && rawModel !== 'auto' && isValidTranslationModelName(rawModel)
+            ? normalizeTranslationModelName(rawModel)
+            : undefined;
         const chapterContext =
           typeof req.body?.chapterContext === 'string'
             ? req.body.chapterContext.trim().slice(0, 500)
@@ -1095,15 +1099,34 @@ async function startServer() {
         }
 
         const rawModel =
-          typeof req.body?.model === 'string' ? req.body.model.trim().slice(0, 80) : undefined;
-        const model = rawModel && ALLOWED_MODELS.has(rawModel) ? rawModel : undefined;
+          typeof req.body?.model === 'string' ? req.body.model.trim().slice(0, 100) : undefined;
+        const model =
+          rawModel && rawModel !== 'auto' && isValidTranslationModelName(rawModel)
+            ? normalizeTranslationModelName(rawModel)
+            : undefined;
 
         const result = await testTranslationConnectionV2({
           apiKey: resolved.apiKey,
           model,
         });
 
-        res.json(result);
+        if (result.retryAfterSec) {
+          res.setHeader('Retry-After', String(result.retryAfterSec));
+        }
+
+        res.status(result.ok ? 200 : result.httpStatus || 503).json({
+          ok: result.ok,
+          workingModel: result.workingModel,
+          model: result.workingModel || undefined,
+          latencyMs: result.latencyMs,
+          availableModels: result.availableModels,
+          diagnostics: result.diagnostics,
+          ...(result.code ? { code: result.code } : {}),
+          ...(result.error ? { error: result.error } : {}),
+          ...(result.detail ? { detail: result.detail } : {}),
+          ...(result.retryAfterSec ? { retryAfterSec: result.retryAfterSec } : {}),
+          ...(result.isDailyQuota ? { isDailyQuota: true } : {}),
+        });
       } catch (err: unknown) {
         if (err instanceof TranslationServiceError) {
           if (err.retryAfterSec) {
@@ -1111,6 +1134,9 @@ async function startServer() {
           }
           res.status(err.httpStatus).json({
             ok: false,
+            workingModel: null,
+            availableModels: [],
+            diagnostics: [],
             code: err.code,
             error: err.message,
             detail: err.detail,
@@ -1124,6 +1150,9 @@ async function startServer() {
         );
         res.status(500).json({
           ok: false,
+          workingModel: null,
+          availableModels: [],
+          diagnostics: [],
           code: 'SERVER_ERROR',
           error: 'API bağlantı testi sırasında beklenmeyen bir hata oluştu.',
           detail,
