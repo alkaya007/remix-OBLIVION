@@ -158,10 +158,11 @@ class UserAbortError extends Error {
   }
 }
 
-const CHUNK_TARGET_MIN_CHARS = 2400;
-const CHUNK_TARGET_MAX_CHARS = 3200;
-const CHUNK_HARD_LIMIT_CHARS = 3400;
-const INTER_CHUNK_DELAY_MS = 1500;
+const CHUNK_TARGET_MIN_CHARS = 5500;
+const CHUNK_TARGET_MAX_CHARS = 6500;
+const CHUNK_HARD_LIMIT_CHARS = 7400;
+const INTER_CHUNK_DELAY_MS = 2000;
+const MAX_GLOSSARY_TERMS_PER_CHUNK = 20;
 const CLIENT_FETCH_TIMEOUT_MS = 65_000;
 const MAX_CONSECUTIVE_429_PER_CHUNK = 4;
 const TRANSIENT_RETRY_DELAYS_MS = [2000, 5000] as const;
@@ -374,9 +375,212 @@ function escapeHtmlText(text: string): string {
     .replace(/'/g, '&#39;');
 }
 
+const SCENE_DIVIDER_RE = /^[*=\-~_•·.─━═—–\s]{3,}$/;
+const IMAGE_TOKEN_ONLY_RE = /^(?:\[\[IMG_\d+\]\]\s*)+$/;
+const TURKISH_STOPWORDS = new Set([
+  've',
+  'bir',
+  'bu',
+  'da',
+  'de',
+  'ile',
+  'için',
+  'ama',
+  'gibi',
+  'çok',
+  'daha',
+  'olan',
+  'olarak',
+  'değil',
+  'var',
+  'yok',
+  'dedi',
+  'diye',
+  'sonra',
+  'önce',
+  'kendi',
+  'benim',
+  'onun',
+  'şey',
+  'kadar',
+  'bile',
+  'şimdi',
+  'ancak',
+  'fakat',
+  'ise',
+  'ki',
+  'mi',
+  'mı',
+  'mu',
+  'mü',
+  'bana',
+  'sana',
+  'ona',
+  'beni',
+  'seni',
+  'onu',
+  'çünkü',
+  'eğer',
+  'artık',
+  'yine',
+  'hep',
+  'hiç',
+  'nasıl',
+  'neden',
+  'burada',
+  'orada',
+  'zaman'
+]);
+const ENGLISH_STOPWORDS = new Set([
+  'the',
+  'and',
+  'that',
+  'with',
+  'from',
+  'this',
+  'have',
+  'were',
+  'they',
+  'their',
+  'what',
+  'when',
+  'where',
+  'would',
+  'could',
+  'should',
+  'there',
+  'about',
+  'into',
+  'through',
+  'was',
+  'had',
+  'his',
+  'her',
+  'she',
+  'you',
+  'your',
+  'are',
+  'not',
+  'but',
+  'for',
+  'out',
+  'all',
+  'one',
+  'him',
+  'them',
+  'then',
+  'said',
+  'been',
+  'which'
+]);
+
+function normalizeParagraphLine(raw: string): string {
+  const cleaned = raw
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/[ \t]+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  if (SCENE_DIVIDER_RE.test(cleaned) && !/[\p{L}\p{N}]/u.test(cleaned)) {
+    return '***';
+  }
+  return cleaned;
+}
+
+function isNonTranslatableText(text: string): boolean {
+  const stripped = (text || '')
+    .replace(/\[\[IMG_\d+\]\]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!stripped) return true;
+  if (IMAGE_TOKEN_ONLY_RE.test(text.trim())) return true;
+  if (SCENE_DIVIDER_RE.test(stripped) && !/[\p{L}\p{N}]/u.test(stripped)) return true;
+  // Pure punctuation, symbols, or digits with zero letters
+  return !/\p{L}/u.test(stripped);
+}
+
+function isAlreadyTurkishText(text: string, isTitle = false): boolean {
+  const stripped = (text || '')
+    .replace(/\[\[IMG_\d+\]\]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!stripped || isNonTranslatableText(stripped)) return false;
+
+  const letters = stripped.match(/\p{L}/gu) || [];
+  const letterCount = letters.length;
+  if (letterCount === 0) return false;
+
+  const trChars = (stripped.match(/[çğıöşüÇĞİÖŞÜ]/g) || []).length;
+  const words = stripped
+    .toLocaleLowerCase('tr-TR')
+    .split(/[^\p{L}]+/u)
+    .filter((w) => w.length >= 2);
+
+  let trHits = 0;
+  let enHits = 0;
+  for (const w of words) {
+    if (TURKISH_STOPWORDS.has(w)) trHits++;
+    if (ENGLISH_STOPWORDS.has(w)) enHits++;
+  }
+
+  if (isTitle) {
+    if (enHits > 0) return false;
+    if (/^(?:bölüm|kısım|prolog|önsöz|epilog)\b/i.test(stripped) && (trChars >= 1 || words.length <= 5)) {
+      return true;
+    }
+    return trChars >= 2 && trHits >= 1;
+  }
+
+  if (letterCount < 25) {
+    return trChars >= 2 && enHits === 0 && trHits >= 1;
+  }
+
+  const trCharRatio = trChars / letterCount;
+  if (trChars >= 4 && trCharRatio >= 0.035 && enHits <= Math.max(1, Math.floor(trHits * 0.35))) {
+    return true;
+  }
+  if (words.length >= 12 && trHits >= 4 && trHits >= enHits * 3 && trChars >= 2) {
+    return true;
+  }
+  if (words.length >= 10 && trHits >= 4 && enHits === 0) {
+    return true;
+  }
+  return false;
+}
+
+function peelNonTranslatableEdges(chunk: string): {
+  leading: string[];
+  core: string;
+  trailing: string[];
+} {
+  const blocks = chunk
+    .split(/\n{2,}/)
+    .map((b) => b.trim())
+    .filter(Boolean);
+
+  let start = 0;
+  while (start < blocks.length && isNonTranslatableText(blocks[start])) {
+    start++;
+  }
+  let end = blocks.length;
+  while (end > start && isNonTranslatableText(blocks[end - 1])) {
+    end--;
+  }
+
+  return {
+    leading: blocks.slice(0, start),
+    core: blocks.slice(start, end).join('\n\n'),
+    trailing: blocks.slice(end)
+  };
+}
+
 function extractParagraphsFromHtml(html: string): ExtractedChapterParagraphs {
   const imagePlaceholders = new Map<string, string>();
-  const raw = (html || '').trim();
+  const raw = (html || '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .trim();
   if (!raw) {
     return { paragraphs: [], imagePlaceholders };
   }
@@ -396,6 +600,10 @@ function extractParagraphsFromHtml(html: string): ExtractedChapterParagraphs {
       if (root) {
         const blocks: string[] = [];
         const walk = (el: Element) => {
+          if (/^HR$/i.test(el.tagName)) {
+            blocks.push('***');
+            return;
+          }
           const children = Array.from(el.children);
           const hasBlockChild = children.some((c) =>
             /^(P|DIV|BLOCKQUOTE|H[1-6]|LI|SECTION|ARTICLE|PRE|HR)$/i.test(c.tagName)
@@ -406,7 +614,7 @@ function extractParagraphsFromHtml(html: string): ExtractedChapterParagraphs {
             const text = (clone.textContent || '')
               .replace(/\r\n?/g, '\n')
               .split('\n')
-              .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+              .map((line) => normalizeParagraphLine(line))
               .filter(Boolean)
               .join('\n');
             if (text) blocks.push(text);
@@ -415,7 +623,7 @@ function extractParagraphsFromHtml(html: string): ExtractedChapterParagraphs {
 
           for (const node of Array.from(el.childNodes)) {
             if (node.nodeType === Node.TEXT_NODE) {
-              const t = (node.textContent || '').replace(/\s+/g, ' ').trim();
+              const t = normalizeParagraphLine(node.textContent || '');
               if (t) blocks.push(t);
             } else if (node.nodeType === Node.ELEMENT_NODE) {
               walk(node as Element);
@@ -434,8 +642,13 @@ function extractParagraphsFromHtml(html: string): ExtractedChapterParagraphs {
 
   const plain = withPlaceholders
     .replace(/<\/(?:p|div|h[1-6]|blockquote|li)>/gi, '\n\n')
+    .replace(/<hr\b[^>]*\/?>/gi, '\n\n***\n\n')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&amp;/gi, '&')
     .replace(/\r\n?/g, '\n');
 
   const paragraphs = plain
@@ -443,7 +656,7 @@ function extractParagraphsFromHtml(html: string): ExtractedChapterParagraphs {
     .map((p) =>
       p
         .split('\n')
-        .map((line) => line.trim())
+        .map((line) => normalizeParagraphLine(line))
         .filter(Boolean)
         .join('\n')
     )
@@ -522,7 +735,7 @@ function buildSmartChunks(paragraphs: string[]): string[] {
     currentParts.push(unit);
     currentLen += (currentParts.length > 1 ? 2 : 0) + unit.length;
 
-    // Flush neatly once chunk enters the ideal 2400–3200 char sweet spot
+    // Flush neatly once chunk enters the optimal 5500–6500 char RPD-saving sweet spot
     if (currentLen >= CHUNK_TARGET_MIN_CHARS) {
       flush();
     }
@@ -623,13 +836,53 @@ function serializeGlossaryForApi(
   rules?: BookTermRule[]
 ): Array<{ find: string; replaceWith: string }> {
   if (!Array.isArray(rules) || rules.length === 0) return [];
-  return rules
-    .filter((r) => r && r.find?.trim() && r.replaceWith?.trim())
-    .slice(0, 150)
-    .map((r) => ({
-      find: r.find.trim(),
-      replaceWith: r.replaceWith.trim()
-    }));
+  const seen = new Set<string>();
+  const cleaned: Array<{ find: string; replaceWith: string }> = [];
+  for (const r of rules) {
+    if (!r) continue;
+    const find = (r.find || '').replace(/[\r\n=]+/g, ' ').replace(/\s+/g, ' ').trim();
+    const replaceWith = (r.replaceWith || '').replace(/[\r\n=]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!find || !replaceWith) continue;
+    const key = find.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    cleaned.push({ find, replaceWith });
+  }
+  return cleaned;
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function filterRelevantGlossaryForChunk(
+  allRules: Array<{ find: string; replaceWith: string }>,
+  text: string,
+  title?: string
+): Array<{ find: string; replaceWith: string }> {
+  if (!Array.isArray(allRules) || allRules.length === 0) return [];
+  const rawHaystack = `${title || ''}\n${text || ''}`;
+  if (!rawHaystack.trim()) return [];
+  const lowerHaystack = rawHaystack.toLowerCase();
+
+  const matched: Array<{ find: string; replaceWith: string }> = [];
+  for (const rule of allRules) {
+    const needle = rule.find.trim();
+    if (!needle) continue;
+    let isMatch = false;
+    if (needle.length <= 3 && /^[a-z0-9]+$/i.test(needle)) {
+      isMatch = new RegExp(`\\b${escapeRegExp(needle)}\\b`, 'i').test(rawHaystack);
+    } else {
+      isMatch = lowerHaystack.includes(needle.toLowerCase());
+    }
+    if (isMatch) {
+      matched.push(rule);
+      if (matched.length >= MAX_GLOSSARY_TERMS_PER_CHUNK) {
+        break;
+      }
+    }
+  }
+  return matched;
 }
 
 function combineAbortSignals(parent: AbortSignal, timeoutMs: number): {
@@ -864,6 +1117,7 @@ async function translateChunkWithRecovery(params: {
   chapterContext?: string;
   signal: AbortSignal;
   allowSplitOnFailure: boolean;
+  splitDepth?: number;
   chunkDisplayLabel: string;
 }): Promise<ChunkApiSuccess> {
   let consecutive429 = 0;
@@ -1025,16 +1279,20 @@ async function translateChunkWithRecovery(params: {
           continue;
         }
 
-        if (params.allowSplitOnFailure && !params.titleOnly) {
+        const currentSplitDepth = params.splitDepth ?? 0;
+        if (params.allowSplitOnFailure && !params.titleOnly && currentSplitDepth < 2) {
           const halves = splitChunkInHalf(params.text);
           if (halves) {
+            const nextDepth = currentSplitDepth + 1;
             patchCurrentJob({
               statusDetail: `${params.chunkDisplayLabel} (parça ikiye bölünerek deneniyor...)`
             });
             const firstHalf = await translateChunkWithRecovery({
               ...params,
               text: halves[0],
-              allowSplitOnFailure: false,
+              glossary: filterRelevantGlossaryForChunk(params.glossary, halves[0], params.title),
+              allowSplitOnFailure: nextDepth < 2,
+              splitDepth: nextDepth,
               chunkDisplayLabel: `${params.chunkDisplayLabel} (1/2 alt parça)`
             });
             await sleepAbortable(INTER_CHUNK_DELAY_MS, params.signal);
@@ -1042,7 +1300,9 @@ async function translateChunkWithRecovery(params: {
               ...params,
               text: halves[1],
               title: undefined,
-              allowSplitOnFailure: false,
+              glossary: filterRelevantGlossaryForChunk(params.glossary, halves[1]),
+              allowSplitOnFailure: nextDepth < 2,
+              splitDepth: nextDepth,
               chunkDisplayLabel: `${params.chunkDisplayLabel} (2/2 alt parça)`
             });
             return {
@@ -1238,14 +1498,31 @@ async function runTranslationRequest(req: QueuedTranslationRequest): Promise<voi
       }
 
       const translatedChunks: string[] = [];
-      let translatedTitle: string | null = null;
-      const chapterContext = `Kitap: ${book.title} · Bölüm ${chapterIndex + 1}`;
+      const titleNeedsTranslation =
+        Boolean(sourceTitle) &&
+        !isNonTranslatableText(sourceTitle) &&
+        !isAlreadyTurkishText(sourceTitle, true);
+      let translatedTitle: string | null = titleNeedsTranslation ? null : sourceTitle;
+      let sentTitleWithChunk = false;
 
       for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
         if (signal.aborted) throw new UserAbortError();
 
-        const chunkText = chunks[cIdx].slice(0, CHUNK_HARD_LIMIT_CHARS);
+        const rawChunkText = chunks[cIdx].slice(0, CHUNK_HARD_LIMIT_CHARS);
+        const { leading, core, trailing } = peelNonTranslatableEdges(rawChunkText);
+
+        // Skip API call completely for pure noise/divider/image chunks or already-Turkish chunks
+        if (!core || isNonTranslatableText(core) || isAlreadyTurkishText(core)) {
+          translatedChunks.push(rawChunkText);
+          continue;
+        }
+
         const chunkDisplay = `Bölüm ${chapterIndex + 1}/${bookTotalCount} · Parça ${cIdx + 1}/${chunks.length} çevriliyor...`;
+        const attachTitle = titleNeedsTranslation && !sentTitleWithChunk ? sourceTitle : undefined;
+        if (attachTitle) {
+          sentTitleWithChunk = true;
+        }
+        const relevantGlossary = filterRelevantGlossaryForChunk(glossary, core, attachTitle);
 
         patchCurrentJob({
           currentChapterIndex: chapterIndex,
@@ -1256,45 +1533,51 @@ async function runTranslationRequest(req: QueuedTranslationRequest): Promise<voi
         });
 
         const chunkResult = await translateChunkWithRecovery({
-          text: chunkText,
-          title: cIdx === 0 ? sourceTitle : undefined,
+          text: core,
+          title: attachTitle,
           style,
-          glossary,
+          glossary: relevantGlossary,
           preferredModel: req.model,
-          chapterContext,
           signal,
           allowSplitOnFailure: true,
+          splitDepth: 0,
           chunkDisplayLabel: chunkDisplay
         });
 
-        translatedChunks.push(chunkResult.translatedText);
-        if (cIdx === 0 && chunkResult.translatedTitle) {
+        const reassembled = [...leading, chunkResult.translatedText, ...trailing]
+          .filter(Boolean)
+          .join('\n\n');
+        translatedChunks.push(reassembled);
+        if (attachTitle && chunkResult.translatedTitle) {
           translatedTitle = chunkResult.translatedTitle;
         }
 
-        // Wait 1.5s between chunks (never after the last chunk of the last chapter)
+        // Smart free-tier RPM pacing (2s) between actual API requests
         const hasMoreWork = cIdx < chunks.length - 1 || tIdx < targetIndices.length - 1;
         if (hasMoreWork) {
           await sleepAbortable(INTER_CHUNK_DELAY_MS, signal);
         }
       }
 
-      // If title wasn't parsed from Chunk #1 markers, do a tiny fallback title-only translation
-      if (!translatedTitle && sourceTitle) {
+      // If title wasn't parsed from the first translated chunk and still needs translation, do a tiny title-only fallback
+      if (!translatedTitle && titleNeedsTranslation && sourceTitle) {
         try {
+          const titleGlossary = filterRelevantGlossaryForChunk(glossary, '', sourceTitle);
           const titleRes = await translateChunkWithRecovery({
             text: '',
             title: sourceTitle,
             titleOnly: true,
             style,
-            glossary,
+            glossary: titleGlossary,
             preferredModel: req.model,
-            chapterContext,
             signal,
             allowSplitOnFailure: false,
             chunkDisplayLabel: `Bölüm ${chapterIndex + 1}/${bookTotalCount} · Başlık çevriliyor...`
           });
           translatedTitle = titleRes.translatedTitle || titleRes.translatedText || sourceTitle;
+          if (tIdx < targetIndices.length - 1) {
+            await sleepAbortable(INTER_CHUNK_DELAY_MS, signal);
+          }
         } catch (titleErr) {
           if (titleErr instanceof UserAbortError || signal.aborted) {
             throw new UserAbortError();

@@ -59,7 +59,7 @@ export interface TestConnectionResultV2 {
   isDailyQuota?: boolean;
 }
 
-export const MAX_CHUNK_CHARS_V2 = 3500;
+export const MAX_CHUNK_CHARS_V2 = 7500;
 export const GEMINI_CHUNK_TIMEOUT_MS_V2 = 35_000;
 export const GEMINI_CHUNK_TOTAL_BUDGET_MS_V2 = 55_000;
 export const GEMINI_TEST_PROBE_TIMEOUT_MS_V2 = 25_000;
@@ -101,14 +101,10 @@ const EMERGENCY_DISCOVERY_FALLBACK_MODELS = [
 ] as const;
 
 const STYLE_INSTRUCTIONS_V2: Record<TranslationStyleV2, string> = {
-  litrpg:
-    'ÜSLUP — LİTRPG / SİSTEM: Oyun arayüzü bildirimlerini, köşeli parantez içindeki sistem mesajlarını ([Seviye Atladın], [Durum], [Yetenek], [Görev] vb.), durum (stat) pencerelerini, seviye/puan değerlerini ve yetenek adlarını köşeli parantez yapısını koruyarak net, düzenli ve tutarlı bir Türkçeyle çevir.',
-  xianxia:
-    'ÜSLUP — XIANXIA / WUXIA: Resmi hitapları (Usta, Kıdemli, Tarikat, Genç Efendi, Kıdemli Kardeş vb.), mezhep/klan adlarını, dövüş tekniklerini ve gelişim (cultivation) aşaması terimlerini özenle koru; epik, akıcı ve edebi bir Türkçe kullan.',
-  dark_fantasy:
-    'ÜSLUP — KARANLIK FANTASTİK: Karanlık, tekinsiz ve gotik atmosferi koru; kadim unvanları, büyü/lanet terminolojisini ve ağırbaşlı diyalog tonunu güçlü, etkileyici ve edebi bir Türkçeyle aktar.',
-  modern:
-    'ÜSLUP — MODERN / AKICI: Karakter diyaloglarını ve anlatımı yapay çeviri kalıplarından uzak, doğal, akıcı ve güncel konuşma Türkçesine uyarla.',
+  litrpg: 'Keep game UI/stats in [...] clean and consistent.',
+  xianxia: 'Use epic martial arts/cultivation tone.',
+  dark_fantasy: 'Use atmospheric dark tone.',
+  modern: 'Use fluent modern Turkish.',
 };
 
 interface ModelDiscoveryCacheEntry {
@@ -118,6 +114,26 @@ interface ModelDiscoveryCacheEntry {
 
 const discoveryCache = new Map<string, ModelDiscoveryCacheEntry>();
 const skippedNotFoundModels = new Map<string, number>();
+const noThinkingModels = new Set<string>();
+
+function shouldDisableThinkingForModel(model: string): boolean {
+  const normalized = normalizeTranslationModelName(model);
+  if (!normalized || noThinkingModels.has(normalized)) return false;
+  if (normalized.startsWith('gemma-')) return false;
+  if (normalized.startsWith('gemini-4-')) return false;
+  // Target Gemini 2.5 and Gemini 3.x models (especially Flash/Flash-Lite) so hidden thinking tokens are not burned
+  return /^gemini-(?:2\.5|3(?:\.\d+)?)(?:-|$)/i.test(normalized);
+}
+
+function markModelNoThinking(model: string): void {
+  const normalized = normalizeTranslationModelName(model);
+  if (!normalized) return;
+  if (noThinkingModels.size > 200) {
+    const first = noThinkingModels.values().next().value;
+    if (first !== undefined) noThinkingModels.delete(first);
+  }
+  noThinkingModels.add(normalized);
+}
 
 function hashApiKeyForCache(apiKey: string): string {
   return crypto.createHash('sha256').update(apiKey).digest('hex').slice(0, 24);
@@ -212,14 +228,24 @@ export function normalizeTranslationStyleV2(raw: unknown): TranslationStyleV2 {
 export function sanitizeGlossaryRulesV2(raw: unknown): GlossaryRuleV2[] {
   if (!Array.isArray(raw)) return [];
   const rules: GlossaryRuleV2[] = [];
-  for (const entry of raw.slice(0, 150)) {
+  const seen = new Set<string>();
+  for (const entry of raw.slice(0, 40)) {
     if (!entry || typeof entry !== 'object') continue;
     const item = entry as Record<string, unknown>;
-    const find = typeof item.find === 'string' ? item.find.trim().slice(0, 120) : '';
+    const find =
+      typeof item.find === 'string'
+        ? item.find.replace(/[\r\n=]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80)
+        : '';
     const replaceWith =
-      typeof item.replaceWith === 'string' ? item.replaceWith.trim().slice(0, 120) : '';
+      typeof item.replaceWith === 'string'
+        ? item.replaceWith.replace(/[\r\n=]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80)
+        : '';
     if (!find || !replaceWith) continue;
+    const key = find.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
     rules.push({ find, replaceWith });
+    if (rules.length >= 20) break;
   }
   return rules;
 }
@@ -370,6 +396,14 @@ function isSystemInstructionUnsupportedError(err: unknown, status: number): bool
   if (status !== 400) return false;
   const msg = extractErrorMessage(err);
   return /developer instruction is not enabled|system.?instruction.*not supported/i.test(msg);
+}
+
+function isThinkingConfigUnsupportedError(err: unknown, status: number): boolean {
+  if (status !== 400) return false;
+  const msg = extractErrorMessage(err);
+  return /thinking.?config|thinking.?budget|thinking.?level|budget.*not.*supported|unsupported.*thinking|INVALID_ARGUMENT/i.test(
+    msg
+  );
 }
 
 function classifyGeminiError(err: unknown, model: string): TranslationServiceError {
@@ -922,44 +956,61 @@ function buildCandidateModelsForExecution(
   return list;
 }
 
+function stripHtmlAndNoiseForTranslation(raw: string): string {
+  if (!raw) return '';
+  let text = String(raw)
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<\/(?:p|div|h[1-6]|blockquote|li|section|article)>/gi, '\n\n')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<(?:hr)\b[^>]*\/?>/gi, '\n\n***\n\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\r\n?/g, '\n');
+
+  text = text
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  return text;
+}
+
 function buildSystemInstruction(
   style: TranslationStyleV2,
   glossary: GlossaryRuleV2[],
-  withTitleMarkers: boolean,
+  withTitleLine: boolean,
   titleOnly: boolean
 ): string {
-  const rules: string[] = [
-    'Sen profesyonel bir edebiyat ve fantastik roman çevirmenisin. Verilen İngilizce veya yabancı dildeki roman metnini anlam kaybı olmadan, akıcı, doğal ve edebi bir Türkçeye çevir.',
-    'KESİN ÇIKTI KURALLARI:',
-    '1. SADECE çevrilmiş Türkçe metni döndür. Asla "İşte çeviri:", "İşte çeviriniz:", "Here is the translation:", açıklama, yorum, not veya markdown kod bloğu (```) yazma.',
-    '2. Paragraf yapısını ve satır boşluklarını (çift satır / tek satır ayrımı) kaynak metinle BİREBİR aynı koru. Paragraf birleştirme, bölme veya cümle atlama yapma.',
-    '3. Köşeli parantez içindeki sistem ve oyun bildirimlerini ([Level Up], [Status], [System Notice] vb.) köşeli parantez içinde temiz Türkçeye çevir (ör. [Seviye Atladın], [Durum]).',
-    '4. Diyalog tırnaklarını ve noktalama bütünlüğünü koru. Görsel yer tutucu etiketleri varsa (ör. [[IMG_0]]) harfiyen koru, asla silme veya değiştirme.',
-    '5. Zaten Türkçe olan ifadeleri bozmadan doğal tut.',
+  const parts: string[] = [
+    titleOnly
+      ? 'Translate the chapter title to natural Turkish. Output ONLY the translated title on one line.'
+      : 'Translate to natural Turkish. Keep exact line breaks and [[IMG_N]] tags. Output ONLY the translation, no notes.',
+    STYLE_INSTRUCTIONS_V2[style],
   ];
 
-  if (titleOnly) {
-    rules.push(
-      '6. Sana yalnızca bir bölüm başlığı verilecek. SADECE çevrilmiş Türkçe bölüm başlığını tek satır halinde döndür.'
-    );
-  } else if (withTitleMarkers) {
-    rules.push(
-      '6. Sana bölüm başlığı ve metin birlikte verilecek. Çıktını KESİNLİKLE şu iki ayırıcı etiketle döndür:\n<<<TITLE>>>\n<çevrilmiş bölüm başlığı>\n<<<BODY>>>\n<çevrilmiş bölüm metni>'
-    );
+  if (withTitleLine && !titleOnly) {
+    parts.push('First line format: T: <translated title>, then blank line and translated body.');
   }
-
-  rules.push('', STYLE_INSTRUCTIONS_V2[style]);
 
   if (glossary.length > 0) {
-    const glossaryLines = glossary.map((r) => `- "${r.find}" => "${r.replaceWith}"`).join('\n');
-    rules.push(
-      '',
-      'TERİM SÖZLÜĞÜ (Aşağıdaki özel isim ve terimleri BİREBİR belirtildiği gibi çevir):',
-      glossaryLines
-    );
+    const compactTerms = glossary
+      .slice(0, 20)
+      .map((r) => `${r.find}=${r.replaceWith}`)
+      .join(', ');
+    parts.push(`Terms: ${compactTerms}`);
   }
 
-  return rules.join('\n');
+  return parts.join('\n');
 }
 
 function stripCodeFences(raw: string): string {
@@ -968,25 +1019,63 @@ function stripCodeFences(raw: string): string {
   return fenced ? fenced[1].trim() : trimmed;
 }
 
+function cleanParsedTitle(rawTitle: string): string {
+  return rawTitle
+    .trim()
+    .replace(/^(?:T|Title|Başlık)\s*:\s*/i, '')
+    .replace(/^["'«]+|["'»]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function parseTitleAndBody(rawOutput: string): {
   translatedTitle: string | null;
   translatedText: string;
 } {
-  const cleaned = stripCodeFences(rawOutput);
+  const cleaned = stripCodeFences(rawOutput).replace(/\r\n?/g, '\n').trim();
+
+  // Primary lightweight format: first line "T: <title>", followed by body
+  const tLineMatch = cleaned.match(/^(?:T|Title|Başlık)\s*:\s*([^\n]+)\n+([\s\S]+)$/i);
+  if (tLineMatch) {
+    const titlePart = cleanParsedTitle(tLineMatch[1]);
+    const bodyPart = tLineMatch[2].trim();
+    if (bodyPart) {
+      return {
+        translatedTitle: titlePart || null,
+        translatedText: bodyPart,
+      };
+    }
+  }
+
+  // Backward-compatible marker fallback
   const titleIdx = cleaned.indexOf('<<<TITLE>>>');
   const bodyIdx = cleaned.indexOf('<<<BODY>>>');
-
   if (titleIdx !== -1 && bodyIdx !== -1 && bodyIdx > titleIdx) {
-    const titlePart = cleaned
-      .slice(titleIdx + '<<<TITLE>>>'.length, bodyIdx)
-      .trim()
-      .replace(/^["'«]+|["'»]+$/g, '')
-      .replace(/\s+/g, ' ');
+    const titlePart = cleanParsedTitle(
+      cleaned.slice(titleIdx + '<<<TITLE>>>'.length, bodyIdx)
+    );
     const bodyPart = cleaned.slice(bodyIdx + '<<<BODY>>>'.length).trim();
     return {
       translatedTitle: titlePart || null,
       translatedText: bodyPart,
     };
+  }
+
+  // Safe fallback if model dropped "T:" prefix but kept a clear standalone heading before a blank line
+  const blankSplitIdx = cleaned.indexOf('\n\n');
+  if (blankSplitIdx > 0 && blankSplitIdx <= 140) {
+    const firstLine = cleaned.slice(0, blankSplitIdx).trim();
+    const rest = cleaned.slice(blankSplitIdx + 2).trim();
+    if (
+      rest.length > 0 &&
+      !firstLine.includes('\n') &&
+      /^(?:Bölüm|Kısım|Prolog|Önsöz|Epilog|Chapter|Part)\b/i.test(firstLine)
+    ) {
+      return {
+        translatedTitle: cleanParsedTitle(firstLine) || null,
+        translatedText: rest,
+      };
+    }
   }
 
   return {
@@ -1057,19 +1146,21 @@ async function generateTranslationWithModel(params: {
   const isGemma = model.startsWith('gemma-');
   const isGemini4 = model.startsWith('gemini-4-');
 
-  const callApi = (inlineSystemPrompt: boolean) =>
+  const callApi = (inlineSystemPrompt: boolean, includeThinkingZero: boolean) =>
     runWithAbortTimeout(timeoutMs, (abortSignal) => {
       const contents = inlineSystemPrompt
-        ? `${systemInstruction}\n\n---\n\n${userContents}`
+        ? `${systemInstruction}\n\n${userContents}`
         : userContents;
       const config: {
         abortSignal: AbortSignal;
         systemInstruction?: string;
         temperature?: number;
+        thinkingConfig?: { thinkingBudget: number };
       } = {
         abortSignal,
         ...(inlineSystemPrompt ? {} : { systemInstruction }),
         ...(isGemini4 ? {} : { temperature: 0.3 }),
+        ...(includeThinkingZero ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
       };
 
       return ai.models.generateContent({
@@ -1079,19 +1170,29 @@ async function generateTranslationWithModel(params: {
       });
     });
 
-  if (isGemma) {
-    return callApi(true);
+  let useInlineSystem = isGemma;
+  let useThinkingZero = !isGemma && shouldDisableThinkingForModel(model);
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await callApi(useInlineSystem, useThinkingZero);
+    } catch (err) {
+      const status = extractHttpStatus(err);
+      // If model rejects thinkingConfig with 400 Bad Request, cache it in noThinkingModels and immediately retry once without thinkingConfig
+      if (useThinkingZero && status === 400 && isThinkingConfigUnsupportedError(err, status)) {
+        markModelNoThinking(model);
+        useThinkingZero = false;
+        continue;
+      }
+      if (!useInlineSystem && isSystemInstructionUnsupportedError(err, status)) {
+        useInlineSystem = true;
+        continue;
+      }
+      throw err;
+    }
   }
 
-  try {
-    return await callApi(false);
-  } catch (err) {
-    const status = extractHttpStatus(err);
-    if (isSystemInstructionUnsupportedError(err, status)) {
-      return callApi(true);
-    }
-    throw err;
-  }
+  return callApi(useInlineSystem, false);
 }
 
 export async function translateChunkV2(
@@ -1100,10 +1201,16 @@ export async function translateChunkV2(
   const style = normalizeTranslationStyleV2(input.style);
   const glossary = sanitizeGlossaryRulesV2(input.glossary);
   const titleOnly = Boolean(input.titleOnly);
-  const cleanText = typeof input.text === 'string' ? input.text.trim() : '';
-  const cleanTitle = typeof input.title === 'string' ? input.title.trim().slice(0, 300) : '';
+  const cleanText =
+    typeof input.text === 'string' ? stripHtmlAndNoiseForTranslation(input.text) : '';
+  const cleanTitle =
+    typeof input.title === 'string'
+      ? stripHtmlAndNoiseForTranslation(input.title).replace(/\n+/g, ' ').trim().slice(0, 300)
+      : '';
   const cleanContext =
-    typeof input.chapterContext === 'string' ? input.chapterContext.trim().slice(0, 500) : '';
+    typeof input.chapterContext === 'string'
+      ? input.chapterContext.replace(/\s+/g, ' ').trim().slice(0, 140)
+      : '';
 
   if (titleOnly) {
     if (!cleanTitle) {
@@ -1133,17 +1240,17 @@ export async function translateChunkV2(
     }
   }
 
-  const withTitleMarkers = !titleOnly && cleanTitle.length > 0;
-  const systemInstruction = buildSystemInstruction(style, glossary, withTitleMarkers, titleOnly);
+  const withTitleLine = !titleOnly && cleanTitle.length > 0;
+  const systemInstruction = buildSystemInstruction(style, glossary, withTitleLine, titleOnly);
 
   const userParts: string[] = [];
   if (cleanContext) {
-    userParts.push(`Bağlam (çevirme, yalnızca tutarlılık için): ${cleanContext}`);
+    userParts.push(`Ctx: ${cleanContext}`);
   }
   if (titleOnly) {
-    userParts.push(`Başlık:\n${cleanTitle}`);
-  } else if (withTitleMarkers) {
-    userParts.push(`<<<TITLE>>>\n${cleanTitle}\n<<<BODY>>>\n${cleanText}`);
+    userParts.push(cleanTitle);
+  } else if (withTitleLine) {
+    userParts.push(`T: ${cleanTitle}\n\n${cleanText}`);
   } else {
     userParts.push(cleanText);
   }
@@ -1196,11 +1303,11 @@ export async function translateChunkV2(
         const latencyMs = Math.max(1, Date.now() - startedAt);
 
         if (titleOnly) {
-          const cleanedTitle = stripCodeFences(rawText)
-            .replace(/^<<<TITLE>>>\s*/i, '')
-            .split(/\r?\n/)[0]
-            .trim()
-            .replace(/^["'«]+|["'»]+$/g, '');
+          const cleanedTitle = cleanParsedTitle(
+            stripCodeFences(rawText)
+              .replace(/^<<<TITLE>>>\s*/i, '')
+              .split(/\r?\n/)[0] || ''
+          );
           return {
             translatedText: cleanedTitle || cleanTitle,
             translatedTitle: cleanedTitle || cleanTitle,
@@ -1209,15 +1316,15 @@ export async function translateChunkV2(
           };
         }
 
-        if (withTitleMarkers) {
+        if (withTitleLine) {
           const parsed = parseTitleAndBody(rawText);
           if (!parsed.translatedText) {
             throw new TranslationServiceError({
               code: 'EMPTY_RESPONSE',
               httpStatus: 502,
               message: 'Model boş gövde yanıtı döndürdü.',
-              detail: `[${model}] Missing body content after <<<BODY>>> marker`,
-              rawMessage: 'Missing body content after <<<BODY>>> marker',
+              detail: `[${model}] Missing body content after title line`,
+              rawMessage: 'Missing body content after title line',
             });
           }
           return {
@@ -1297,16 +1404,32 @@ export async function testTranslationConnectionV2(options: {
     const startedAt = Date.now();
     const isGemini4 = model.startsWith('gemini-4-');
     try {
-      const response = await runWithAbortTimeout(GEMINI_TEST_PROBE_TIMEOUT_MS_V2, (abortSignal) =>
-        ai.models.generateContent({
-          model,
-          contents: 'Translate the single word "Hello" to Turkish. Reply with one word only.',
-          config: {
-            abortSignal,
-            ...(isGemini4 ? {} : { temperature: 0 }),
-          },
-        })
-      );
+      const runProbe = (includeThinkingZero: boolean) =>
+        runWithAbortTimeout(GEMINI_TEST_PROBE_TIMEOUT_MS_V2, (abortSignal) =>
+          ai.models.generateContent({
+            model,
+            contents: 'Translate "Hello" to Turkish. One word only.',
+            config: {
+              abortSignal,
+              ...(isGemini4 ? {} : { temperature: 0 }),
+              ...(includeThinkingZero ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+            },
+          })
+        );
+
+      const tryThinkingZero = shouldDisableThinkingForModel(model);
+      let response;
+      try {
+        response = await runProbe(tryThinkingZero);
+      } catch (probeErr) {
+        const status = extractHttpStatus(probeErr);
+        if (tryThinkingZero && status === 400 && isThinkingConfigUnsupportedError(probeErr, status)) {
+          markModelNoThinking(model);
+          response = await runProbe(false);
+        } else {
+          throw probeErr;
+        }
+      }
       inspectCandidateSafetyOrEmpty(response, model);
       const latencyMs = Math.max(1, Date.now() - startedAt);
       diagnostics.push({

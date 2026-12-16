@@ -24,6 +24,7 @@ import {
 } from './server/instantTranslate.ts';
 import {
   isValidTranslationModelName,
+  MAX_CHUNK_CHARS_V2,
   normalizeTranslationModelName,
   normalizeTranslationStyleV2,
   sanitizeGlossaryRulesV2,
@@ -1042,9 +1043,18 @@ async function startServer() {
             : undefined;
         const chapterContext =
           typeof req.body?.chapterContext === 'string'
-            ? req.body.chapterContext.trim().slice(0, 500)
+            ? req.body.chapterContext.trim().slice(0, 200)
             : undefined;
         const titleOnly = Boolean(req.body?.titleOnly);
+
+        if (!titleOnly && text.length > MAX_CHUNK_CHARS_V2) {
+          res.status(413).json({
+            code: 'BAD_REQUEST',
+            error: `Tek parça en fazla ${MAX_CHUNK_CHARS_V2} karakter olabilir.`,
+            detail: `Chunk length ${text.length} exceeds max ${MAX_CHUNK_CHARS_V2}`,
+          });
+          return;
+        }
 
         const result = await translateChunkV2({
           text,
