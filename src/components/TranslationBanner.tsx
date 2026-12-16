@@ -8,7 +8,7 @@ import {
   WifiOff,
   X
 } from 'lucide-react';
-import type { TranslationJob } from '../services/bookTranslator';
+import type { TranslationJob } from '../services/translationEngine';
 
 interface TranslationBannerProps {
   job: TranslationJob | null;
@@ -41,8 +41,16 @@ export function TranslationBanner({
               </span>
             </div>
             <div className="text-xs text-[#94A3B8] truncate mt-0.5">
-              {job.bookTitle} · {job.currentChapterTitle || `Bölüm ${job.currentChapterIndex + 1}`}
+              {job.bookTitle} ·{' '}
+              {job.statusDetail ||
+                job.currentChapterTitle ||
+                `Bölüm ${job.currentChapterIndex + 1}`}
             </div>
+            {(job.usedModel || job.activeKeyLabel) && (
+              <div className="text-[11px] text-[#94A3B8]/90 truncate mt-0.5 font-mono">
+                {[job.usedModel, job.activeKeyLabel].filter(Boolean).join(' · ')}
+              </div>
+            )}
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
@@ -60,10 +68,10 @@ export function TranslationBanner({
             <button
               type="button"
               onClick={onPause}
-              className="min-h-[36px] px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 text-xs font-semibold inline-flex items-center gap-1.5"
+              className="min-h-[36px] px-3 py-1.5 rounded-xl bg-red-500/18 hover:bg-red-500/28 border border-red-500/45 text-red-200 text-xs font-semibold inline-flex items-center gap-1.5"
             >
               <Pause className="w-3.5 h-3.5" />
-              <span>Duraklat</span>
+              <span>Durdur</span>
             </button>
           </div>
         </div>

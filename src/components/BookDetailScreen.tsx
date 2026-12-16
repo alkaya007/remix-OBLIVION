@@ -1,6 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle,
   ArrowRight,
   Bookmark,
   BookOpen,
@@ -10,28 +9,18 @@ import {
   FilePlus2,
   History,
   ImagePlus,
-  Languages,
   ListOrdered,
   Loader2,
-  Pause,
-  Play,
   RefreshCw,
   Search,
   SlidersHorizontal,
   Sparkles,
   Star,
   Trash2,
-  Wrench,
   X
 } from 'lucide-react';
-import {
-  buildAndDownloadBookEpub,
-  type BackgroundDownloadJob
-} from '../services/backgroundScraper';
-import {
-  verifyBookFullyTranslated,
-  type TranslationJob
-} from '../services/bookTranslator';
+import type { BackgroundDownloadJob } from '../services/backgroundScraper';
+import type { StartTranslationOptions, TranslationJob } from '../services/translationEngine';
 import { generateAutoCoverDataUrl } from '../services/coverGenerator';
 import * as FenrirDB from '../services/db';
 import {
@@ -39,11 +28,6 @@ import {
   generateBookRecap,
   type RecapResult
 } from '../services/recapService';
-import {
-  DEFAULT_TRANSLATION_STYLE,
-  getTranslationStyleProfile,
-  TRANSLATION_STYLE_PROFILES
-} from '../services/translationStyles';
 import type {
   Book,
   BookMissingDownloadSummary,
@@ -61,6 +45,7 @@ import { BackgroundDownloadBanner } from './BackgroundDownloadBanner';
 import { BookSearchModal } from './BookSearchModal';
 import { ProgressHistoryModal } from './ProgressHistoryModal';
 import { RecapModal } from './RecapModal';
+import { TranslationPanel } from './TranslationPanel';
 import type { ReaderJumpTarget } from './ReaderScreen';
 
 const HIGHLIGHT_BORDER_COLORS: Record<HighlightColor, string> = {
@@ -95,10 +80,10 @@ interface BookDetailScreenProps {
   onStartTranslation: (
     bookId: string,
     translationStyle?: TranslationStyleId,
-    options?: { autoDownloadTranslatedEpub?: boolean }
+    options?: StartTranslationOptions
   ) => void;
   onPauseTranslation: () => void;
-  onResumeTranslation: (bookId: string) => void;
+  onResumeTranslation: (bookId: string, options?: StartTranslationOptions) => void;
   onBack: () => void;
   onDelete: (book: Book) => void;
   onUpdateDetails: (updates: {
@@ -206,11 +191,6 @@ export function BookDetailScreen({
   const [recapLoading, setRecapLoading] = useState(false);
   const [recapData, setRecapData] = useState<RecapResult | null>(null);
   const [recapError, setRecapError] = useState<string | null>(null);
-  const [repairScanning, setRepairScanning] = useState(false);
-  const [exportingTurkishEpub, setExportingTurkishEpub] = useState(false);
-  const [autoDownloadAfterTrans, setAutoDownloadAfterTrans] = useState<boolean>(
-    Boolean(book.autoDownloadTranslatedEpub)
-  );
   const [translationProgress, setTranslationProgress] = useState<{
     done: number;
     total: number;
@@ -236,10 +216,9 @@ export function BookDetailScreen({
     setTitle(book.title);
     setNotes(book.notes || '');
     setRating(book.rating || 0);
-    setAutoDownloadAfterTrans(Boolean(book.autoDownloadTranslatedEpub));
     setRecapData(null);
     setRecapError(null);
-  }, [book.id, book.title, book.notes, book.rating, book.autoDownloadTranslatedEpub]);
+  }, [book.id, book.title, book.notes, book.rating]);
 
   useEffect(() => {
     let active = true;
@@ -394,30 +373,19 @@ export function BookDetailScreen({
     }
   };
 
-  const handleDownloadVerifiedTurkishEpub = async () => {
-    if (exportingTurkishEpub) return;
-    setExportingTurkishEpub(true);
-    try {
-      const verification = await verifyBookFullyTranslated(book.id);
-      if (!verification.verified) {
-        onShowToast?.(
-          verification.reason ||
-            'Tüm bölümler eksiksiz Türkçeye çevrilmeden EPUB oluşturulamaz.',
-          true
-        );
-        return;
-      }
-      const filename = await buildAndDownloadBookEpub(book.id);
-      onShowToast?.(`"${filename}" Türkçe EPUB cihazınıza indirildi.`);
-    } catch (err) {
-      onShowToast?.(
-        err instanceof Error ? err.message : 'Türkçe EPUB oluşturulamadı.',
-        true
-      );
-    } finally {
-      setExportingTurkishEpub(false);
-    }
-  };
+  const refreshTranslationStateFromDb = useCallback(() => {
+    void Promise.all([
+      FenrirDB.getBookTranslationProgress(book.id),
+      FenrirDB.getBookChaptersList(book.id)
+    ]).then(([prog, list]) => {
+      setTranslationProgress({
+        done: prog.translatedCount,
+        total: prog.total,
+        faulty: prog.faultyCount
+      });
+      setChaptersList(list);
+    });
+  }, [book.id]);
 
   const { coverUrl, isLoading: coverLoading, handleImageError } = useBookCoverState(book);
   const coverSrc =
@@ -721,236 +689,24 @@ export function BookDetailScreen({
               );
             })()}
 
-            {/* Automatic Turkish Translation Card */}
-            {(() => {
-              const isThisTranslating =
-                translationJob?.status === 'translating' && translationJob.bookId === book.id;
-              const isThisQueued =
-                translationJob?.status === 'translating' &&
-                translationJob.queuedBookIds.includes(book.id);
-              const isThisPausedJob =
-                translationJob?.status === 'paused' && translationJob.bookId === book.id;
-
-              const doneCount = isThisTranslating
-                ? translationJob.done
-                : translationProgress.done;
-              const totalCount = isThisTranslating
-                ? translationJob.total
-                : translationProgress.total || total;
-              const transPct =
-                totalCount > 0 ? Math.min(100, Math.round((doneCount / totalCount) * 100)) : 0;
-
-              const isComplete = totalCount > 0 && doneCount >= totalCount;
-              const isPaused =
-                !isThisTranslating &&
-                (isThisPausedJob ||
-                  (book.translationState?.status === 'paused' && !isComplete));
-              const hasPartialProgress = doneCount > 0 && doneCount < totalCount;
-              const pauseErrorMsg =
-                (isThisPausedJob ? translationJob.errorMessage : null) ||
-                book.translationState?.lastError;
-
-              return (
-                <div className="rounded-xl bg-[#12101E]/85 border border-[#2A2442] p-3.5 space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <Languages className="w-4 h-4 text-[#A855F7] shrink-0" aria-hidden="true" />
-                      <span className="text-xs sm:text-sm font-semibold text-[#E2E8F0]">
-                        Otomatik Türkçe Çeviri (Paketli)
-                      </span>
-                    </div>
-                    <span className="text-xs font-medium text-[#C4B5FD] tabular-nums">
-                      Çevrildi: {doneCount}/{totalCount} bölüm
-                    </span>
-                  </div>
-
-                  <div className="w-full h-1.5 rounded-full bg-[#09080E] border border-[#2A2442]/60 overflow-hidden">
-                    <div
-                      className={`h-full rounded-full transition-all duration-300 ${
-                        isPaused
-                          ? 'bg-amber-400'
-                          : isComplete
-                          ? 'bg-emerald-500'
-                          : 'bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] shadow-[0_0_10px_rgba(168,85,247,0.55)]'
-                      }`}
-                      style={{ width: `${Math.max(doneCount > 0 ? transPct : 0, 0)}%` }}
-                    />
-                  </div>
-
-                  {isThisTranslating && (
-                    <div className="text-[11px] text-[#94A3B8] truncate">
-                      Aktif: {translationJob.currentChapterTitle || `Bölüm ${translationJob.currentChapterIndex + 1}`}
-                    </div>
-                  )}
-
-                  {isPaused && (
-                    <div className="text-[11px] text-amber-300/90 leading-snug">
-                      Duraklatıldı ({doneCount}/{totalCount} bölüm tamamlandı)
-                      {pauseErrorMsg ? ` · ${pauseErrorMsg}` : ''}
-                    </div>
-                  )}
-
-                  {translationProgress.faulty > 0 && (
-                    <div className="rounded-lg bg-amber-500/12 border border-amber-500/35 px-2.5 py-1.5 text-[11px] text-amber-200 flex items-center gap-1.5 leading-snug">
-                      <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" aria-hidden="true" />
-                      <span>
-                        {translationProgress.faulty} bölüm eksik veya İngilizce kalmış olarak
-                        etiketlendi — onarım kuyruğuna hazır.
-                      </span>
-                    </div>
-                  )}
-
-                  {(book.termDictionary?.length ?? 0) > 0 && !isComplete && (
-                    <div className="text-[11px] text-[#94A3B8]">
-                      Kayıtlı {book.termDictionary!.length} terim sözlüğü kuralı çeviride birebir
-                      uygulanacaktır.
-                    </div>
-                  )}
-
-                  {(() => {
-                    const activeStyle: TranslationStyleId =
-                      book.translationStyle || DEFAULT_TRANSLATION_STYLE;
-                    const activeProfile = getTranslationStyleProfile(activeStyle);
-                    return (
-                      !isComplete && (
-                        <div className="space-y-1 pt-0.5">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <label
-                              htmlFor="detail-translation-style"
-                              className="text-[11px] font-semibold text-[#94A3B8]"
-                            >
-                              Çeviri Üslubu
-                            </label>
-                            <select
-                              id="detail-translation-style"
-                              value={activeStyle}
-                              disabled={isThisTranslating}
-                              onChange={(e) =>
-                                void onUpdateDetails({
-                                  translationStyle: e.target.value as TranslationStyleId
-                                })
-                              }
-                              className="min-h-[34px] bg-[#09080E] text-[#E2E8F0] border border-[#2A2442] focus:border-[#8B5CF6] rounded-lg px-2.5 py-1 text-xs outline-none disabled:opacity-60"
-                            >
-                              {TRANSLATION_STYLE_PROFILES.map((profile) => (
-                                <option key={profile.id} value={profile.id}>
-                                  {profile.label}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                          <p className="text-[11px] text-[#94A3B8] leading-snug">
-                            {activeProfile.description}
-                          </p>
-                          <label className="pt-1 flex items-center gap-2 text-xs text-[#CBD5E1] cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={autoDownloadAfterTrans}
-                              onChange={(e) => {
-                                const checked = e.target.checked;
-                                setAutoDownloadAfterTrans(checked);
-                                void onUpdateDetails({ autoDownloadTranslatedEpub: checked });
-                              }}
-                              className="w-4 h-4 rounded accent-[#8B5CF6]"
-                            />
-                            <span>Çeviri tamamen bitince Türkçe EPUB indir</span>
-                          </label>
-                        </div>
-                      )
-                    );
-                  })()}
-
-                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                    {isThisTranslating ? (
-                      <button
-                        type="button"
-                        onClick={onPauseTranslation}
-                        className="min-h-[40px] flex-1 px-4 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/45 text-xs sm:text-sm font-semibold text-amber-200 inline-flex items-center justify-center gap-2 transition-colors"
-                      >
-                        <Pause className="w-4 h-4" />
-                        <span>Çeviriyi Duraklat</span>
-                      </button>
-                    ) : isThisQueued ? (
-                      <div className="min-h-[40px] flex-1 px-4 py-2 rounded-xl bg-[#8B5CF6]/15 border border-[#8B5CF6]/35 text-xs font-medium text-[#C4B5FD] inline-flex items-center justify-center gap-2">
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>Çeviri Sırasında Bekliyor...</span>
-                      </div>
-                    ) : isComplete ? (
-                      <div className="w-full space-y-2">
-                        <div className="min-h-[38px] w-full px-3 py-1.5 rounded-xl bg-emerald-500/12 border border-emerald-500/35 text-xs font-semibold text-emerald-300 text-center flex items-center justify-center">
-                          Tüm bölümler Türkçeye çevrildi
-                        </div>
-                        <button
-                          type="button"
-                          disabled={exportingTurkishEpub}
-                          onClick={() => void handleDownloadVerifiedTurkishEpub()}
-                          className="min-h-[40px] w-full px-4 py-2 rounded-xl bg-emerald-600/25 hover:bg-emerald-600/35 disabled:opacity-55 border border-emerald-500/50 text-xs sm:text-sm font-semibold text-emerald-200 inline-flex items-center justify-center gap-2 transition-colors"
-                        >
-                          {exportingTurkishEpub ? (
-                            <>
-                              <Loader2 className="w-4 h-4 animate-spin" />
-                              <span>EPUB Hazırlanıyor...</span>
-                            </>
-                          ) : (
-                            <>
-                              <Download className="w-4 h-4" />
-                              <span>Türkçe EPUB İndir</span>
-                            </>
-                          )}
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          hasPartialProgress || isPaused
-                            ? onResumeTranslation(book.id)
-                            : onStartTranslation(
-                                book.id,
-                                book.translationStyle || DEFAULT_TRANSLATION_STYLE,
-                                { autoDownloadTranslatedEpub: autoDownloadAfterTrans }
-                              )
-                        }
-                        className="min-h-[42px] flex-1 px-4 py-2 rounded-xl bg-gradient-to-r from-[#8B5CF6]/25 to-[#A855F7]/25 hover:from-[#8B5CF6]/35 hover:to-[#A855F7]/35 border border-[#8B5CF6]/55 text-xs sm:text-sm font-semibold text-[#F3E8FF] inline-flex items-center justify-center gap-2 shadow-[0_0_14px_rgba(139,92,246,0.2)] transition-all"
-                      >
-                        <Play className="w-3.5 h-3.5 fill-current text-[#C4B5FD]" />
-                        <span>
-                          {hasPartialProgress || isPaused
-                            ? 'Çeviriye Devam Et'
-                            : 'Kitabı Türkçeye Çevir'}
-                        </span>
-                      </button>
-                    )}
-                  </div>
-
-                  {onScanAndRepairTranslations && (doneCount > 0 || translationProgress.faulty > 0) && (
-                    <button
-                      type="button"
-                      disabled={repairScanning || isThisTranslating}
-                      onClick={() => {
-                        setRepairScanning(true);
-                        void onScanAndRepairTranslations().finally(() => {
-                          setRepairScanning(false);
-                        });
-                      }}
-                      className="min-h-[38px] w-full px-3 py-1.5 rounded-xl bg-[#0D0B16]/90 hover:bg-[#1A172B] disabled:opacity-55 border border-[#2A2442] text-xs font-medium text-[#CBD5E1] inline-flex items-center justify-center gap-1.5 transition-colors"
-                    >
-                      {repairScanning ? (
-                        <>
-                          <Loader2 className="w-3.5 h-3.5 animate-spin text-[#A855F7]" />
-                          <span>Çeviriler Taranıyor...</span>
-                        </>
-                      ) : (
-                        <>
-                          <Wrench className="w-3.5 h-3.5 text-[#A855F7]" aria-hidden="true" />
-                          <span>Bozuk/Eksik Çevirileri Tara ve Onar</span>
-                        </>
-                      )}
-                    </button>
-                  )}
-                </div>
-              );
-            })()}
+            {/* Smart Turkish Translation Engine v2 Panel */}
+            <TranslationPanel
+              book={book}
+              totalChaptersFallback={total}
+              translationProgress={translationProgress}
+              translationJob={translationJob}
+              onStartTranslation={onStartTranslation}
+              onStopTranslation={onPauseTranslation}
+              onResumeTranslation={onResumeTranslation}
+              onUpdateDetails={onUpdateDetails}
+              onAfterScan={() => {
+                refreshTranslationStateFromDb();
+                if (onScanAndRepairTranslations) {
+                  // Kept for backward compatibility if parent hooks exist
+                }
+              }}
+              onShowToast={onShowToast}
+            />
 
             {recapAvailable && (
               <button

@@ -21,7 +21,7 @@ import {
   Volume2,
   X
 } from 'lucide-react';
-import type { TranslationJob } from '../services/bookTranslator';
+import type { TranslationJob } from '../services/translationEngine';
 import * as FenrirDB from '../services/db';
 import {
   addLocalGeminiKeys,

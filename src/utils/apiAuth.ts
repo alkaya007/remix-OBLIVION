@@ -67,7 +67,7 @@ function isGeminiAiEndpoint(input?: RequestInfo | URL | string): boolean {
     return false;
   }
   return (
-    rawUrl.includes('/api/translate/') ||
+    rawUrl.includes('/api/v2/translate/') ||
     rawUrl.includes('/api/summary/') ||
     rawUrl.includes('/api/tts')
   );

@@ -173,45 +173,43 @@ class MediaSessionManager {
     const ms = navigator.mediaSession;
     const bind = (
       action: MediaSessionAction,
-      fn: ((details: MediaSessionActionDetails) => void) | undefined
+      fn: (details: MediaSessionActionDetails) => void
     ) => {
       try {
-        ms.setActionHandler(action, fn || null);
+        ms.setActionHandler(action, fn);
       } catch {
         // Unsupported MediaSessionAction in this browser
       }
     };
 
-    bind('play', this.handlers.onPlay ? () => this.handlers.onPlay?.() : undefined);
-    bind('pause', this.handlers.onPause ? () => this.handlers.onPause?.() : undefined);
-    bind('stop', this.handlers.onStop ? () => this.handlers.onStop?.() : undefined);
-    bind('nexttrack', this.handlers.onNextTrack ? () => this.handlers.onNextTrack?.() : undefined);
-    bind(
-      'previoustrack',
-      this.handlers.onPreviousTrack ? () => this.handlers.onPreviousTrack?.() : undefined
-    );
-    bind(
-      'seekforward',
-      this.handlers.onSeekForward
-        ? (details) => this.handlers.onSeekForward?.(details?.seekOffset)
-        : undefined
-    );
-    bind(
-      'seekbackward',
-      this.handlers.onSeekBackward
-        ? (details) => this.handlers.onSeekBackward?.(details?.seekOffset)
-        : undefined
-    );
-    bind(
-      'seekto',
-      this.handlers.onSeekTo
-        ? (details) => {
-            if (typeof details?.seekTime === 'number' && Number.isFinite(details.seekTime)) {
-              this.handlers.onSeekTo?.(details.seekTime);
-            }
-          }
-        : undefined
-    );
+    // Always keep core AVRCP / lock-screen handlers registered (never set to null)
+    // so Android Bluetooth headsets never lose command routing during transitions or wake checks.
+    bind('play', () => {
+      this.handlers.onPlay?.();
+    });
+    bind('pause', () => {
+      this.handlers.onPause?.();
+    });
+    bind('stop', () => {
+      this.handlers.onStop?.();
+    });
+    bind('nexttrack', () => {
+      this.handlers.onNextTrack?.();
+    });
+    bind('previoustrack', () => {
+      this.handlers.onPreviousTrack?.();
+    });
+    bind('seekforward', (details) => {
+      this.handlers.onSeekForward?.(details?.seekOffset);
+    });
+    bind('seekbackward', (details) => {
+      this.handlers.onSeekBackward?.(details?.seekOffset);
+    });
+    bind('seekto', (details) => {
+      if (typeof details?.seekTime === 'number' && Number.isFinite(details.seekTime)) {
+        this.handlers.onSeekTo?.(details.seekTime);
+      }
+    });
   }
 
   /**
@@ -269,25 +267,9 @@ class MediaSessionManager {
   }
 
   clearHandlers(): void {
+    // Clear logical callbacks only; keep OS action handlers registered (never null)
+    // so Android does not drop Bluetooth AVRCP routing.
     this.handlers = {};
-    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
-    const actions: MediaSessionAction[] = [
-      'play',
-      'pause',
-      'stop',
-      'nexttrack',
-      'previoustrack',
-      'seekforward',
-      'seekbackward',
-      'seekto'
-    ];
-    for (const action of actions) {
-      try {
-        navigator.mediaSession.setActionHandler(action, null);
-      } catch {
-        // Ignore
-      }
-    }
   }
 
   updateMetadata(meta: MediaSessionMetadataInput): void {
@@ -366,15 +348,32 @@ class MediaSessionManager {
   }
 
   updatePositionState(input: MediaSessionPositionInput): void {
+    const duration = input.duration;
+    const position = input.position;
     if (
-      this.transitioningChapter &&
-      (!Number.isFinite(input.duration) || input.duration <= 0) &&
-      this.lastPositionState &&
-      this.lastPositionState.duration > 0
+      !Number.isFinite(duration) ||
+      duration <= 0 ||
+      !Number.isFinite(position) ||
+      position < 0 ||
+      position > duration
     ) {
       return;
     }
-    this.lastPositionState = input;
+
+    const playbackRate =
+      typeof input.playbackRate === 'number' &&
+      Number.isFinite(input.playbackRate) &&
+      input.playbackRate > 0
+        ? input.playbackRate
+        : 1;
+
+    const normalized: MediaSessionPositionInput = {
+      duration,
+      position,
+      playbackRate
+    };
+    this.lastPositionState = normalized;
+
     if (
       typeof navigator === 'undefined' ||
       !('mediaSession' in navigator) ||
@@ -383,22 +382,10 @@ class MediaSessionManager {
       return;
     }
 
-    const duration = Math.max(1, Number.isFinite(input.duration) ? input.duration : 1);
-    const position = Math.min(
-      duration,
-      Math.max(0, Number.isFinite(input.position) ? input.position : 0)
-    );
-    const playbackRate =
-      typeof input.playbackRate === 'number' && input.playbackRate > 0 ? input.playbackRate : 1;
-
     try {
-      navigator.mediaSession.setPositionState({
-        duration,
-        position,
-        playbackRate
-      });
+      navigator.mediaSession.setPositionState(normalized);
     } catch {
-      // Ignore on browsers that don't support setPositionState
+      // Ignore on browsers that don't support setPositionState or reject transient values
     }
   }
 

@@ -9,7 +9,7 @@ import {
   Trash2
 } from 'lucide-react';
 import type { BackgroundDownloadJob } from '../services/backgroundScraper';
-import type { TranslationJob } from '../services/bookTranslator';
+import type { TranslationJob } from '../services/translationEngine';
 import { generateAutoCoverDataUrl } from '../services/coverGenerator';
 import { TRANSLATION_STYLE_PROFILES } from '../services/translationStyles';
 import type { RadarScanSnapshot } from '../services/updateRadar';

@@ -1,6 +1,6 @@
 import { extractParagraphPlainTexts } from './bookSearch';
 
-export type TranslationQualityIssue = 'too_short' | 'english_ratio' | 'empty';
+export type TranslationQualityIssue = 'too_short' | 'english_ratio' | 'empty' | 'ai_chatter';
 
 export interface TranslationQualityReport {
   isHealthy: boolean;
@@ -11,6 +11,7 @@ export interface TranslationQualityReport {
   lengthRatio: number;
   englishWords: number;
   englishRatio: number;
+  hasAiChatter: boolean;
 }
 
 // High-frequency English words carefully filtered to avoid overlap with Turkish words
@@ -45,10 +46,36 @@ const COMMON_ENGLISH_WORDS = new Set<string>([
   'back', 'away', 'down', 'off', 'too', 'own', 'why', 'any', 'into', 'onto'
 ]);
 
+const AI_CHATTER_PATTERNS: RegExp[] = [
+  /^\s*(?:tabii(?:\s+ki)?|elbette|memnuniyetle)[,!.\s]+(?:işte|aşağıda)\s+(?:metnin\s+)?çeviri/i,
+  /(?:^|\n)\s*işte\s+(?:istediğiniz\s+|metnin\s+|bölümün\s+)?çeviri(?:si|niz)?\s*[:!]/i,
+  /(?:^|\n)\s*aşağıda\s+(?:metnin\s+|bölümün\s+)?türkçe\s+çevirisi/i,
+  /(?:^|\n)\s*(?:sure|certainly|of course)?[,!\s]*here(?:'s|\s+is)\s+the\s+(?:turkish\s+)?translation\s*[:!]/i,
+  /(?:^|\n)\s*(?:translated\s+text|çevrilmiş\s+metin|türkçe\s+çeviri)\s*:/i,
+  /<<<TITLE>>>|<<<BODY>>>|<BOLUM_BASLANGIC|<\/BOLUM_BITIS>/i,
+  /(?:as\s+an\s+ai\s+language\s+model|bir\s+yapay\s+zeka\s+dil\s+modeli\s+olarak)/i
+];
+
+export function detectAiChatterArtifact(plainText: string): boolean {
+  if (!plainText) return false;
+  const sampleHead = plainText.slice(0, 600);
+  const sampleTail = plainText.length > 600 ? plainText.slice(-400) : '';
+  for (const re of AI_CHATTER_PATTERNS) {
+    if (re.test(sampleHead) || (sampleTail && re.test(sampleTail))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function countPlainWordsFromHtml(html: string): number {
   const plain = extractParagraphPlainTexts(html || '').join(' ').trim();
   if (!plain) return 0;
   return plain.split(/\s+/).filter(Boolean).length;
+}
+
+export function extractPlainLengthFromHtml(html: string): number {
+  return extractParagraphPlainTexts(html || '').join('\n').trim().length;
 }
 
 export function extractWordsForQualityCheck(text: string): string[] {
@@ -59,10 +86,12 @@ export function extractWordsForQualityCheck(text: string): string[] {
 export function evaluateTranslationQuality(params: {
   translatedHtmlOrText: string;
   originalWordCount?: number | null;
+  originalCharCount?: number | null;
+  englishRatioThreshold?: number;
 }): TranslationQualityReport {
   const plain = params.translatedHtmlOrText.includes('<')
-    ? extractParagraphPlainTexts(params.translatedHtmlOrText).join(' ').trim()
-    : params.translatedHtmlOrText.replace(/\s+/g, ' ').trim();
+    ? extractParagraphPlainTexts(params.translatedHtmlOrText).join('\n').trim()
+    : params.translatedHtmlOrText.trim();
 
   const words = extractWordsForQualityCheck(plain);
   const translatedWords = words.length;
@@ -70,17 +99,22 @@ export function evaluateTranslationQuality(params: {
     typeof params.originalWordCount === 'number' && params.originalWordCount > 0
       ? params.originalWordCount
       : 0;
+  const originalChars =
+    typeof params.originalCharCount === 'number' && params.originalCharCount > 0
+      ? params.originalCharCount
+      : 0;
 
-  if (translatedWords === 0) {
+  if (translatedWords === 0 || plain.length === 0) {
     return {
       isHealthy: false,
       issues: ['empty'],
       reasonText: 'Çevrilmiş bölüm metni boş.',
       translatedWords: 0,
       originalWords,
-      lengthRatio: originalWords > 0 ? 0 : 1,
+      lengthRatio: originalWords > 0 || originalChars > 0 ? 0 : 1,
       englishWords: 0,
-      englishRatio: 0
+      englishRatio: 0,
+      hasAiChatter: false
     };
   }
 
@@ -92,23 +126,38 @@ export function evaluateTranslationQuality(params: {
   }
 
   const englishRatio = translatedWords > 0 ? englishWords / translatedWords : 0;
-  const lengthRatio = originalWords > 0 ? translatedWords / originalWords : 1;
+  const wordLengthRatio = originalWords > 0 ? translatedWords / originalWords : 1;
+  const charLengthRatio = originalChars > 0 ? plain.length / originalChars : 1;
+  const lengthRatio =
+    originalChars >= 120 && originalWords >= 20
+      ? Math.min(wordLengthRatio, charLengthRatio)
+      : originalChars >= 120
+      ? charLengthRatio
+      : wordLengthRatio;
+  const hasAiChatter = detectAiChatterArtifact(plain);
 
   const issues: TranslationQualityIssue[] = [];
   const reasons: string[] = [];
 
-  if (originalWords >= 20 && lengthRatio < 0.45) {
+  if ((originalWords >= 20 || originalChars >= 120) && lengthRatio < 0.45) {
     issues.push('too_short');
     reasons.push(
-      `Kelime sayısı orijinalin %${Math.round(lengthRatio * 100)}'ında kaldı (${translatedWords}/${originalWords})`
+      `Metin uzunluğu orijinalin %${Math.round(lengthRatio * 100)}'ında kaldı`
     );
   }
 
-  if (translatedWords >= 12 && englishRatio > 0.25) {
+  const threshold =
+    typeof params.englishRatioThreshold === 'number' ? params.englishRatioThreshold : 0.4;
+  if (translatedWords >= 12 && englishRatio > threshold) {
     issues.push('english_ratio');
     reasons.push(
-      `Yaygın İngilizce kelime oranı %${Math.round(englishRatio * 100)} seviyesinde kaldı`
+      `İngilizce kelime oranı %${Math.round(englishRatio * 100)} seviyesinde kaldı`
     );
+  }
+
+  if (hasAiChatter) {
+    issues.push('ai_chatter');
+    reasons.push('Yapay zeka sohbet/etiket artığı tespit edildi');
   }
 
   return {
@@ -119,6 +168,7 @@ export function evaluateTranslationQuality(params: {
     originalWords,
     lengthRatio,
     englishWords,
-    englishRatio
+    englishRatio,
+    hasAiChatter
   };
 }

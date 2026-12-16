@@ -18,6 +18,14 @@ import {
   pollServerScrapeJob,
   stopServerScrapeJob
 } from './server/scrapeQueue.ts';
+import {
+  normalizeTranslationStyleV2,
+  sanitizeGlossaryRulesV2,
+  sanitizeTechnicalDetail,
+  testTranslationConnectionV2,
+  translateChunkV2,
+  TranslationServiceError
+} from './server/translationService.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -415,15 +423,6 @@ const PITCH_STYLE_MODIFIER: Record<string, string> = {
   vadi: 'doğal ve dengeli ses tonu',
   gol: 'canlı, aydınlık ve enerjik ses tonu',
   bulut: 'sakin, ağırbaşlı ve pes ses tonu',
-};
-
-const TRANSLATION_STYLE_INSTRUCTIONS: Record<'xianxia' | 'litrpg' | 'modern', string> = {
-  xianxia:
-    '\n\nÜSLUP PROFİLİ — XIANXIA / FANTASTİK: Resmi hitapları (Usta, Kıdemli, Tarikat, Genç Efendi, Kıdemli Kardeş vb.), mezhep/klan adlarını ve gelişim (cultivation) aşaması terimlerini özenle koru; epik, akıcı ve edebi bir Türkçe kullan.',
-  litrpg:
-    '\n\nÜSLUP PROFİLİ — LİTRPG / SİSTEM: Oyun arayüzü bildirimlerini, köşeli parantez ([...]) mesajlarını, durum (stat) pencerelerini, seviye/puan değerlerini ve yetenek açıklamalarını net, düzenli ve teknik bütünlüğünü bozmadan Türkçeye aktar.',
-  modern:
-    '\n\nÜSLUP PROFİLİ — MODERN / GÜNLÜK: Karakter diyaloglarını ve anlatımı yapay kalıplardan uzak, doğal, akıcı ve güncel konuşma Türkçesine uyarla.',
 };
 
 const CONFIGURED_ACCESS_PIN = (
@@ -975,484 +974,160 @@ async function startServer() {
     }
   });
 
-  const generateWithTranslationModel = async (
-    req: express.Request,
-    res: express.Response,
-    params: {
-      contents: string;
-      systemInstruction: string;
-      responseSchema?: Record<string, unknown>;
+  const resolveV2TranslationApiKey = (req: express.Request): {
+    apiKey: string | null;
+    source: 'body' | 'header' | 'server' | 'none';
+  } => {
+    const bodyKey =
+      typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
+    if (bodyKey.length >= 10 && bodyKey.length <= 200 && !/\s/.test(bodyKey)) {
+      return { apiKey: bodyKey, source: 'body' };
     }
-  ) => {
-    const modelsToTry = ['gemini-2.5-flash', 'gemini-4-hydrogen'];
-    let lastError: unknown;
 
-    for (let i = 0; i < modelsToTry.length; i++) {
-      const model = modelsToTry[i];
-      try {
-        return await executeWithRequestKeyPool(req, res, 'text', (ai) =>
-          withGeminiTimeout(
-            (abortSignal) =>
-              ai.models.generateContent({
-                model,
-                contents: params.contents,
-                config: {
-                  abortSignal,
-                  systemInstruction: params.systemInstruction,
-                  ...(params.responseSchema
-                    ? {
-                        responseMimeType: 'application/json',
-                        responseSchema: params.responseSchema as never,
-                      }
-                    : {}),
-                },
-              }),
-            GEMINI_REQUEST_TIMEOUT_MS
-          )
-        );
-      } catch (err) {
-        lastError = err;
-        const status = extractGeminiStatus(err);
-        if ((status === 404 || status === 503) && i < modelsToTry.length - 1) {
-          continue;
-        }
-        throw err;
+    const headerKeys = parseClientApiKeysFromRequest(req);
+    if (headerKeys.length > 0) {
+      return { apiKey: headerKeys[0].key, source: 'header' };
+    }
+
+    if (!hasRequestLocalKeysFlag(req)) {
+      const serverKeys = collectConfiguredApiKeys();
+      if (serverKeys.length > 0) {
+        refreshPoolStatuses();
+        const idx = activePoolIndex % serverKeys.length;
+        return { apiKey: serverKeys[idx], source: 'server' };
       }
     }
-    throw lastError;
-  };
 
-  interface SanitizedGlossaryRule {
-    find: string;
-    replaceWith: string;
-  }
-
-  const sanitizeGlossaryRules = (raw: unknown): SanitizedGlossaryRule[] => {
-    if (!Array.isArray(raw)) return [];
-    const rules: SanitizedGlossaryRule[] = [];
-    for (const entry of raw.slice(0, 150)) {
-      if (!entry || typeof entry !== 'object') continue;
-      const item = entry as Record<string, unknown>;
-      const find = typeof item.find === 'string' ? item.find.trim().slice(0, 120) : '';
-      const replaceWith =
-        typeof item.replaceWith === 'string' ? item.replaceWith.trim().slice(0, 120) : '';
-      if (!find || !replaceWith) continue;
-      rules.push({ find, replaceWith });
-    }
-    return rules;
-  };
-
-  const formatGlossaryInstruction = (rules: SanitizedGlossaryRule[]): string => {
-    if (rules.length === 0) return '';
-    const lines = rules.map((r) => `- "${r.find}" => "${r.replaceWith}"`).join('\n');
-    return `\n\nTERİM SÖZLÜĞÜ KURALLARI (Birebir uygula, özel isim ve terimleri tutarlı kullan):\n${lines}`;
+    return { apiKey: null, source: 'none' };
   };
 
   app.post(
-    '/api/translate/metadata',
+    '/api/v2/translate/chunk',
     translateRateLimiter,
     requireOptionalAccessPin,
     async (req, res) => {
-    try {
-      if (!hasAnyExecutionKeySource(req)) {
-        res.status(503).json({
-          error: 'Çeviri servisi için API anahtarı yapılandırılmamış. Ayarlar > API Yönetimi sekmesinden anahtar ekleyin.',
-          code: 'NO_API_KEY',
-        });
-        return;
-      }
-
-      const translateBookMeta = req.body?.translateBookMeta !== false;
-      const bookTitle =
-        typeof req.body?.bookTitle === 'string' ? req.body.bookTitle.trim().slice(0, 220) : '';
-      const rawNotes =
-        typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 4000) : '';
-      const glossary = sanitizeGlossaryRules(req.body?.termDictionary);
-      const rawStyle = req.body?.translationStyle;
-      const styleKey: 'xianxia' | 'litrpg' | 'modern' =
-        rawStyle === 'litrpg' || rawStyle === 'modern' || rawStyle === 'xianxia'
-          ? rawStyle
-          : 'xianxia';
-
-      const rawTitles: unknown[] = Array.isArray(req.body?.chapterTitles)
-        ? req.body.chapterTitles
-        : [];
-      const sanitizedTitles: Array<{ index: number; title: string }> = [];
-      for (const item of rawTitles.slice(0, 60)) {
-        if (!item || typeof item !== 'object') continue;
-        const rec = item as Record<string, unknown>;
-        const index = Number(rec.index);
-        const title =
-          typeof rec.title === 'string' ? rec.title.trim().slice(0, 220) : '';
-        if (!Number.isInteger(index) || index < 0 || !title) continue;
-        sanitizedTitles.push({ index, title });
-      }
-
-      if (!translateBookMeta && sanitizedTitles.length === 0) {
-        res.status(400).json({ error: 'Çevrilecek başlık veya bilgi bulunamadı.' });
-        return;
-      }
-
-      const glossaryBlock = formatGlossaryInstruction(glossary);
-      const styleBlock = TRANSLATION_STYLE_INSTRUCTIONS[styleKey];
-      const systemInstruction =
-        'Sen ödüllü bir edebiyat ve fantastik roman çevirmenisin. Verilen kitap adını, açıklamasını ve bölüm başlıklarını kaynak metnin anlamını ve üslubunu koruyarak akıcı, edebi, doğal bir Türkçeye çevir. Zaten Türkçe olan ifadeleri bozmadan doğal hale getir. Özel isimlerde ve terimlerde sözlüğe birebir sadık kal.' +
-        styleBlock +
-        glossaryBlock;
-
-      const payloadObj = {
-        bookTitle: translateBookMeta ? bookTitle : '',
-        notes: translateBookMeta ? rawNotes : '',
-        chapterTitles: sanitizedTitles,
-      };
-
-      const response = await generateWithTranslationModel(req, res, {
-        contents: `Aşağıdaki JSON verisindeki metinleri Türkçeye çevir ve aynı JSON şemasıyla döndür. Bölüm index numaralarını kesinlikle değiştirme.\n\n${JSON.stringify(payloadObj)}`,
-        systemInstruction,
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            translatedBookTitle: { type: Type.STRING },
-            translatedNotes: { type: Type.STRING },
-            translatedChapterTitles: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  index: { type: Type.INTEGER },
-                  title: { type: Type.STRING },
-                },
-                required: ['index', 'title'],
-              },
-            },
-          },
-          required: ['translatedBookTitle', 'translatedNotes', 'translatedChapterTitles'],
-        },
-      });
-
-      const rawJson = (response?.text ?? '').trim();
-      let parsed: {
-        translatedBookTitle?: unknown;
-        translatedNotes?: unknown;
-        translatedChapterTitles?: unknown;
-      };
       try {
-        parsed = JSON.parse(rawJson) as typeof parsed;
-      } catch {
-        res.status(502).json({ error: 'Çeviri yanıtı işlenemedi. Lütfen tekrar deneyin.' });
-        return;
-      }
+        const resolved = resolveV2TranslationApiKey(req);
+        if (!resolved.apiKey) {
+          res.status(503).json({
+            code: 'NO_API_KEY',
+            error:
+              'Çeviri için aktif Gemini API anahtarı bulunamadı. Ayarlar > API Yönetimi sekmesinden anahtar ekleyin.',
+            detail: 'No API key available in request body, headers, or server environment',
+          });
+          return;
+        }
 
-      const titleMap = new Map<number, string>();
-      if (Array.isArray(parsed.translatedChapterTitles)) {
-        for (const entry of parsed.translatedChapterTitles) {
-          if (!entry || typeof entry !== 'object') continue;
-          const rec = entry as Record<string, unknown>;
-          const idx = Number(rec.index);
-          const t = typeof rec.title === 'string' ? rec.title.trim() : '';
-          if (Number.isInteger(idx) && t) {
-            titleMap.set(idx, t);
+        const text = typeof req.body?.text === 'string' ? req.body.text : '';
+        const title = typeof req.body?.title === 'string' ? req.body.title : undefined;
+        const style = normalizeTranslationStyleV2(req.body?.style);
+        const glossary = sanitizeGlossaryRulesV2(req.body?.glossary);
+        const model =
+          typeof req.body?.model === 'string' ? req.body.model.trim().slice(0, 80) : undefined;
+        const chapterContext =
+          typeof req.body?.chapterContext === 'string'
+            ? req.body.chapterContext.trim().slice(0, 500)
+            : undefined;
+        const titleOnly = Boolean(req.body?.titleOnly);
+
+        const result = await translateChunkV2({
+          text,
+          title,
+          style,
+          glossary,
+          apiKey: resolved.apiKey,
+          model,
+          chapterContext,
+          titleOnly,
+        });
+
+        res.json({
+          translatedText: result.translatedText,
+          translatedTitle: result.translatedTitle,
+          usedModel: result.usedModel,
+          latencyMs: result.latencyMs,
+        });
+      } catch (err: unknown) {
+        if (err instanceof TranslationServiceError) {
+          if (err.retryAfterSec) {
+            res.setHeader('Retry-After', String(err.retryAfterSec));
           }
+          res.status(err.httpStatus).json({
+            code: err.code,
+            error: err.message,
+            detail: err.detail,
+            ...(err.retryAfterSec ? { retryAfterSec: err.retryAfterSec } : {}),
+            ...(err.isDailyQuota ? { isDailyQuota: true } : {}),
+          });
+          return;
         }
+        const detail = sanitizeTechnicalDetail(
+          err instanceof Error ? err.message : String(err || 'Unknown error')
+        );
+        console.error('Translate v2 chunk unexpected error:', detail);
+        res.status(500).json({
+          code: 'SERVER_ERROR',
+          error: 'Çeviri parçası işlenirken beklenmeyen bir sunucu hatası oluştu.',
+          detail,
+        });
       }
-
-      const translatedChapterTitles = sanitizedTitles.map((orig) => ({
-        index: orig.index,
-        title: titleMap.get(orig.index) || orig.title,
-      }));
-
-      res.json({
-        translatedBookTitle:
-          translateBookMeta &&
-          typeof parsed.translatedBookTitle === 'string' &&
-          parsed.translatedBookTitle.trim()
-            ? parsed.translatedBookTitle.trim()
-            : bookTitle,
-        translatedNotes:
-          translateBookMeta && typeof parsed.translatedNotes === 'string'
-            ? parsed.translatedNotes.trim()
-            : rawNotes,
-        translatedChapterTitles,
-      });
-    } catch (err: unknown) {
-      console.error('Metadata translate API error:', err);
-      const status = extractGeminiStatus(err);
-      const code =
-        err instanceof PoolExhaustedError
-          ? err.code
-          : status === 429
-          ? 'RATE_LIMIT'
-          : undefined;
-      const message =
-        status === 429
-          ? 'Gemini API kullanım kotası veya hız limiti (429) aşıldı.'
-          : status === 401 || status === 403
-          ? 'Gemini API anahtarı doğrulanamadı. Ayarlar > API Yönetimi bölümünü kontrol edin.'
-          : getSafePublicErrorMessage(
-              status,
-              'Kitap bilgileri çevrilirken bir hata oluştu.',
-              err
-            );
-      res.status(status >= 400 && status < 600 ? status : 500).json({ error: message, code });
     }
-  });
+  );
 
   app.post(
-    '/api/translate/mega-batch',
+    '/api/v2/translate/test',
     translateRateLimiter,
     requireOptionalAccessPin,
     async (req, res) => {
-    try {
-      if (!hasAnyExecutionKeySource(req)) {
-        res.status(503).json({
-          error: 'Çeviri servisi için API anahtarı yapılandırılmamış. Ayarlar > API Yönetimi sekmesinden anahtar ekleyin.',
-          code: 'NO_API_KEY',
-        });
-        return;
-      }
-
-      const rawPayload = typeof req.body?.payload === 'string' ? req.body.payload.trim() : '';
-      if (!rawPayload) {
-        res.status(400).json({ error: 'Çevrilecek bölüm paketi boş.' });
-        return;
-      }
-      if (rawPayload.length > 32000) {
-        res.status(413).json({ error: 'Paket boyutu izin verilen sınırı aşıyor.' });
-        return;
-      }
-
-      const bookTitle =
-        typeof req.body?.bookTitle === 'string' ? req.body.bookTitle.trim().slice(0, 220) : '';
-      const glossary = sanitizeGlossaryRules(req.body?.termDictionary);
-      const rawStyle = req.body?.translationStyle;
-      const styleKey: 'xianxia' | 'litrpg' | 'modern' =
-        rawStyle === 'litrpg' || rawStyle === 'modern' || rawStyle === 'xianxia'
-          ? rawStyle
-          : 'xianxia';
-
-      const glossaryBlock = formatGlossaryInstruction(glossary);
-      const styleBlock = TRANSLATION_STYLE_INSTRUCTIONS[styleKey];
-      const repairHintBlock = req.body?.repairHint
-        ? '\n7. ONARIM NOTU: Önceki denemede eksik veya İngilizce kalan yerler oldu. Tüm cümleleri eksiksiz ve tamamen Türkçeye çevir.'
-        : '';
-
-      const systemInstruction =
-        'Sen deneyimli bir edebi roman çevirmenisin. Sana <BOLUM_BASLANGIC id="..."> ... </BOLUM_BITIS> etiketleri içinde birden fazla roman bölümü verilecek. Tüm bölümleri anlam kaybı olmadan, akıcı, edebi ve doğal bir Türkçeye çevir.\n' +
-        'KESİN YAPI VE ETİKET KURALLARI:\n' +
-        '1. Her bölüm için girişteki <BOLUM_BASLANGIC id="..."> etiketini, <BASLIK>...</BASLIK> etiketini, her <p id="...">...</p> paragraf etiketini ve kapanıştaki </BOLUM_BITIS> etiketini AYNI id numaraları ve AYNI sırayla koru.\n' +
-        '2. Paragraf birleştirme, paragraf bölme, id numarası değiştirme veya bölüm atlama kesinlikle yapma.\n' +
-        '3. Paragrafların içindeki <em>...</em>, <strong>...</strong>, <u>...</u>, <s>...</s>, <sup>...</sup>, <sub>...</sub>, <br/> ve <img .../> biçim etiketlerini koru; görsel yer tutucu olan <img .../> etiketlerini ASLA silme.\n' +
-        '4. Yanıtını doğrudan <BOLUM_BASLANGIC ...> ile başlat ve </BOLUM_BITIS> ile bitir. Markdown kod bloğu (```), ek açıklama veya not yazma.\n' +
-        '5. Diyalog tırnaklarını (“...”, "...", —) ve noktalama bütünlüğünü koru.\n' +
-        '6. Zaten akıcı Türkçe olan kısımları anlamı bozmadan doğal tut.' +
-        repairHintBlock +
-        styleBlock +
-        glossaryBlock;
-
-      const userPrompt = [
-        bookTitle ? `Kitap Adı: ${bookTitle}` : '',
-        'Aşağıdaki paketlenmiş bölümleri etiket yapısını ve paragraf/bölüm id numaralarını birebir koruyarak Türkçeye çevir:',
-        '',
-        rawPayload,
-      ]
-        .filter(Boolean)
-        .join('\n');
-
-      const response = await generateWithTranslationModel(req, res, {
-        contents: userPrompt,
-        systemInstruction,
-      });
-
-      const rawText = (response?.text ?? '').trim();
-      const finishReason = response?.candidates?.[0]?.finishReason || 'STOP';
-
-      if (!rawText) {
-        res.status(502).json({
-          error: 'Paket çeviri yanıtı alınamadı, tekli moda geçiliyor.',
-          code: 'MEGA_BATCH_FALLBACK',
-        });
-        return;
-      }
-
-      res.json({
-        rawText,
-        finishReason,
-      });
-    } catch (err: unknown) {
-      console.error('Mega-Batch translate API error:', err);
-      const status = extractGeminiStatus(err);
-      const isTimeout =
-        status === 504 ||
-        status === 408 ||
-        /zaman aşımı|timeout|timed out/i.test(extractErrorMessageText(err));
-      if (isTimeout) {
-        res.status(502).json({
-          error: 'Paket çeviri yanıtı alınamadı, tekli moda geçiliyor.',
-          code: 'MEGA_BATCH_FALLBACK',
-        });
-        return;
-      }
-      const code =
-        err instanceof PoolExhaustedError
-          ? err.code
-          : status === 429
-          ? 'RATE_LIMIT'
-          : undefined;
-      const message =
-        status === 429
-          ? 'Gemini API kullanım kotası veya hız limiti (429) aşıldı.'
-          : status === 401 || status === 403
-          ? 'Gemini API anahtarı doğrulanamadı. Ayarlar > API Yönetimi bölümünü kontrol edin.'
-          : getSafePublicErrorMessage(status, 'Paket çeviri sırasında bir hata oluştu.', err);
-      res.status(status >= 400 && status < 600 ? status : 500).json({ error: message, code });
-    }
-  });
-
-  app.post(
-    '/api/translate/chapter',
-    translateRateLimiter,
-    requireOptionalAccessPin,
-    async (req, res) => {
-    try {
-      if (!hasAnyExecutionKeySource(req)) {
-        res.status(503).json({
-          error: 'Çeviri servisi için API anahtarı yapılandırılmamış. Ayarlar > API Yönetimi sekmesinden anahtar ekleyin.',
-          code: 'NO_API_KEY',
-        });
-        return;
-      }
-
-      const bookTitle =
-        typeof req.body?.bookTitle === 'string' ? req.body.bookTitle.trim().slice(0, 220) : '';
-      const chapterTitle =
-        typeof req.body?.chapterTitle === 'string' ? req.body.chapterTitle.trim().slice(0, 220) : '';
-      const translateTitle = req.body?.translateTitle !== false;
-      const glossary = sanitizeGlossaryRules(req.body?.termDictionary);
-      const rawStyle = req.body?.translationStyle;
-      const styleKey: 'xianxia' | 'litrpg' | 'modern' =
-        rawStyle === 'litrpg' || rawStyle === 'modern' || rawStyle === 'xianxia'
-          ? rawStyle
-          : 'xianxia';
-
-      const rawParagraphs: unknown[] = Array.isArray(req.body?.paragraphs)
-        ? req.body.paragraphs
-        : [];
-      const paragraphs: string[] = [];
-      for (const p of rawParagraphs.slice(0, 180)) {
-        if (typeof p !== 'string') continue;
-        const cleaned = p.trim().slice(0, 5000);
-        if (cleaned.length > 0) {
-          paragraphs.push(cleaned);
-        }
-      }
-
-      if (paragraphs.length === 0) {
-        res.status(400).json({ error: 'Çevrilecek bölüm paragrafı bulunamadı.' });
-        return;
-      }
-
-      const glossaryBlock = formatGlossaryInstruction(glossary);
-      const styleBlock = TRANSLATION_STYLE_INSTRUCTIONS[styleKey];
-      const repairHintBlock = req.body?.repairHint
-        ? '\n5. ÖNEMLİ ONARIM NOTU: Önceki çeviri denemesi yarım kesilmiş veya İngilizce ifadeler bırakmıştı. Hiçbir cümleyi atlamadan, kısaltmadan veya İngilizce bırakmadan TAMAMINI eksiksiz Türkçeye çevir.'
-        : '';
-      const systemInstruction =
-        'Sen deneyimli bir edebi roman çevirmenisin. Verilen roman bölümünü anlam kaybı olmadan, akıcı, edebi ve doğal bir Türkçeye çevir.\n' +
-        'KESİN KURALLAR:\n' +
-        '1. Girdi dizisindeki her bir paragrafı birebir aynı sırada çevir ve ÇIKTI dizisinin eleman sayısını girdi dizisiyle TAM OLARAK EŞİT tut.\n' +
-        '2. Paragraf birleştirme, bölme veya metin atlama yapma.\n' +
-        '3. Diyalog tırnaklarını (“...”, "...", —) ve noktalama bütünlüğünü özenle koru.\n' +
-        '4. Zaten akıcı Türkçe olan paragrafları gerekmedikçe bozma.' +
-        repairHintBlock +
-        styleBlock +
-        glossaryBlock;
-
-      const userPayload = {
-        bookTitle,
-        chapterTitle: translateTitle ? chapterTitle : '',
-        paragraphs,
-      };
-
-      const response = await generateWithTranslationModel(req, res, {
-        contents: `Aşağıdaki bölüm başlığını ve ${paragraphs.length} adet paragrafı Türkçeye çevir. "translatedParagraphs" dizisi mutlaka ${paragraphs.length} elemanlı olmalıdır.\n\n${JSON.stringify(userPayload)}`,
-        systemInstruction,
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            translatedTitle: { type: Type.STRING },
-            translatedParagraphs: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-            },
-          },
-          required: ['translatedTitle', 'translatedParagraphs'],
-        },
-      });
-
-      const rawJson = (response?.text ?? '').trim();
-      let parsed: {
-        translatedTitle?: unknown;
-        translatedParagraphs?: unknown;
-      };
       try {
-        parsed = JSON.parse(rawJson) as typeof parsed;
-      } catch {
-        res.status(502).json({ error: 'Bölüm çeviri yanıtı ayrıştırılamadı.' });
-        return;
-      }
-
-      const rawOut = Array.isArray(parsed.translatedParagraphs)
-        ? parsed.translatedParagraphs.map((item) => (typeof item === 'string' ? item.trim() : ''))
-        : [];
-
-      if (rawOut.length === 0) {
-        res.status(502).json({ error: 'Çevrilmiş paragraf üretilemedi.' });
-        return;
-      }
-
-      const alignedParagraphs = paragraphs.map((orig, idx) => {
-        const candidate = rawOut[idx];
-        return candidate && candidate.length > 0 ? candidate : orig;
-      });
-
-      // If Gemini merged or returned extra trailing lines beyond input length, append extras to the final paragraph only if needed
-      if (rawOut.length > paragraphs.length) {
-        const extras = rawOut.slice(paragraphs.length).filter((x) => x.length > 0);
-        if (extras.length > 0) {
-          alignedParagraphs[alignedParagraphs.length - 1] = [
-            alignedParagraphs[alignedParagraphs.length - 1],
-            ...extras,
-          ].join(' ');
+        const resolved = resolveV2TranslationApiKey(req);
+        if (!resolved.apiKey) {
+          res.status(503).json({
+            ok: false,
+            code: 'NO_API_KEY',
+            error:
+              'Test edilecek Gemini API anahtarı bulunamadı. Ayarlar > API Yönetimi bölümünden anahtar ekleyin.',
+            detail: 'No API key available in request body, headers, or server environment',
+          });
+          return;
         }
-      }
 
-      res.json({
-        translatedTitle:
-          translateTitle &&
-          typeof parsed.translatedTitle === 'string' &&
-          parsed.translatedTitle.trim()
-            ? parsed.translatedTitle.trim()
-            : chapterTitle,
-        translatedParagraphs: alignedParagraphs,
-      });
-    } catch (err: unknown) {
-      console.error('Chapter translate API error:', err);
-      const status = extractGeminiStatus(err);
-      const code =
-        err instanceof PoolExhaustedError
-          ? err.code
-          : status === 429
-          ? 'RATE_LIMIT'
-          : undefined;
-      const message =
-        status === 429
-          ? 'Gemini API kullanım kotası veya hız limiti (429) aşıldı.'
-          : status === 401 || status === 403
-          ? 'Gemini API anahtarı doğrulanamadı. Ayarlar > API Yönetimi bölümünü kontrol edin.'
-          : getSafePublicErrorMessage(status, 'Bölüm çevrilirken bir hata oluştu.', err);
-      res.status(status >= 400 && status < 600 ? status : 500).json({ error: message, code });
+        const model =
+          typeof req.body?.model === 'string' ? req.body.model.trim().slice(0, 80) : undefined;
+
+        const result = await testTranslationConnectionV2({
+          apiKey: resolved.apiKey,
+          model,
+        });
+
+        res.json(result);
+      } catch (err: unknown) {
+        if (err instanceof TranslationServiceError) {
+          if (err.retryAfterSec) {
+            res.setHeader('Retry-After', String(err.retryAfterSec));
+          }
+          res.status(err.httpStatus).json({
+            ok: false,
+            code: err.code,
+            error: err.message,
+            detail: err.detail,
+            ...(err.retryAfterSec ? { retryAfterSec: err.retryAfterSec } : {}),
+            ...(err.isDailyQuota ? { isDailyQuota: true } : {}),
+          });
+          return;
+        }
+        const detail = sanitizeTechnicalDetail(
+          err instanceof Error ? err.message : String(err || 'Unknown error')
+        );
+        res.status(500).json({
+          ok: false,
+          code: 'SERVER_ERROR',
+          error: 'API bağlantı testi sırasında beklenmeyen bir hata oluştu.',
+          detail,
+        });
+      }
     }
-  });
+  );
 
   app.post('/api/tts', ttsRateLimiter, requireOptionalAccessPin, async (req, res) => {
     try {

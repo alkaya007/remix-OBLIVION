@@ -1610,6 +1610,26 @@ export async function getChapterBody(
   );
 }
 
+export async function getChapterOriginal(
+  bookId: string,
+  index: number
+): Promise<ChapterOriginalRecord | undefined> {
+  const id = `${bookId}_${index}`;
+  return runWithDbRetry(
+    (db) =>
+      new Promise<ChapterOriginalRecord | undefined>((resolve, reject) => {
+        const tx = db.transaction('chapterOriginals', 'readonly');
+        const req = tx.objectStore('chapterOriginals').get(id);
+        req.onsuccess = () => {
+          resolve(req.result as ChapterOriginalRecord | undefined);
+        };
+        req.onerror = () => reject(req.error);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error || new Error('Orijinal bölüm metni okunamadı.'));
+      })
+  );
+}
+
 export async function getChapter(bookId: string, index: number): Promise<ChapterContent | undefined> {
   return runWithDbRetry(
     (db) =>

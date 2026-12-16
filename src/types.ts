@@ -26,7 +26,7 @@ export type ReadingShelfStatus = 'reading' | 'awaiting_update' | 'completed';
 
 export type ChapterTranslationStatus = 'pending' | 'translated' | 'faulty';
 
-export type TranslationStyleId = 'xianxia' | 'litrpg' | 'modern';
+export type TranslationStyleId = 'litrpg' | 'xianxia' | 'dark_fantasy' | 'modern';
 
 export interface BookTranslationState {
   status: 'idle' | 'translating' | 'paused' | 'completed';

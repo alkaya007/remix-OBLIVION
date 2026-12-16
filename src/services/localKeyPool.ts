@@ -404,6 +404,101 @@ export function getEarliestCooldownWaitMs(): number | null {
   return earliest;
 }
 
+export interface OrderedLocalKeyEntry {
+  id: string;
+  key: string;
+  keyNumber: number;
+  masked: string;
+}
+
+export function getTotalConfiguredLocalKeyCount(): number {
+  return loadRecordsFromStorage().length;
+}
+
+export function getOrderedReadyLocalKeyEntries(): OrderedLocalKeyEntry[] {
+  const records = loadRecordsFromStorage();
+  const now = Date.now();
+  if (normalizeRecordExpirations(records, now)) {
+    persistRecords(records);
+  }
+
+  const numbered: Array<OrderedLocalKeyEntry & { rec: LocalGeminiKeyRecord }> = [];
+  records.forEach((rec, idx) => {
+    if (resolveKeyStatus(rec, now) === 'active') {
+      numbered.push({
+        id: rec.id,
+        key: rec.key,
+        keyNumber: idx + 1,
+        masked: rec.masked,
+        rec
+      });
+    }
+  });
+
+  if (numbered.length === 0) return [];
+
+  if (primaryKeyId) {
+    const primaryIdx = numbered.findIndex((item) => item.id === primaryKeyId);
+    if (primaryIdx > 0) {
+      return [...numbered.slice(primaryIdx), ...numbered.slice(0, primaryIdx)].map(
+        ({ id, key, keyNumber, masked }) => ({ id, key, keyNumber, masked })
+      );
+    }
+  }
+
+  primaryKeyId = numbered[0].id;
+  return numbered.map(({ id, key, keyNumber, masked }) => ({ id, key, keyNumber, masked }));
+}
+
+export function markLocalKeyActive(id: string): void {
+  const records = loadRecordsFromStorage();
+  const rec = records.find((r) => r.id === id);
+  if (!rec) return;
+  rec.cooldownUntil = 0;
+  rec.recent429Count = 0;
+  rec.lastUsedAt = Date.now();
+  primaryKeyId = rec.id;
+  persistRecords(records);
+  emitPoolChange();
+}
+
+export function markLocalKeyCooldown(id: string, cooldownSec = 60): void {
+  const records = loadRecordsFromStorage();
+  const rec = records.find((r) => r.id === id);
+  if (!rec) return;
+  const clamped = Math.max(5, Math.min(300, Math.ceil(cooldownSec)));
+  rec.cooldownUntil = Date.now() + clamped * 1000;
+  rec.lastErrorAt = Date.now();
+  if (primaryKeyId === rec.id) primaryKeyId = null;
+  persistRecords(records);
+  emitPoolChange();
+}
+
+export function markLocalKeyDailyExhausted(id: string): void {
+  const records = loadRecordsFromStorage();
+  const rec = records.find((r) => r.id === id);
+  if (!rec) return;
+  const now = Date.now();
+  rec.cooldownUntil = 0;
+  rec.dailyResetAt = getNextTrtResetAt(now);
+  rec.lastErrorAt = now;
+  if (primaryKeyId === rec.id) primaryKeyId = null;
+  persistRecords(records);
+  emitPoolChange();
+}
+
+export function markLocalKeyInvalid(id: string, reason = 'Geçersiz veya yetkisiz API anahtarı'): void {
+  const records = loadRecordsFromStorage();
+  const rec = records.find((r) => r.id === id);
+  if (!rec) return;
+  rec.invalidReason = reason;
+  rec.cooldownUntil = 0;
+  rec.dailyResetAt = 0;
+  if (primaryKeyId === rec.id) primaryKeyId = null;
+  persistRecords(records);
+  emitPoolChange();
+}
+
 export function addLocalGeminiKeys(
   rawInput: string,
   options?: { allowLegacy?: boolean }

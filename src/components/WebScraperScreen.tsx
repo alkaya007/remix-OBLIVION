@@ -28,7 +28,7 @@ import {
   updateInspectorDraft,
   type BackgroundDownloadJob
 } from '../services/backgroundScraper';
-import type { TranslationJob } from '../services/bookTranslator';
+import type { TranslationJob } from '../services/translationEngine';
 import {
   generateNovelBookmarklet,
   openOblivionDownloaderOverlay

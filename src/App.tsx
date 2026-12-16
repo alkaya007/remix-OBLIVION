@@ -27,8 +27,9 @@ import {
   scanAndQueueBrokenTranslations,
   startBookTranslation,
   subscribeBookTranslated,
-  subscribeTranslationJob
-} from './services/bookTranslator';
+  subscribeTranslationJob,
+  type StartTranslationOptions
+} from './services/translationEngine';
 import { subscribeLocalKeyPool } from './services/localKeyPool';
 import {
   GlobalTts,
@@ -609,11 +610,15 @@ export default function App() {
     (
       bookId: string,
       styleOverride?: TranslationStyleId,
-      options?: { autoDownloadTranslatedEpub?: boolean }
+      options?: StartTranslationOptions
     ) => {
       const outcome = startBookTranslation(bookId, styleOverride, options);
       if (outcome === 'started') {
-        showToast('Kitap Türkçeye çevrilmeye başlandı.');
+        showToast(
+          options?.scope === 'next10'
+            ? 'Sıradaki +10 bölüm Türkçeye çevrilmeye başlandı.'
+            : 'Kitap Türkçeye çevrilmeye başlandı.'
+        );
       } else if (outcome === 'queued') {
         showToast('Kitap çeviri sırasına eklendi.');
       }
@@ -622,8 +627,8 @@ export default function App() {
   );
 
   const handleResumeTranslation = useCallback(
-    (bookId: string) => {
-      resumeBookTranslation(bookId);
+    (bookId: string, options?: StartTranslationOptions) => {
+      resumeBookTranslation(bookId, options);
       showToast('Çeviri kaldığı bölümden devam ediyor.');
     },
     [showToast]
