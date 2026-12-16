@@ -1,5 +1,10 @@
 import crypto from 'node:crypto';
-import { GoogleGenAI } from '@google/genai';
+import {
+  GoogleGenAI,
+  HarmBlockThreshold,
+  HarmCategory,
+  type SafetySetting,
+} from '@google/genai';
 
 export type TranslationStyleV2 = 'litrpg' | 'xianxia' | 'dark_fantasy' | 'modern';
 
@@ -115,6 +120,28 @@ interface ModelDiscoveryCacheEntry {
 const discoveryCache = new Map<string, ModelDiscoveryCacheEntry>();
 const skippedNotFoundModels = new Map<string, number>();
 const noThinkingModels = new Set<string>();
+const noSafetySettingsModels = new Set<string>();
+
+const TRANSLATION_SAFETY_SETTINGS: SafetySetting[] = [
+  {
+    category: HarmCategory.HARM_CATEGORY_HARASSMENT,
+    threshold: HarmBlockThreshold.BLOCK_NONE,
+  },
+  {
+    category: HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+    threshold: HarmBlockThreshold.BLOCK_NONE,
+  },
+  {
+    category: HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+    threshold: HarmBlockThreshold.BLOCK_NONE,
+  },
+  {
+    category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+    threshold: HarmBlockThreshold.BLOCK_NONE,
+  },
+];
+
+const MAX_SAFETY_FALLBACK_MODELS = 2;
 
 function shouldDisableThinkingForModel(model: string): boolean {
   const normalized = normalizeTranslationModelName(model);
@@ -133,6 +160,23 @@ function markModelNoThinking(model: string): void {
     if (first !== undefined) noThinkingModels.delete(first);
   }
   noThinkingModels.add(normalized);
+}
+
+function shouldUseSafetySettingsForModel(model: string): boolean {
+  const normalized = normalizeTranslationModelName(model);
+  if (!normalized || noSafetySettingsModels.has(normalized)) return false;
+  if (normalized.startsWith('gemma-')) return false;
+  return true;
+}
+
+function markModelNoSafetySettings(model: string): void {
+  const normalized = normalizeTranslationModelName(model);
+  if (!normalized) return;
+  if (noSafetySettingsModels.size > 200) {
+    const first = noSafetySettingsModels.values().next().value;
+    if (first !== undefined) noSafetySettingsModels.delete(first);
+  }
+  noSafetySettingsModels.add(normalized);
 }
 
 function hashApiKeyForCache(apiKey: string): string {
@@ -401,9 +445,21 @@ function isSystemInstructionUnsupportedError(err: unknown, status: number): bool
 function isThinkingConfigUnsupportedError(err: unknown, status: number): boolean {
   if (status !== 400) return false;
   const msg = extractErrorMessage(err);
-  return /thinking.?config|thinking.?budget|thinking.?level|budget.*not.*supported|unsupported.*thinking|INVALID_ARGUMENT/i.test(
+  return /thinking.?config|thinking.?budget|thinking.?level|budget.*not.*supported|unsupported.*thinking/i.test(
     msg
   );
+}
+
+function isSafetySettingsUnsupportedError(err: unknown, status: number): boolean {
+  if (status !== 400) return false;
+  const msg = extractErrorMessage(err);
+  return /safety.?settings?|harm.?category|block.?threshold|BLOCK_NONE|HARM_CATEGORY/i.test(msg);
+}
+
+function isGenericInvalidArgumentError(err: unknown, status: number): boolean {
+  if (status !== 400) return false;
+  const msg = extractErrorMessage(err);
+  return /INVALID_ARGUMENT|unsupported|unknown field|invalid value/i.test(msg);
 }
 
 function classifyGeminiError(err: unknown, model: string): TranslationServiceError {
@@ -1131,6 +1187,51 @@ function inspectCandidateSafetyOrEmpty(
   return text;
 }
 
+function selectSafetyFallbackModels(
+  apiKey: string,
+  discoveredModels: string[],
+  alreadyTried: Set<string>,
+  maxCount = MAX_SAFETY_FALLBACK_MODELS
+): string[] {
+  const activePool = discoveredModels.filter(
+    (m) => !alreadyTried.has(m) && !isModelSkippedAsNotFound(apiKey, m)
+  );
+  const pool =
+    activePool.length > 0
+      ? activePool
+      : discoveredModels.filter((m) => !alreadyTried.has(m));
+
+  const picked: string[] = [];
+  const pushUnique = (model: string) => {
+    if (picked.length < maxCount && !picked.includes(model) && !alreadyTried.has(model)) {
+      picked.push(model);
+    }
+  };
+
+  // Priority 1: gemma-* family (e.g. gemma-3-27b-it, gemma-3-12b-it, or first active gemma-*)
+  const gemmaCandidates = pool.filter((m) => m.startsWith('gemma-'));
+  const preferredGemma = ['gemma-3-27b-it', 'gemma-3-12b-it'];
+  for (const pref of preferredGemma) {
+    if (gemmaCandidates.includes(pref)) {
+      pushUnique(pref);
+    }
+  }
+  for (const gemma of gemmaCandidates) {
+    pushUnique(gemma);
+    if (picked.length >= maxCount) return picked;
+  }
+
+  // Priority 2: another distinct gemini-* model if fewer than 2 gemma-* models are available
+  for (const other of pool) {
+    if (!other.startsWith('gemma-')) {
+      pushUnique(other);
+      if (picked.length >= maxCount) return picked;
+    }
+  }
+
+  return picked;
+}
+
 async function generateTranslationWithModel(params: {
   ai: GoogleGenAI;
   model: string;
@@ -1146,7 +1247,11 @@ async function generateTranslationWithModel(params: {
   const isGemma = model.startsWith('gemma-');
   const isGemini4 = model.startsWith('gemini-4-');
 
-  const callApi = (inlineSystemPrompt: boolean, includeThinkingZero: boolean) =>
+  const callApi = (
+    inlineSystemPrompt: boolean,
+    includeThinkingZero: boolean,
+    includeSafetySettings: boolean
+  ) =>
     runWithAbortTimeout(timeoutMs, (abortSignal) => {
       const contents = inlineSystemPrompt
         ? `${systemInstruction}\n\n${userContents}`
@@ -1156,11 +1261,13 @@ async function generateTranslationWithModel(params: {
         systemInstruction?: string;
         temperature?: number;
         thinkingConfig?: { thinkingBudget: number };
+        safetySettings?: SafetySetting[];
       } = {
         abortSignal,
         ...(inlineSystemPrompt ? {} : { systemInstruction }),
         ...(isGemini4 ? {} : { temperature: 0.3 }),
         ...(includeThinkingZero ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+        ...(includeSafetySettings ? { safetySettings: TRANSLATION_SAFETY_SETTINGS } : {}),
       };
 
       return ai.models.generateContent({
@@ -1172,27 +1279,45 @@ async function generateTranslationWithModel(params: {
 
   let useInlineSystem = isGemma;
   let useThinkingZero = !isGemma && shouldDisableThinkingForModel(model);
+  let useSafetySettings = !isGemma && shouldUseSafetySettingsForModel(model);
 
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 4; attempt++) {
     try {
-      return await callApi(useInlineSystem, useThinkingZero);
+      return await callApi(useInlineSystem, useThinkingZero, useSafetySettings);
     } catch (err) {
       const status = extractHttpStatus(err);
-      // If model rejects thinkingConfig with 400 Bad Request, cache it in noThinkingModels and immediately retry once without thinkingConfig
       if (useThinkingZero && status === 400 && isThinkingConfigUnsupportedError(err, status)) {
         markModelNoThinking(model);
         useThinkingZero = false;
+        continue;
+      }
+      if (useSafetySettings && status === 400 && isSafetySettingsUnsupportedError(err, status)) {
+        markModelNoSafetySettings(model);
+        useSafetySettings = false;
         continue;
       }
       if (!useInlineSystem && isSystemInstructionUnsupportedError(err, status)) {
         useInlineSystem = true;
         continue;
       }
+      // Safe fallback for generic 400 INVALID_ARGUMENT when optional config flags are enabled
+      if (status === 400 && isGenericInvalidArgumentError(err, status)) {
+        if (useSafetySettings) {
+          markModelNoSafetySettings(model);
+          useSafetySettings = false;
+          continue;
+        }
+        if (useThinkingZero) {
+          markModelNoThinking(model);
+          useThinkingZero = false;
+          continue;
+        }
+      }
       throw err;
     }
   }
 
-  return callApi(useInlineSystem, false);
+  return callApi(useInlineSystem, false, false);
 }
 
 export async function translateChunkV2(
@@ -1271,7 +1396,54 @@ export async function translateChunkV2(
   });
 
   const attemptLogs: ModelAttemptFailure[] = [];
+  const triedModels = new Set<string>();
   const overallStartedAt = Date.now();
+
+  const formatSuccessOutput = (
+    rawText: string,
+    model: string,
+    latencyMs: number
+  ): TranslateChunkResultV2 => {
+    if (titleOnly) {
+      const cleanedTitle = cleanParsedTitle(
+        stripCodeFences(rawText)
+          .replace(/^<<<TITLE>>>\s*/i, '')
+          .split(/\r?\n/)[0] || ''
+      );
+      return {
+        translatedText: cleanedTitle || cleanTitle,
+        translatedTitle: cleanedTitle || cleanTitle,
+        usedModel: model,
+        latencyMs,
+      };
+    }
+
+    if (withTitleLine) {
+      const parsed = parseTitleAndBody(rawText);
+      if (!parsed.translatedText) {
+        throw new TranslationServiceError({
+          code: 'EMPTY_RESPONSE',
+          httpStatus: 502,
+          message: 'Model boş gövde yanıtı döndürdü.',
+          detail: `[${model}] Missing body content after title line`,
+          rawMessage: 'Missing body content after title line',
+        });
+      }
+      return {
+        translatedText: parsed.translatedText,
+        translatedTitle: parsed.translatedTitle,
+        usedModel: model,
+        latencyMs,
+      };
+    }
+
+    return {
+      translatedText: stripCodeFences(rawText),
+      translatedTitle: null,
+      usedModel: model,
+      latencyMs,
+    };
+  };
 
   for (let i = 0; i < models.length; i++) {
     const model = models[i];
@@ -1280,6 +1452,7 @@ export async function translateChunkV2(
       break;
     }
 
+    triedModels.add(model);
     let retried503 = false;
 
     while (true) {
@@ -1301,52 +1474,69 @@ export async function translateChunkV2(
 
         const rawText = inspectCandidateSafetyOrEmpty(response, model);
         const latencyMs = Math.max(1, Date.now() - startedAt);
-
-        if (titleOnly) {
-          const cleanedTitle = cleanParsedTitle(
-            stripCodeFences(rawText)
-              .replace(/^<<<TITLE>>>\s*/i, '')
-              .split(/\r?\n/)[0] || ''
-          );
-          return {
-            translatedText: cleanedTitle || cleanTitle,
-            translatedTitle: cleanedTitle || cleanTitle,
-            usedModel: model,
-            latencyMs,
-          };
-        }
-
-        if (withTitleLine) {
-          const parsed = parseTitleAndBody(rawText);
-          if (!parsed.translatedText) {
-            throw new TranslationServiceError({
-              code: 'EMPTY_RESPONSE',
-              httpStatus: 502,
-              message: 'Model boş gövde yanıtı döndürdü.',
-              detail: `[${model}] Missing body content after title line`,
-              rawMessage: 'Missing body content after title line',
-            });
-          }
-          return {
-            translatedText: parsed.translatedText,
-            translatedTitle: parsed.translatedTitle,
-            usedModel: model,
-            latencyMs,
-          };
-        }
-
-        return {
-          translatedText: stripCodeFences(rawText),
-          translatedTitle: null,
-          usedModel: model,
-          latencyMs,
-        };
+        return formatSuccessOutput(rawText, model, latencyMs);
       } catch (err) {
         const classified = classifyGeminiError(err, model);
 
-        // Never fall back across models on invalid key or content safety block
-        if (classified.code === 'INVALID_KEY' || classified.code === 'SAFETY_BLOCK') {
+        // Never fall back across models on invalid key
+        if (classified.code === 'INVALID_KEY') {
           throw classified;
+        }
+
+        // On SAFETY_BLOCK: try up to 2 alternative active models (preferring gemma-*, else other gemini-*)
+        if (classified.code === 'SAFETY_BLOCK') {
+          attemptLogs.push({ model, error: classified });
+
+          const safetyFallbacks = selectSafetyFallbackModels(
+            input.apiKey,
+            discoveredModels,
+            triedModels,
+            MAX_SAFETY_FALLBACK_MODELS
+          );
+
+          for (const fallbackModel of safetyFallbacks) {
+            const elapsed = Date.now() - overallStartedAt;
+            if (elapsed >= GEMINI_CHUNK_TOTAL_BUDGET_MS_V2) {
+              break;
+            }
+            triedModels.add(fallbackModel);
+            const fallbackRemaining = GEMINI_CHUNK_TOTAL_BUDGET_MS_V2 - elapsed;
+            const fallbackTimeoutMs = Math.max(
+              10_000,
+              Math.min(GEMINI_CHUNK_TIMEOUT_MS_V2, fallbackRemaining > 0 ? fallbackRemaining : 10_000)
+            );
+            const fallbackStart = Date.now();
+            try {
+              const fbResponse = await generateTranslationWithModel({
+                ai,
+                model: fallbackModel,
+                systemInstruction,
+                userContents,
+                timeoutMs: fallbackTimeoutMs,
+              });
+              const fbRawText = inspectCandidateSafetyOrEmpty(fbResponse, fallbackModel);
+              const fbLatencyMs = Math.max(1, Date.now() - fallbackStart);
+              return formatSuccessOutput(fbRawText, fallbackModel, fbLatencyMs);
+            } catch (fbErr) {
+              const fbClassified = classifyGeminiError(fbErr, fallbackModel);
+              if (fbClassified.code === 'INVALID_KEY') {
+                throw fbClassified;
+              }
+              if (fbClassified.code === 'MODEL_NOT_FOUND') {
+                markModelNotFound(input.apiKey, fallbackModel);
+              }
+              attemptLogs.push({ model: fallbackModel, error: fbClassified });
+            }
+          }
+
+          // All tried safety fallback models also failed -> return SAFETY_BLOCK cleanly so client isolates paragraph
+          throw new TranslationServiceError({
+            code: 'SAFETY_BLOCK',
+            httpStatus: 422,
+            message: classified.message || 'Metin parçası güvenlik filtresine takıldı.',
+            detail: formatModelAttemptSummary(attemptLogs),
+            rawMessage: classified.rawMessage,
+          });
         }
 
         // On 503 OVERLOADED: retry the same model ONCE after 2s, then immediately jump to next model

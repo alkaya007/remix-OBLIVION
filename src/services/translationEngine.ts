@@ -1051,6 +1051,175 @@ async function postTranslateChunkRequest(params: {
   }
 }
 
+function splitChunkInHalfForSafety(chunk: string): [string, string] | null {
+  const trimmed = chunk.trim();
+  if (!trimmed) return null;
+
+  const paragraphs = trimmed
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  // Stage A: always split if there are 2+ paragraphs so only the offending paragraph is isolated
+  if (paragraphs.length >= 2) {
+    const midTarget = trimmed.length / 2;
+    let bestIdx = 1;
+    let bestDist = Infinity;
+    let accLen = 0;
+    for (let i = 0; i < paragraphs.length - 1; i++) {
+      accLen += paragraphs[i].length + 2;
+      const dist = Math.abs(accLen - midTarget);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = i + 1;
+      }
+    }
+    const left = paragraphs.slice(0, bestIdx).join('\n\n').trim();
+    const right = paragraphs.slice(bestIdx).join('\n\n').trim();
+    if (left && right) return [left, right];
+  }
+
+  // Single paragraph > 600 chars -> split at sentence boundary near midpoint
+  if (trimmed.length > 600) {
+    return splitChunkInHalf(trimmed);
+  }
+
+  return null;
+}
+
+async function translateBlockedSegmentViaInstantFallback(params: {
+  text: string;
+  title?: string;
+  titleOnly?: boolean;
+  signal: AbortSignal;
+}): Promise<{
+  translatedText: string;
+  translatedTitle: string | null;
+  paragraphCount: number;
+}> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new ChunkRequestError({
+      code: 'OFFLINE',
+      httpStatus: 0,
+      message: 'İnternet bağlantısı yok. Bağlantı geri geldiğinde çeviri devam edebilir.',
+      detail: 'navigator.onLine === false during safety instant fallback'
+    });
+  }
+
+  const rawBlocks = params.titleOnly
+    ? []
+    : params.text
+        .split(/\n{2,}/)
+        .map((b) => b.trim())
+        .filter(Boolean);
+
+  const translatableIndices: number[] = [];
+  const paragraphsToSend: string[] = [];
+
+  for (let i = 0; i < rawBlocks.length; i++) {
+    const block = rawBlocks[i];
+    if (isNonTranslatableText(block) || isAlreadyTurkishText(block)) {
+      continue;
+    }
+    translatableIndices.push(i);
+    paragraphsToSend.push(block);
+  }
+
+  if (paragraphsToSend.length === 0 && !params.title) {
+    return {
+      translatedText: params.text,
+      translatedTitle: null,
+      paragraphCount: 0
+    };
+  }
+
+  const combined = combineAbortSignals(params.signal, 30_000);
+  try {
+    const res = await apiFetch('/api/v2/translate/instant', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        ...(params.title ? { title: params.title } : {}),
+        paragraphs: paragraphsToSend,
+        targetLang: 'tr'
+      }),
+      signal: combined.signal
+    });
+
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      translatedTitle?: string | null;
+      translatedParagraphs?: unknown;
+      error?: string;
+    };
+
+    if (!res.ok || !data.ok || !Array.isArray(data.translatedParagraphs)) {
+      throw new ChunkRequestError({
+        code: 'SAFETY_BLOCK',
+        httpStatus: res.status || 502,
+        message:
+          data.error ||
+          'Güvenlik filtresine takılan paragraf için hızlı çeviri yedeği de yanıt veremedi.',
+        detail: `Instant fallback failed (HTTP ${res.status})`
+      });
+    }
+
+    const translatedTitle =
+      typeof data.translatedTitle === 'string' && data.translatedTitle.trim()
+        ? data.translatedTitle.trim()
+        : null;
+
+    if (params.titleOnly) {
+      const resolvedTitle = translatedTitle || params.title || '';
+      return {
+        translatedText: resolvedTitle,
+        translatedTitle: resolvedTitle || null,
+        paragraphCount: 1
+      };
+    }
+
+    const outputBlocks = [...rawBlocks];
+    for (let i = 0; i < translatableIndices.length; i++) {
+      const slot = translatableIndices[i];
+      const candidate = (data.translatedParagraphs as unknown[])[i];
+      if (typeof candidate === 'string' && candidate.trim()) {
+        outputBlocks[slot] = candidate.trim();
+      }
+    }
+
+    return {
+      translatedText: outputBlocks.join('\n\n'),
+      translatedTitle,
+      paragraphCount: Math.max(1, translatableIndices.length)
+    };
+  } catch (err) {
+    if (params.signal.aborted) {
+      throw new UserAbortError();
+    }
+    if (err instanceof ChunkRequestError) {
+      throw err;
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      throw new ChunkRequestError({
+        code: 'OFFLINE',
+        httpStatus: 0,
+        message: 'İnternet bağlantısı koptu.',
+        detail: 'Network offline during safety instant fallback'
+      });
+    }
+    throw new ChunkRequestError({
+      code: 'NETWORK_ERROR',
+      httpStatus: 0,
+      message: 'Güvenlik filtresi yedeği sırasında ağ hatası oluştu.',
+      detail: err instanceof Error ? err.message : 'Instant fallback network error'
+    });
+  } finally {
+    combined.cleanup();
+  }
+}
+
 async function selectActiveApiKeyForAttempt(
   signal: AbortSignal
 ): Promise<{ keyEntry: OrderedLocalKeyEntry | null; keyLabel: string }> {
@@ -1118,6 +1287,9 @@ async function translateChunkWithRecovery(params: {
   signal: AbortSignal;
   allowSplitOnFailure: boolean;
   splitDepth?: number;
+  safetySplitDepth?: number;
+  chapterNumber?: number;
+  onSafetyFallbackParagraphs?: (count: number) => void;
   chunkDisplayLabel: string;
 }): Promise<ChunkApiSuccess> {
   let consecutive429 = 0;
@@ -1160,7 +1332,12 @@ async function translateChunkWithRecovery(params: {
       if (keyEntry) {
         markLocalKeyActive(keyEntry.id);
       }
-      if (res.usedModel && res.usedModel !== 'auto') {
+      // Keep primary fast Gemini model sticky if server temporarily used gemma-* as a safety fallback
+      const isTemporaryGemmaFallback =
+        Boolean(lastWorkingModel) &&
+        !lastWorkingModel!.startsWith('gemma-') &&
+        res.usedModel.startsWith('gemma-');
+      if (res.usedModel && res.usedModel !== 'auto' && !isTemporaryGemmaFallback) {
         lastWorkingModel = res.usedModel;
       }
       patchCurrentJob({
@@ -1314,7 +1491,91 @@ async function translateChunkWithRecovery(params: {
         }
       }
 
-      // 6. Safety block or exhausted retries -> bubble up transparently
+      // 6. Layered SAFETY_BLOCK recovery:
+      // Stage A: split at paragraph boundaries to isolate only the blocked paragraph(s) while translating ~95% with AI
+      // Stage B: last-resort single-paragraph Google Translate fallback (/api/v2/translate/instant)
+      if (err.code === 'SAFETY_BLOCK') {
+        const currentSafetyDepth = params.safetySplitDepth ?? 0;
+        if (!params.titleOnly && currentSafetyDepth < 10) {
+          const halves = splitChunkInHalfForSafety(params.text);
+          if (halves) {
+            const nextSafetyDepth = currentSafetyDepth + 1;
+            const translateSafetySubChunk = async (
+              subText: string,
+              subTitle: string | undefined,
+              subLabel: string
+            ): Promise<{ translatedText: string; translatedTitle: string | null; usedModel: string; calledApi: boolean }> => {
+              const { leading, core, trailing } = peelNonTranslatableEdges(subText);
+              if (!core || isNonTranslatableText(core) || isAlreadyTurkishText(core)) {
+                return {
+                  translatedText: subText,
+                  translatedTitle: null,
+                  usedModel: lastWorkingModel || 'auto',
+                  calledApi: false
+                };
+              }
+              const subRes = await translateChunkWithRecovery({
+                ...params,
+                text: core,
+                title: subTitle,
+                glossary: filterRelevantGlossaryForChunk(params.glossary, core, subTitle),
+                safetySplitDepth: nextSafetyDepth,
+                chunkDisplayLabel: subLabel
+              });
+              return {
+                translatedText: [...leading, subRes.translatedText, ...trailing]
+                  .filter(Boolean)
+                  .join('\n\n'),
+                translatedTitle: subRes.translatedTitle,
+                usedModel: subRes.usedModel,
+                calledApi: true
+              };
+            };
+
+            patchCurrentJob({
+              statusDetail: `${params.chunkDisplayLabel} (güvenlik filtresi için parça bölünüyor...)`
+            });
+
+            const firstHalf = await translateSafetySubChunk(
+              halves[0],
+              params.title,
+              `${params.chunkDisplayLabel} (1/2 güvenlik ayrıştırma)`
+            );
+            if (firstHalf.calledApi) {
+              await sleepAbortable(INTER_CHUNK_DELAY_MS, params.signal);
+            }
+            const secondHalf = await translateSafetySubChunk(
+              halves[1],
+              undefined,
+              `${params.chunkDisplayLabel} (2/2 güvenlik ayrıştırma)`
+            );
+
+            return {
+              translatedText: `${firstHalf.translatedText}\n\n${secondHalf.translatedText}`,
+              translatedTitle: firstHalf.translatedTitle,
+              usedModel: secondHalf.usedModel || firstHalf.usedModel
+            };
+          }
+        }
+
+        // Stage B: isolated single paragraph (or titleOnly) still blocked -> call /api/v2/translate/instant ONLY for this segment
+        const fallbackRes = await translateBlockedSegmentViaInstantFallback({
+          text: params.text,
+          title: params.title,
+          titleOnly: params.titleOnly,
+          signal: params.signal
+        });
+        if (fallbackRes.paragraphCount > 0) {
+          params.onSafetyFallbackParagraphs?.(fallbackRes.paragraphCount);
+        }
+        return {
+          translatedText: fallbackRes.translatedText,
+          translatedTitle: fallbackRes.translatedTitle,
+          usedModel: lastWorkingModel || 'auto'
+        };
+      }
+
+      // 7. Exhausted retries -> bubble up transparently
       throw err;
     }
   }
@@ -1504,6 +1765,14 @@ async function runTranslationRequest(req: QueuedTranslationRequest): Promise<voi
         !isAlreadyTurkishText(sourceTitle, true);
       let translatedTitle: string | null = titleNeedsTranslation ? null : sourceTitle;
       let sentTitleWithChunk = false;
+      let safetyFallbackParagraphCount = 0;
+
+      const reportSafetyFallback = (count: number) => {
+        safetyFallbackParagraphCount += count;
+        patchCurrentJob({
+          statusDetail: `Bölüm ${chapterIndex + 1}: ${safetyFallbackParagraphCount} paragraf güvenlik filtresi nedeniyle hızlı çeviriyle tamamlandı`
+        });
+      };
 
       for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
         if (signal.aborted) throw new UserAbortError();
@@ -1541,6 +1810,9 @@ async function runTranslationRequest(req: QueuedTranslationRequest): Promise<voi
           signal,
           allowSplitOnFailure: true,
           splitDepth: 0,
+          safetySplitDepth: 0,
+          chapterNumber: chapterIndex + 1,
+          onSafetyFallbackParagraphs: reportSafetyFallback,
           chunkDisplayLabel: chunkDisplay
         });
 
@@ -1572,6 +1844,8 @@ async function runTranslationRequest(req: QueuedTranslationRequest): Promise<voi
             preferredModel: req.model,
             signal,
             allowSplitOnFailure: false,
+            chapterNumber: chapterIndex + 1,
+            onSafetyFallbackParagraphs: reportSafetyFallback,
             chunkDisplayLabel: `Bölüm ${chapterIndex + 1}/${bookTotalCount} · Başlık çevriliyor...`
           });
           translatedTitle = titleRes.translatedTitle || titleRes.translatedText || sourceTitle;
@@ -1600,7 +1874,12 @@ async function runTranslationRequest(req: QueuedTranslationRequest): Promise<voi
         done: bookDoneCount,
         total: Math.max(freshProg.total, bookTotalCount),
         sessionDone: tIdx + 1,
-        currentChapterTitle: finalTitle
+        currentChapterTitle: finalTitle,
+        ...(safetyFallbackParagraphCount > 0
+          ? {
+              statusDetail: `Bölüm ${chapterIndex + 1}: ${safetyFallbackParagraphCount} paragraf güvenlik filtresi nedeniyle hızlı çeviriyle tamamlandı`
+            }
+          : {})
       });
       emitBookTranslated({ bookId: book.id, chapterIndex });
     }
