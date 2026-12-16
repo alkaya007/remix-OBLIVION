@@ -5,6 +5,7 @@ export type TranslationStyleV2 = 'litrpg' | 'xianxia' | 'dark_fantasy' | 'modern
 export type TranslationErrorCodeV2 =
   | 'INVALID_KEY'
   | 'RATE_LIMIT'
+  | 'MODEL_NOT_FOUND'
   | 'SAFETY_BLOCK'
   | 'TIMEOUT'
   | 'EMPTY_RESPONSE'
@@ -46,12 +47,12 @@ export const GEMINI_CHUNK_TIMEOUT_MS_V2 = 35_000;
 export const GEMINI_TEST_TIMEOUT_MS_V2 = 20_000;
 
 export const TRANSLATION_MODEL_CHAIN_V2 = [
+  'gemini-3.8-flash',
   'gemini-2.5-flash',
   'gemini-2.5-flash-lite',
-  'gemini-2.0-flash',
 ] as const;
 
-const ALLOWED_MODELS = new Set<string>(TRANSLATION_MODEL_CHAIN_V2);
+export const ALLOWED_MODELS = new Set<string>(TRANSLATION_MODEL_CHAIN_V2);
 
 const STYLE_INSTRUCTIONS_V2: Record<TranslationStyleV2, string> = {
   litrpg:
@@ -117,7 +118,7 @@ export function sanitizeTechnicalDetail(raw: string): string {
     .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 260);
+    .slice(0, 420);
 }
 
 function extractErrorMessage(err: unknown): string {
@@ -193,6 +194,14 @@ function isInvalidApiKeyError(err: unknown, status: number): boolean {
   return status === 403 && /api.?key|permission|denied|unauthorized/i.test(msg);
 }
 
+function isModelNotFoundError(err: unknown, status: number): boolean {
+  if (status === 404) return true;
+  const msg = extractErrorMessage(err);
+  return /model.*not found|models\/[^\s]+.*not found|not supported for generateContent|\bNOT_FOUND\b/i.test(
+    msg
+  );
+}
+
 function isModelUnavailableOrOverloaded(err: unknown, status: number): boolean {
   const msg = extractErrorMessage(err);
   if (status === 404 || status === 503) return true;
@@ -241,6 +250,15 @@ function classifyGeminiError(err: unknown, model: string): TranslationServiceErr
     });
   }
 
+  if (isModelNotFoundError(err, status)) {
+    return new TranslationServiceError({
+      code: 'MODEL_NOT_FOUND',
+      httpStatus: 404,
+      message: `Gemini modeli (${model}) bulunamadı veya kullanımdan kaldırıldı (404).`,
+      detail,
+    });
+  }
+
   if (isTimeoutError(err, status)) {
     return new TranslationServiceError({
       code: 'TIMEOUT',
@@ -264,6 +282,89 @@ function classifyGeminiError(err: unknown, model: string): TranslationServiceErr
     httpStatus: status >= 400 && status < 600 ? status : 502,
     message: 'Gemini çeviri servisiyle iletişim sırasında teknik bir hata oluştu.',
     detail,
+  });
+}
+
+interface ModelAttemptFailure {
+  model: string;
+  error: TranslationServiceError;
+}
+
+function formatModelAttemptSummary(attempts: ModelAttemptFailure[]): string {
+  return attempts
+    .map(({ model, error }) => {
+      if (error.code === 'MODEL_NOT_FOUND') {
+        return `${model}: MODEL_NOT_FOUND (404)`;
+      }
+      if (error.code === 'SERVER_ERROR' && error.httpStatus >= 400) {
+        return `${model}: SERVER_ERROR (${error.httpStatus})`;
+      }
+      return `${model}: ${error.code}`;
+    })
+    .join(', ');
+}
+
+function buildExhaustedChainError(
+  attempts: ModelAttemptFailure[],
+  fallbackMessage: string
+): TranslationServiceError {
+  if (attempts.length === 0) {
+    return new TranslationServiceError({
+      code: 'SERVER_ERROR',
+      httpStatus: 502,
+      message: fallbackMessage,
+      detail: 'Exhausted fallback model chain without result',
+    });
+  }
+  if (attempts.length === 1) {
+    return attempts[0].error;
+  }
+
+  const summary = formatModelAttemptSummary(attempts);
+
+  // If ANY model hit 429 RATE_LIMIT (even if fallback models returned 404/503),
+  // classify as RATE_LIMIT so the client triggers key rotation & quota countdown.
+  const rateLimitAttempts = attempts.filter((a) => a.error.code === 'RATE_LIMIT');
+  if (rateLimitAttempts.length > 0) {
+    const isDailyQuota = rateLimitAttempts.every((a) => Boolean(a.error.isDailyQuota));
+    const retryCandidates = rateLimitAttempts
+      .map((a) => a.error.retryAfterSec)
+      .filter((sec): sec is number => typeof sec === 'number' && Number.isFinite(sec) && sec > 0);
+    const retryAfterSec =
+      retryCandidates.length > 0 ? Math.min(...retryCandidates) : 20;
+
+    return new TranslationServiceError({
+      code: 'RATE_LIMIT',
+      httpStatus: 429,
+      message: isDailyQuota
+        ? 'Gemini API günlük kullanım kotası doldu.'
+        : `Gemini API hız limiti (429) aşıldı. ${retryAfterSec} sn sonra tekrar denenebilir.`,
+      detail: summary,
+      retryAfterSec,
+      isDailyQuota,
+    });
+  }
+
+  if (attempts.every((a) => a.error.code === 'MODEL_NOT_FOUND')) {
+    return new TranslationServiceError({
+      code: 'MODEL_NOT_FOUND',
+      httpStatus: 404,
+      message: 'Denenen hiçbir Gemini çeviri modeli erişilebilir değil (404).',
+      detail: summary,
+    });
+  }
+
+  const primaryFailure =
+    [...attempts].reverse().find((a) => a.error.code !== 'MODEL_NOT_FOUND')?.error ||
+    attempts[attempts.length - 1].error;
+
+  return new TranslationServiceError({
+    code: primaryFailure.code,
+    httpStatus: primaryFailure.httpStatus,
+    message: primaryFailure.message || fallbackMessage,
+    detail: summary,
+    retryAfterSec: primaryFailure.retryAfterSec,
+    isDailyQuota: primaryFailure.isDailyQuota,
   });
 }
 
@@ -486,7 +587,7 @@ export async function translateChunkV2(
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
 
-  let lastClassified: TranslationServiceError | null = null;
+  const attemptLogs: ModelAttemptFailure[] = [];
 
   for (let i = 0; i < models.length; i++) {
     const model = models[i];
@@ -547,7 +648,7 @@ export async function translateChunkV2(
       };
     } catch (err) {
       const classified = classifyGeminiError(err, model);
-      lastClassified = classified;
+      attemptLogs.push({ model, error: classified });
 
       // Never fall back on invalid key or safety block
       if (classified.code === 'INVALID_KEY' || classified.code === 'SAFETY_BLOCK') {
@@ -557,25 +658,24 @@ export async function translateChunkV2(
       const status = extractHttpStatus(err);
       const canFallback =
         i < models.length - 1 &&
-        (isModelUnavailableOrOverloaded(err, status) ||
-          (classified.code === 'RATE_LIMIT' && !classified.isDailyQuota));
+        (classified.code === 'MODEL_NOT_FOUND' ||
+          isModelUnavailableOrOverloaded(err, status) ||
+          classified.code === 'RATE_LIMIT');
 
       if (canFallback) {
         continue;
       }
 
-      throw classified;
+      throw buildExhaustedChainError(
+        attemptLogs,
+        'Çeviri isteği tüm modellerde başarısız oldu.'
+      );
     }
   }
 
-  throw (
-    lastClassified ||
-    new TranslationServiceError({
-      code: 'SERVER_ERROR',
-      httpStatus: 502,
-      message: 'Çeviri isteği tüm modellerde başarısız oldu.',
-      detail: 'Exhausted fallback model chain without result',
-    })
+  throw buildExhaustedChainError(
+    attemptLogs,
+    'Çeviri isteği tüm modellerde başarısız oldu.'
   );
 }
 
@@ -589,7 +689,7 @@ export async function testTranslationConnectionV2(options: {
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
 
-  let lastClassified: TranslationServiceError | null = null;
+  const attemptLogs: ModelAttemptFailure[] = [];
 
   for (let i = 0; i < models.length; i++) {
     const model = models[i];
@@ -613,7 +713,7 @@ export async function testTranslationConnectionV2(options: {
       };
     } catch (err) {
       const classified = classifyGeminiError(err, model);
-      lastClassified = classified;
+      attemptLogs.push({ model, error: classified });
 
       if (classified.code === 'INVALID_KEY') {
         throw classified;
@@ -622,24 +722,23 @@ export async function testTranslationConnectionV2(options: {
       const status = extractHttpStatus(err);
       const canFallback =
         i < models.length - 1 &&
-        (isModelUnavailableOrOverloaded(err, status) ||
-          (classified.code === 'RATE_LIMIT' && !classified.isDailyQuota));
+        (classified.code === 'MODEL_NOT_FOUND' ||
+          isModelUnavailableOrOverloaded(err, status) ||
+          classified.code === 'RATE_LIMIT');
 
       if (canFallback) {
         continue;
       }
 
-      throw classified;
+      throw buildExhaustedChainError(
+        attemptLogs,
+        'API bağlantı testi başarısız oldu.'
+      );
     }
   }
 
-  throw (
-    lastClassified ||
-    new TranslationServiceError({
-      code: 'SERVER_ERROR',
-      httpStatus: 502,
-      message: 'API bağlantı testi başarısız oldu.',
-      detail: 'No model succeeded during test call',
-    })
+  throw buildExhaustedChainError(
+    attemptLogs,
+    'API bağlantı testi başarısız oldu.'
   );
 }

@@ -641,7 +641,15 @@ async function postTranslateChunkRequest(params: {
           ? retryHeader
           : undefined;
       throw new ChunkRequestError({
-        code: data.code || (res.status === 429 ? 'RATE_LIMIT' : res.status === 401 || res.status === 403 ? 'INVALID_KEY' : 'SERVER_ERROR'),
+        code:
+          data.code ||
+          (res.status === 429
+            ? 'RATE_LIMIT'
+            : res.status === 404
+            ? 'MODEL_NOT_FOUND'
+            : res.status === 401 || res.status === 403
+            ? 'INVALID_KEY'
+            : 'SERVER_ERROR'),
         httpStatus: res.status,
         message: data.error || `Sunucu çeviri hatası döndürdü (HTTP ${res.status}).`,
         detail: data.detail || `HTTP ${res.status}`,
@@ -666,7 +674,7 @@ async function postTranslateChunkRequest(params: {
         typeof data.translatedTitle === 'string' && data.translatedTitle.trim()
           ? data.translatedTitle.trim()
           : null,
-      usedModel: typeof data.usedModel === 'string' ? data.usedModel : 'gemini-2.5-flash',
+      usedModel: typeof data.usedModel === 'string' ? data.usedModel : 'gemini-3.8-flash',
       latencyMs: typeof data.latencyMs === 'number' ? data.latencyMs : undefined
     };
   } catch (err) {
@@ -1628,7 +1636,7 @@ export async function testTranslationApiConnection(): Promise<ApiConnectionTestR
       if (chosenKey) markLocalKeyActive(chosenKey.id);
       return {
         ok: true,
-        model: data.model || 'gemini-2.5-flash',
+        model: data.model || 'gemini-3.8-flash',
         latencyMs: data.latencyMs,
         keyLabel
       };

@@ -19,6 +19,7 @@ import {
   stopServerScrapeJob
 } from './server/scrapeQueue.ts';
 import {
+  ALLOWED_MODELS,
   normalizeTranslationStyleV2,
   sanitizeGlossaryRulesV2,
   sanitizeTechnicalDetail,
@@ -1022,8 +1023,9 @@ async function startServer() {
         const title = typeof req.body?.title === 'string' ? req.body.title : undefined;
         const style = normalizeTranslationStyleV2(req.body?.style);
         const glossary = sanitizeGlossaryRulesV2(req.body?.glossary);
-        const model =
+        const rawModel =
           typeof req.body?.model === 'string' ? req.body.model.trim().slice(0, 80) : undefined;
+        const model = rawModel && ALLOWED_MODELS.has(rawModel) ? rawModel : undefined;
         const chapterContext =
           typeof req.body?.chapterContext === 'string'
             ? req.body.chapterContext.trim().slice(0, 500)
@@ -1092,8 +1094,9 @@ async function startServer() {
           return;
         }
 
-        const model =
+        const rawModel =
           typeof req.body?.model === 'string' ? req.body.model.trim().slice(0, 80) : undefined;
+        const model = rawModel && ALLOWED_MODELS.has(rawModel) ? rawModel : undefined;
 
         const result = await testTranslationConnectionV2({
           apiKey: resolved.apiKey,
