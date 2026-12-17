@@ -1224,6 +1224,7 @@ async function startServer() {
             ok: false,
             code: err.code,
             error: err.message,
+            ...(err.detail ? { detail: sanitizeTechnicalDetail(err.detail) } : {}),
           });
           return;
         }
@@ -1235,6 +1236,7 @@ async function startServer() {
           ok: false,
           code: 'INSTANT_TRANSLATE_ERROR',
           error: 'Anlık çeviri sırasında beklenmeyen bir hata oluştu.',
+          detail,
         });
       }
     }

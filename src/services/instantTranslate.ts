@@ -1,35 +1,69 @@
+import type { ChapterContent, ChapterMeta } from '../types';
 import { apiFetch } from '../utils/apiAuth';
 import { sanitizeChapterHtml } from '../utils/htmlSanitizer';
+import * as FenrirDB from './db';
 
-export type InstantTranslateProvider = 'google-translate' | 'fallback';
+export type InstantTranslateProvider =
+  | 'google-post'
+  | 'google-mobile'
+  | 'mymemory'
+  | 'permanent';
 
 export interface InstantChapterTranslation {
-  chapterId: string;
-  translatedTitle: string | null;
+  bookId: string;
+  chapterIndex: number;
+  translatedTitle: string;
   translatedParagraphs: string[];
   translatedHtml: string;
   provider: InstantTranslateProvider;
   fromCache: boolean;
+  fromOriginal: boolean;
+  isPermanent: boolean;
 }
 
-interface StoredCacheEntry {
-  chapterId: string;
-  translatedTitle: string | null;
+export interface GetInstantTranslationOptions {
+  forceFromOriginal?: boolean;
+  signal?: AbortSignal;
+  targetLang?: string;
+}
+
+interface CacheEntry {
+  bookId: string;
+  chapterIndex: number;
+  translatedTitle: string;
   translatedParagraphs: string[];
-  provider: InstantTranslateProvider;
+  translatedHtml: string;
+  provider: Exclude<InstantTranslateProvider, 'permanent'>;
+  fromOriginal: boolean;
   cachedAt: number;
 }
 
+type ChapterStructureToken =
+  | { kind: 'text'; text: string; textIndex: number; tagName: string }
+  | { kind: 'img'; imgHtml: string };
+
 const INSTANT_TRANSLATE_ENABLED_KEY = 'oblivion_instant_translate_enabled';
-const INSTANT_TRANSLATE_CACHE_KEY = 'oblivion_instant_translate_cache_v1';
-const MAX_CACHED_CHAPTERS = 30;
-const CLIENT_INSTANT_TIMEOUT_MS = 30_000;
+const MAX_CACHED_CHAPTERS = 40;
+const CLIENT_REQUEST_TIMEOUT_MS = 45_000;
 
-const memoryCache = new Map<string, StoredCacheEntry>();
+const memoryCache = new Map<string, CacheEntry>();
 const inFlightRequests = new Map<string, Promise<InstantChapterTranslation>>();
-let sessionHydrated = false;
+const forcedOriginalChapters = new Set<string>();
 
-export function getInstantTranslateEnabled(): boolean {
+const enabledListeners = new Set<(enabled: boolean) => void>();
+const forcedOriginalListeners = new Set<
+  (event: { bookId: string; chapterIndex: number; active: boolean }) => void
+>();
+
+function makeCacheKey(bookId: string, chapterIndex: number, forceFromOriginal: boolean): string {
+  return `${bookId}:${chapterIndex}:${forceFromOriginal ? 'orig' : 'cur'}`;
+}
+
+function makeForcedKey(bookId: string, chapterIndex: number): string {
+  return `${bookId}:${chapterIndex}`;
+}
+
+export function isInstantTranslateEnabled(): boolean {
   if (typeof window === 'undefined') return false;
   try {
     return window.localStorage.getItem(INSTANT_TRANSLATE_ENABLED_KEY) === 'true';
@@ -38,67 +72,93 @@ export function getInstantTranslateEnabled(): boolean {
   }
 }
 
-export function setInstantTranslateEnabled(enabled: boolean): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(INSTANT_TRANSLATE_ENABLED_KEY, enabled ? 'true' : 'false');
-  } catch {
-    // Ignore storage write errors
-  }
+export function getInstantTranslateEnabled(): boolean {
+  return isInstantTranslateEnabled();
 }
 
-function hydrateSessionCache(): void {
-  if (sessionHydrated || typeof window === 'undefined') return;
-  sessionHydrated = true;
-  try {
-    const raw = window.sessionStorage.getItem(INSTANT_TRANSLATE_CACHE_KEY);
-    if (!raw) return;
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return;
-    for (const item of parsed.slice(-MAX_CACHED_CHAPTERS)) {
-      if (
-        item &&
-        typeof item === 'object' &&
-        typeof item.chapterId === 'string' &&
-        Array.isArray(item.translatedParagraphs)
-      ) {
-        const entry: StoredCacheEntry = {
-          chapterId: item.chapterId,
-          translatedTitle: typeof item.translatedTitle === 'string' ? item.translatedTitle : null,
-          translatedParagraphs: item.translatedParagraphs.filter(
-            (p: unknown): p is string => typeof p === 'string'
-          ),
-          provider: item.provider === 'fallback' ? 'fallback' : 'google-translate',
-          cachedAt: typeof item.cachedAt === 'number' ? item.cachedAt : Date.now(),
-        };
-        memoryCache.set(entry.chapterId, entry);
+export function setInstantTranslateEnabled(enabled: boolean): void {
+  const next = Boolean(enabled);
+  const prev = isInstantTranslateEnabled();
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(INSTANT_TRANSLATE_ENABLED_KEY, next ? 'true' : 'false');
+    } catch {
+      // Ignore storage write errors
+    }
+  }
+  if (prev !== next) {
+    for (const listener of enabledListeners) {
+      try {
+        listener(next);
+      } catch {
+        // Isolate listener failures
       }
     }
-  } catch {
-    // Ignore corrupt sessionStorage
   }
 }
 
-function persistSessionCache(): void {
-  if (typeof window === 'undefined') return;
-  const entries = Array.from(memoryCache.values()).slice(-MAX_CACHED_CHAPTERS);
-  try {
-    window.sessionStorage.setItem(INSTANT_TRANSLATE_CACHE_KEY, JSON.stringify(entries));
-  } catch {
-    // Trim aggressively if sessionStorage quota is tight
-    try {
-      window.sessionStorage.setItem(
-        INSTANT_TRANSLATE_CACHE_KEY,
-        JSON.stringify(entries.slice(-10))
-      );
-    } catch {
-      // Memory cache still works seamlessly
+export function subscribeInstantTranslate(listener: (enabled: boolean) => void): () => void {
+  enabledListeners.add(listener);
+  return () => {
+    enabledListeners.delete(listener);
+  };
+}
+
+export function isChapterForcedOriginalMode(bookId: string, chapterIndex: number): boolean {
+  if (!bookId || !Number.isFinite(chapterIndex)) return false;
+  return forcedOriginalChapters.has(makeForcedKey(bookId, chapterIndex));
+}
+
+export function setChapterForcedOriginalMode(
+  bookId: string,
+  chapterIndex: number,
+  active: boolean
+): void {
+  if (!bookId || !Number.isFinite(chapterIndex)) return;
+  const key = makeForcedKey(bookId, chapterIndex);
+  const next = Boolean(active);
+  const prev = forcedOriginalChapters.has(key);
+  if (next) {
+    forcedOriginalChapters.add(key);
+  } else {
+    forcedOriginalChapters.delete(key);
+  }
+  if (prev !== next) {
+    for (const listener of forcedOriginalListeners) {
+      try {
+        listener({ bookId, chapterIndex, active: next });
+      } catch {
+        // Isolate listener failures
+      }
     }
   }
 }
 
-function readCacheEntry(cacheKey: string): StoredCacheEntry | null {
-  hydrateSessionCache();
+export function subscribeForcedOriginalMode(
+  listener: (event: { bookId: string; chapterIndex: number; active: boolean }) => void
+): () => void {
+  forcedOriginalListeners.add(listener);
+  return () => {
+    forcedOriginalListeners.delete(listener);
+  };
+}
+
+export function isChapterPermanentlyTranslated(
+  chapter:
+    | Pick<ChapterContent, 'isTranslated' | 'status' | 'translationStatus'>
+    | Pick<ChapterMeta, 'isTranslated' | 'status' | 'translationStatus'>
+    | null
+    | undefined
+): boolean {
+  if (!chapter) return false;
+  return Boolean(
+    chapter.isTranslated ||
+      chapter.status === 'translated' ||
+      chapter.translationStatus === 'translated'
+  );
+}
+
+function readCacheEntry(cacheKey: string): CacheEntry | null {
   const found = memoryCache.get(cacheKey);
   if (!found) return null;
   // Refresh LRU recency
@@ -107,16 +167,44 @@ function readCacheEntry(cacheKey: string): StoredCacheEntry | null {
   return found;
 }
 
-function writeCacheEntry(entry: StoredCacheEntry): void {
-  hydrateSessionCache();
-  memoryCache.delete(entry.chapterId);
-  memoryCache.set(entry.chapterId, entry);
+function writeCacheEntry(cacheKey: string, entry: CacheEntry): void {
+  memoryCache.delete(cacheKey);
+  memoryCache.set(cacheKey, entry);
   while (memoryCache.size > MAX_CACHED_CHAPTERS) {
     const oldestKey = memoryCache.keys().next().value;
     if (oldestKey === undefined) break;
     memoryCache.delete(oldestKey);
   }
-  persistSessionCache();
+}
+
+export function getCachedInstantTranslationForChapter(
+  bookId: string,
+  chapterIndex: number,
+  forceFromOriginal = false
+): InstantChapterTranslation | null {
+  const key = makeCacheKey(bookId, chapterIndex, forceFromOriginal);
+  const entry = readCacheEntry(key);
+  if (!entry) return null;
+  return {
+    bookId: entry.bookId,
+    chapterIndex: entry.chapterIndex,
+    translatedTitle: entry.translatedTitle,
+    translatedParagraphs: entry.translatedParagraphs,
+    translatedHtml: entry.translatedHtml,
+    provider: entry.provider,
+    fromCache: true,
+    fromOriginal: entry.fromOriginal,
+    isPermanent: false
+  };
+}
+
+export function clearInstantTranslationCacheForChapter(
+  bookId: string,
+  chapterIndex: number
+): void {
+  if (!bookId || !Number.isFinite(chapterIndex)) return;
+  memoryCache.delete(makeCacheKey(bookId, chapterIndex, false));
+  memoryCache.delete(makeCacheKey(bookId, chapterIndex, true));
 }
 
 function escapeHtml(raw: string): string {
@@ -128,33 +216,21 @@ function escapeHtml(raw: string): string {
     .replace(/'/g, '&#39;');
 }
 
-type ChapterStructureToken =
-  | { kind: 'text'; text: string; textIndex: number; tagName: string }
-  | { kind: 'img'; imgHtml: string };
-
 function extractChapterStructure(contentHtmlOrText: string): {
   tokens: ChapterStructureToken[];
   paragraphs: string[];
-  allowedBlobUrls: Set<string>;
 } {
   const raw = typeof contentHtmlOrText === 'string' ? contentHtmlOrText.trim() : '';
-  const allowedBlobUrls = new Set<string>();
   const tokens: ChapterStructureToken[] = [];
   const paragraphs: string[] = [];
 
   if (!raw) {
-    return { tokens, paragraphs, allowedBlobUrls };
-  }
-
-  const blobMatches = raw.match(/blob:https?:\/\/[^\s"'<>]+/gi);
-  if (blobMatches) {
-    blobMatches.forEach((url) => allowedBlobUrls.add(url));
+    return { tokens, paragraphs };
   }
 
   const sanitized = sanitizeChapterHtml(raw, {
     allowInternalImageRefs: true,
-    allowLocalBlobUrls: true,
-    allowedBlobUrls,
+    allowLocalBlobUrls: false
   });
 
   if (typeof DOMParser !== 'undefined' && /<[a-z][\s\S]*>/i.test(sanitized)) {
@@ -165,9 +241,7 @@ function extractChapterStructure(contentHtmlOrText: string): {
         const candidates = Array.from(
           container.querySelectorAll<HTMLElement>('p, h1, h2, h3, h4, li, blockquote, img')
         ).filter((node) => {
-          if (node.tagName === 'IMG') {
-            return true;
-          }
+          if (node.tagName === 'IMG') return true;
           if (node.parentElement?.closest('blockquote, li') && node.tagName === 'P') {
             return false;
           }
@@ -190,11 +264,11 @@ function extractChapterStructure(contentHtmlOrText: string): {
         }
 
         if (paragraphs.length > 0 || tokens.length > 0) {
-          return { tokens, paragraphs, allowedBlobUrls };
+          return { tokens, paragraphs };
         }
       }
     } catch {
-      // Fallback to plain text splitting below
+      // Fall back to plain-text splitting below
     }
   }
 
@@ -212,13 +286,12 @@ function extractChapterStructure(contentHtmlOrText: string): {
     tokens.push({ kind: 'text', text: line, textIndex, tagName: 'p' });
   }
 
-  return { tokens, paragraphs, allowedBlobUrls };
+  return { tokens, paragraphs };
 }
 
 function buildSafeTranslatedHtml(
   tokens: ChapterStructureToken[],
-  translatedParagraphs: string[],
-  allowedBlobUrls: Set<string>
+  translatedParagraphs: string[]
 ): string {
   const parts: string[] = [];
 
@@ -234,132 +307,150 @@ function buildSafeTranslatedHtml(
   }
 
   return sanitizeChapterHtml(parts.join('\n'), {
-    allowInternalImageRefs: false,
-    allowLocalBlobUrls: true,
-    allowedBlobUrls,
+    allowInternalImageRefs: true,
+    allowLocalBlobUrls: false
   });
 }
 
-function computeContentFingerprint(title: string, content: string): string {
-  const sample = `${title.length}:${content.length}:${content.slice(0, 64)}:${content.slice(-64)}`;
-  let hash = 5381;
-  for (let i = 0; i < sample.length; i++) {
-    hash = ((hash << 5) + hash + sample.charCodeAt(i)) | 0;
+function normalizeProvider(raw: unknown): Exclude<InstantTranslateProvider, 'permanent'> {
+  if (raw === 'google-mobile') return 'google-mobile';
+  if (raw === 'mymemory') return 'mymemory';
+  return 'google-post';
+}
+
+function raceWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
   }
-  return (hash >>> 0).toString(36);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
 }
 
-export function buildInstantTranslationCacheKey(
-  chapterId: string,
-  title: string,
-  contentHtmlOrText: string
-): string {
-  return `${chapterId}#${computeContentFingerprint(title || '', contentHtmlOrText || '')}`;
-}
-
-export function getCachedInstantTranslation(
-  chapterId: string,
-  title: string,
-  contentHtmlOrText: string
-): InstantChapterTranslation | null {
-  const cacheKey = buildInstantTranslationCacheKey(chapterId, title, contentHtmlOrText);
-  const entry = readCacheEntry(cacheKey);
-  if (!entry) return null;
-
-  const { tokens, allowedBlobUrls } = extractChapterStructure(contentHtmlOrText);
-  const translatedHtml = buildSafeTranslatedHtml(
-    tokens,
-    entry.translatedParagraphs,
-    allowedBlobUrls
-  );
-
-  return {
-    chapterId,
-    translatedTitle: entry.translatedTitle,
-    translatedParagraphs: entry.translatedParagraphs,
-    translatedHtml,
-    provider: entry.provider,
-    fromCache: true,
-  };
-}
-
-export async function instantTranslateChapter(
-  chapterId: string,
-  title: string,
-  contentHtmlOrText: string,
-  options?: { signal?: AbortSignal; targetLang?: string }
+export async function getInstantTranslationForChapter(
+  bookId: string,
+  chapter: ChapterContent,
+  options?: GetInstantTranslationOptions
 ): Promise<InstantChapterTranslation> {
-  const cacheKey = buildInstantTranslationCacheKey(chapterId, title, contentHtmlOrText);
-  const cached = getCachedInstantTranslation(chapterId, title, contentHtmlOrText);
+  const forceFromOriginal = Boolean(options?.forceFromOriginal);
+  const chapterIndex = chapter.index;
+  const isPerm = isChapterPermanentlyTranslated(chapter);
+
+  // Normal mode on permanently AI-translated chapters: return existing Turkish text directly, zero network calls
+  if (!forceFromOriginal && isPerm) {
+    const { paragraphs } = extractChapterStructure(chapter.content || '');
+    const safeHtml = sanitizeChapterHtml(chapter.content || '', {
+      allowInternalImageRefs: true,
+      allowLocalBlobUrls: false
+    });
+    return {
+      bookId,
+      chapterIndex,
+      translatedTitle: (chapter.title || '').trim(),
+      translatedParagraphs: paragraphs,
+      translatedHtml: safeHtml,
+      provider: 'permanent',
+      fromCache: true,
+      fromOriginal: false,
+      isPermanent: true
+    };
+  }
+
+  const cacheKey = makeCacheKey(bookId, chapterIndex, forceFromOriginal);
+  const cached = getCachedInstantTranslationForChapter(bookId, chapterIndex, forceFromOriginal);
   if (cached) {
     return cached;
+  }
+
+  // Deduplicate concurrent requests across ReaderScreen, GlobalTts, and Prefetch
+  const existing = inFlightRequests.get(cacheKey);
+  if (existing) {
+    return raceWithAbortSignal(existing, options?.signal);
   }
 
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     throw new Error('Anlık çeviri için internet bağlantısı gerekir.');
   }
 
-  const existing = inFlightRequests.get(cacheKey);
-  if (existing) {
-    return existing;
-  }
+  const sharedPromise = (async (): Promise<InstantChapterTranslation> => {
+    let sourceTitle = (chapter.title || '').trim();
+    let sourceContent = chapter.content || '';
 
-  const runPromise = (async (): Promise<InstantChapterTranslation> => {
-    const { tokens, paragraphs, allowedBlobUrls } = extractChapterStructure(contentHtmlOrText);
-    const cleanTitle = (title || '').trim();
+    if (forceFromOriginal) {
+      // Strictly read-only DB access — NEVER modifies IndexedDB isTranslated or chapter content
+      const origRecord = await FenrirDB.getChapterOriginal(bookId, chapterIndex);
+      if (!origRecord || !origRecord.originalContent?.trim()) {
+        throw new Error('Bu bölüm için kayıtlı orijinal metin bulunamadı.');
+      }
+      sourceTitle = (origRecord.originalTitle || chapter.title || '').trim();
+      sourceContent = origRecord.originalContent;
+    }
 
-    if (paragraphs.length === 0 && !cleanTitle) {
+    const { tokens, paragraphs } = extractChapterStructure(sourceContent);
+
+    if (paragraphs.length === 0 && !sourceTitle) {
       return {
-        chapterId,
-        translatedTitle: cleanTitle || null,
+        bookId,
+        chapterIndex,
+        translatedTitle: sourceTitle,
         translatedParagraphs: [],
-        translatedHtml: sanitizeChapterHtml(contentHtmlOrText, {
-          allowInternalImageRefs: false,
-          allowLocalBlobUrls: true,
-          allowedBlobUrls,
+        translatedHtml: sanitizeChapterHtml(sourceContent, {
+          allowInternalImageRefs: true,
+          allowLocalBlobUrls: false
         }),
-        provider: 'google-translate',
+        provider: 'google-post',
         fromCache: false,
+        fromOriginal: forceFromOriginal,
+        isPermanent: false
       };
     }
 
     const controller = new AbortController();
-    const onExternalAbort = () => controller.abort();
-    if (options?.signal) {
-      if (options.signal.aborted) {
-        controller.abort();
-      } else {
-        options.signal.addEventListener('abort', onExternalAbort, { once: true });
-      }
-    }
-    const timer = window.setTimeout(() => controller.abort(), CLIENT_INSTANT_TIMEOUT_MS);
+    const timeoutId =
+      typeof window !== 'undefined'
+        ? window.setTimeout(() => controller.abort(), CLIENT_REQUEST_TIMEOUT_MS)
+        : null;
 
     try {
       const res = await apiFetch('/api/v2/translate/instant', {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({
-          ...(cleanTitle ? { title: cleanTitle } : {}),
+          ...(sourceTitle ? { title: sourceTitle } : {}),
           paragraphs,
-          targetLang: options?.targetLang || 'tr',
+          targetLang: options?.targetLang || 'tr'
         }),
-        signal: controller.signal,
+        signal: controller.signal
       });
 
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         translatedTitle?: string | null;
         translatedParagraphs?: unknown;
-        provider?: InstantTranslateProvider;
+        provider?: unknown;
         error?: string;
+        detail?: string;
       };
 
       if (!res.ok || !data.ok || !Array.isArray(data.translatedParagraphs)) {
-        throw new Error(
-          data.error || `Anlık çeviri alınamadı (HTTP ${res.status}).`
-        );
+        const message = data.error || `Anlık çeviri alınamadı (HTTP ${res.status}).`;
+        throw new Error(message);
       }
 
       const translatedParagraphs = paragraphs.map((orig, idx) => {
@@ -370,37 +461,34 @@ export async function instantTranslateChapter(
       const translatedTitle =
         typeof data.translatedTitle === 'string' && data.translatedTitle.trim()
           ? data.translatedTitle.trim()
-          : cleanTitle || null;
+          : sourceTitle;
 
-      const provider: InstantTranslateProvider =
-        data.provider === 'fallback' ? 'fallback' : 'google-translate';
+      const provider = normalizeProvider(data.provider);
+      const translatedHtml = buildSafeTranslatedHtml(tokens, translatedParagraphs);
 
-      writeCacheEntry({
-        chapterId: cacheKey,
+      writeCacheEntry(cacheKey, {
+        bookId,
+        chapterIndex,
         translatedTitle,
         translatedParagraphs,
+        translatedHtml,
         provider,
-        cachedAt: Date.now(),
+        fromOriginal: forceFromOriginal,
+        cachedAt: Date.now()
       });
 
-      const translatedHtml = buildSafeTranslatedHtml(
-        tokens,
-        translatedParagraphs,
-        allowedBlobUrls
-      );
-
       return {
-        chapterId,
+        bookId,
+        chapterIndex,
         translatedTitle,
         translatedParagraphs,
         translatedHtml,
         provider,
         fromCache: false,
+        fromOriginal: forceFromOriginal,
+        isPermanent: false
       };
     } catch (err) {
-      if (options?.signal?.aborted) {
-        throw new DOMException('Aborted', 'AbortError');
-      }
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         throw new Error('Anlık çeviri için internet bağlantısı gerekir.');
       }
@@ -409,34 +497,45 @@ export async function instantTranslateChapter(
       }
       throw err instanceof Error ? err : new Error('Anlık çeviri yapılamadı.');
     } finally {
-      window.clearTimeout(timer);
-      options?.signal?.removeEventListener('abort', onExternalAbort);
+      if (timeoutId !== null && typeof window !== 'undefined') {
+        window.clearTimeout(timeoutId);
+      }
     }
   })();
 
-  inFlightRequests.set(cacheKey, runPromise);
-  try {
-    return await runPromise;
-  } finally {
-    if (inFlightRequests.get(cacheKey) === runPromise) {
-      inFlightRequests.delete(cacheKey);
-    }
-  }
+  inFlightRequests.set(cacheKey, sharedPromise);
+  sharedPromise
+    .finally(() => {
+      if (inFlightRequests.get(cacheKey) === sharedPromise) {
+        inFlightRequests.delete(cacheKey);
+      }
+    })
+    .catch(() => {
+      // Prevent unhandled rejection when caller aborts before shared promise settles
+    });
+
+  return raceWithAbortSignal(sharedPromise, options?.signal);
 }
 
-export function clearInstantTranslationCacheForChapter(chapterId: string): void {
-  if (!chapterId) return;
-  hydrateSessionCache();
-  const exactPrefix = `${chapterId}#`;
-  const origPrefix = `${chapterId}_orig#`;
-  let removed = false;
-  for (const key of Array.from(memoryCache.keys())) {
-    if (key.startsWith(exactPrefix) || key.startsWith(origPrefix)) {
-      memoryCache.delete(key);
-      removed = true;
-    }
+export async function prefetchInstantTranslation(
+  bookId: string,
+  nextChapter: ChapterContent | null | undefined
+): Promise<void> {
+  if (!bookId || !nextChapter) return;
+  if (!isInstantTranslateEnabled()) return;
+  if (isChapterPermanentlyTranslated(nextChapter)) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+
+  const cacheKey = makeCacheKey(bookId, nextChapter.index, false);
+  if (memoryCache.has(cacheKey) || inFlightRequests.has(cacheKey)) {
+    return;
   }
-  if (removed) {
-    persistSessionCache();
+
+  try {
+    await getInstantTranslationForChapter(bookId, nextChapter, {
+      forceFromOriginal: false
+    });
+  } catch {
+    // Best-effort silent background prefetch
   }
 }

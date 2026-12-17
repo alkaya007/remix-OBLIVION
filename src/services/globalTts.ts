@@ -1,7 +1,17 @@
 import type { SleepTimerMode } from '../components/TtsPlayerSheet';
-import type { Book, ChapterMeta, PitchProfileId, TtsStatus } from '../types';
+import type { Book, ChapterContent, ChapterMeta, PitchProfileId, TtsStatus } from '../types';
 import { extractParagraphsFromChapterHtml } from '../utils/chapterParagraphs';
 import * as FenrirDB from './db';
+import {
+  getCachedInstantTranslationForChapter,
+  getInstantTranslationForChapter,
+  isChapterForcedOriginalMode,
+  isChapterPermanentlyTranslated,
+  isInstantTranslateEnabled,
+  prefetchInstantTranslation,
+  subscribeForcedOriginalMode,
+  subscribeInstantTranslate
+} from './instantTranslate';
 import { FenrirMediaSession } from './mediaSession';
 import {
   closeNotificationPanel,
@@ -38,6 +48,7 @@ export interface TtsSession {
   currentSentenceIndex: number;
   currentParagraphIndex: number;
   status: TtsStatus;
+  translationMode?: 'default' | 'instant' | 'forced-original';
 }
 
 export interface GlobalTtsSnapshot {
@@ -76,6 +87,7 @@ export interface StartTtsChapterParams {
   coverSrc?: string | null;
   expandPlayer?: boolean;
   autoPlay?: boolean;
+  translationMode?: 'default' | 'instant' | 'forced-original';
 }
 
 export interface GlobalTtsUiHooks {
@@ -182,6 +194,7 @@ class GlobalTtsController {
   private lastPlayCommandAt = 0;
   private lastIdbSaveAt = 0;
   private lastNotificationSyncAt = 0;
+  private prefetchedInstantKey: string | null = null;
   private cachedSnapshot: GlobalTtsSnapshot;
 
   constructor() {
@@ -293,6 +306,9 @@ class GlobalTtsController {
             totalChapters: this.session.totalChapters
           }).catch(() => {});
         }
+
+        // Pre-warm next untranslated chapter via Instant Translation once playback reaches last 25% (even with screen off)
+        this.maybePrefetchNextInstantChapter(this.session, sentenceIdx);
 
         // Skip React UI re-renders while the screen is off to save background CPU
         if (!isHidden) {
@@ -447,6 +463,20 @@ class GlobalTtsController {
           return;
         }
         this.stop();
+      }
+    });
+
+    subscribeInstantTranslate(() => {
+      void this.refreshActiveChapterLanguage(false);
+    });
+
+    subscribeForcedOriginalMode((event) => {
+      if (
+        this.session &&
+        this.session.bookId === event.bookId &&
+        this.session.chapterMetaIndex === event.chapterIndex
+      ) {
+        void this.refreshActiveChapterLanguage(false);
       }
     });
 
@@ -622,6 +652,193 @@ class GlobalTtsController {
     return undefined;
   }
 
+  private getDesiredTranslationMode(
+    bookId: string,
+    chapterMetaOrData: Pick<ChapterMeta, 'index' | 'isTranslated' | 'status' | 'translationStatus'>
+  ): 'default' | 'instant' | 'forced-original' {
+    if (isChapterForcedOriginalMode(bookId, chapterMetaOrData.index)) {
+      return 'forced-original';
+    }
+    if (isInstantTranslateEnabled() && !isChapterPermanentlyTranslated(chapterMetaOrData)) {
+      return 'instant';
+    }
+    return 'default';
+  }
+
+  private async resolveChapterForTts(
+    bookId: string,
+    chapterData: ChapterContent,
+    fallbackTitle: string
+  ): Promise<{
+    title: string;
+    paragraphs: string[];
+    translationMode: 'default' | 'instant' | 'forced-original';
+  }> {
+    const mode = this.getDesiredTranslationMode(bookId, chapterData);
+    if (mode === 'default') {
+      return {
+        title: chapterData.title || fallbackTitle,
+        paragraphs: extractParagraphsFromChapterHtml(chapterData.content),
+        translationMode: 'default'
+      };
+    }
+
+    const forceFromOriginal = mode === 'forced-original';
+    const instant = await getInstantTranslationForChapter(bookId, chapterData, {
+      forceFromOriginal
+    });
+    const paragraphs =
+      instant.translatedParagraphs.length > 0
+        ? instant.translatedParagraphs
+        : extractParagraphsFromChapterHtml(instant.translatedHtml || chapterData.content);
+
+    return {
+      title: instant.translatedTitle || chapterData.title || fallbackTitle,
+      paragraphs,
+      translationMode: mode
+    };
+  }
+
+  private maybePrefetchNextInstantChapter(activeSession: TtsSession, sentenceIdx: number): void {
+    if (!isInstantTranslateEnabled()) return;
+    const totalSentences = activeSession.sentences.length;
+    if (totalSentences <= 0) return;
+
+    const ratio = totalSentences > 1 ? sentenceIdx / (totalSentences - 1) : 1;
+    if (ratio < 0.75) return;
+
+    const nextIdx = activeSession.chapterIndex + 1;
+    const nextMeta = activeSession.chaptersList[nextIdx];
+    if (!nextMeta || isChapterPermanentlyTranslated(nextMeta)) return;
+
+    const key = `${activeSession.bookId}:${nextMeta.index}`;
+    if (this.prefetchedInstantKey === key) return;
+    this.prefetchedInstantKey = key;
+
+    void this.readChapterWithRetry(activeSession.bookId, nextMeta.index)
+      .then((nextChapter) => {
+        if (!nextChapter) return;
+        return prefetchInstantTranslation(activeSession.bookId, nextChapter);
+      })
+      .catch(() => {
+        // Best-effort silent prefetch
+      });
+  }
+
+  private async refreshActiveChapterLanguage(forceStartPlay: boolean): Promise<void> {
+    if (!this.session || this.wakeCheckActive) return;
+
+    const active = this.session;
+    const targetBookId = active.bookId;
+    const targetChapterIdx = active.chapterIndex;
+    const targetMetaIdx = active.chapterMetaIndex;
+    const savedParagraphIdx = active.currentParagraphIndex;
+    const wasPlaying = forceStartPlay || active.status === 'playing';
+    const fallbackTitle =
+      active.chaptersList[targetChapterIdx]?.title ||
+      active.chapterTitle ||
+      `Bölüm ${targetChapterIdx + 1}`;
+
+    const loadToken = ++this.chapterLoadCounter;
+    const epoch = ++this.playbackEpoch;
+
+    if (wasPlaying) {
+      this.lastPlayCommandAt = Date.now();
+      FenrirTTS.keepAliveBridgeForTransition();
+    }
+
+    const chapterData = await this.readChapterWithRetry(targetBookId, targetMetaIdx);
+    if (
+      loadToken !== this.chapterLoadCounter ||
+      epoch !== this.playbackEpoch ||
+      !this.session ||
+      this.session.bookId !== targetBookId ||
+      this.session.chapterIndex !== targetChapterIdx
+    ) {
+      return;
+    }
+    if (!chapterData) return;
+
+    const desiredMode = this.getDesiredTranslationMode(targetBookId, chapterData);
+    if (!forceStartPlay && this.session.translationMode === desiredMode) {
+      return;
+    }
+
+    let resolved: {
+      title: string;
+      paragraphs: string[];
+      translationMode: 'default' | 'instant' | 'forced-original';
+    };
+    try {
+      resolved = await this.resolveChapterForTts(targetBookId, chapterData, fallbackTitle);
+    } catch (err) {
+      if (
+        loadToken !== this.chapterLoadCounter ||
+        epoch !== this.playbackEpoch ||
+        !this.session ||
+        this.session.bookId !== targetBookId
+      ) {
+        return;
+      }
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Anlık çeviri alınamadı, sesli okuma duraklatıldı.';
+      this.uiHooks.onShowToast?.(msg, true);
+      if (wasPlaying) {
+        FenrirTTS.pause();
+        this.session = { ...this.session, status: 'paused' };
+        this.emit();
+      }
+      return;
+    }
+
+    if (
+      loadToken !== this.chapterLoadCounter ||
+      epoch !== this.playbackEpoch ||
+      !this.session ||
+      this.session.bookId !== targetBookId ||
+      this.session.chapterIndex !== targetChapterIdx
+    ) {
+      return;
+    }
+
+    const clampedParagraphIdx = Math.min(
+      Math.max(0, savedParagraphIdx),
+      Math.max(0, resolved.paragraphs.length - 1)
+    );
+
+    FenrirTTS.setActiveBookId(targetBookId);
+    const builtSentences = FenrirTTS.setChapterParagraphs(
+      resolved.paragraphs,
+      null,
+      clampedParagraphIdx
+    );
+    const nextSentenceIdx = FenrirTTS.getCurrentSentenceIndex();
+    const nextParagraphIdx = builtSentences[nextSentenceIdx]?.paragraphIndex ?? clampedParagraphIdx;
+
+    this.session = {
+      ...this.session,
+      chapterTitle: resolved.title,
+      sentences: builtSentences,
+      currentSentenceIndex: nextSentenceIdx,
+      currentParagraphIndex: nextParagraphIdx,
+      translationMode: resolved.translationMode,
+      status: wasPlaying ? 'playing' : this.session.status
+    };
+
+    this.updateMediaSessionMetadata(this.session);
+
+    if (wasPlaying) {
+      FenrirTTS.playFromSentence(nextSentenceIdx);
+      if (this.session) {
+        this.session = { ...this.session, status: FenrirTTS.getStatus() };
+      }
+    }
+
+    this.emit();
+  }
+
   async openOrStartBookChapter(params: StartTtsChapterParams): Promise<void> {
     this.ensureInitialized();
     const shouldAutoPlay = params.autoPlay !== false;
@@ -633,6 +850,7 @@ class GlobalTtsController {
 
     const loadToken = ++this.chapterLoadCounter;
     this.clearWakeCheckState();
+    this.prefetchedInstantKey = null;
 
     const chaptersList =
       params.chaptersList && params.chaptersList.length > 0
@@ -648,10 +866,32 @@ class GlobalTtsController {
 
     const safeIdx = Math.max(0, Math.min(chaptersList.length - 1, params.chapterIndex));
     const chapterMeta = chaptersList[safeIdx];
+    const desiredMode = this.getDesiredTranslationMode(params.book.id, chapterMeta);
     let paragraphs = params.paragraphs;
     let resolvedChapterTitle = params.chapterTitle || chapterMeta.title || `Bölüm ${safeIdx + 1}`;
+    let resolvedTranslationMode: 'default' | 'instant' | 'forced-original' =
+      params.translationMode ?? 'default';
 
-    if (!paragraphs || paragraphs.length === 0) {
+    // If caller didn't supply already-translated paragraphs matching desiredMode, resolve via DB + Instant Translate
+    const callerMatchesDesired =
+      Boolean(paragraphs && paragraphs.length > 0) &&
+      (params.translationMode !== undefined
+        ? params.translationMode === desiredMode
+        : desiredMode === 'default');
+
+    if (!callerMatchesDesired) {
+      if (
+        shouldAutoPlay &&
+        desiredMode !== 'default' &&
+        !getCachedInstantTranslationForChapter(
+          params.book.id,
+          chapterMeta.index,
+          desiredMode === 'forced-original'
+        )
+      ) {
+        FenrirTTS.keepAliveBridgeForTransition();
+      }
+
       const chapterData = await this.readChapterWithRetry(params.book.id, chapterMeta.index);
       if (loadToken !== this.chapterLoadCounter || epoch !== this.playbackEpoch) return;
       if (!chapterData) {
@@ -659,10 +899,30 @@ class GlobalTtsController {
         this.uiHooks.onShowToast?.('Bölüm içeriği veritabanından yüklenemedi.', true);
         return;
       }
-      resolvedChapterTitle = chapterData.title || resolvedChapterTitle;
-      paragraphs = extractParagraphsFromChapterHtml(chapterData.content);
+
+      try {
+        const resolved = await this.resolveChapterForTts(
+          params.book.id,
+          chapterData,
+          resolvedChapterTitle
+        );
+        if (loadToken !== this.chapterLoadCounter || epoch !== this.playbackEpoch) return;
+        resolvedChapterTitle = resolved.title;
+        paragraphs = resolved.paragraphs;
+        resolvedTranslationMode = resolved.translationMode;
+      } catch (err) {
+        if (loadToken !== this.chapterLoadCounter || epoch !== this.playbackEpoch) return;
+        if (shouldAutoPlay) FenrirTTS.stop();
+        const msg =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Anlık çeviri alınamadığı için sesli okuma başlatılamadı.';
+        this.uiHooks.onShowToast?.(msg, true);
+        return;
+      }
     }
 
+    const finalParagraphs = paragraphs || [];
     const savedTts =
       params.startSentenceIndex === undefined && params.startParagraphIndex === undefined
         ? loadTtsChapterProgress(params.book.id, safeIdx)
@@ -677,7 +937,7 @@ class GlobalTtsController {
 
     FenrirTTS.setActiveBookId(params.book.id);
     const builtSentences = FenrirTTS.setChapterParagraphs(
-      paragraphs,
+      finalParagraphs,
       typeof params.startSentenceIndex === 'number'
         ? params.startSentenceIndex
         : savedTts?.sentenceIndex ?? null,
@@ -705,7 +965,8 @@ class GlobalTtsController {
       sentences: builtSentences,
       currentSentenceIndex: startSentenceIdx,
       currentParagraphIndex: startParagraphIdx,
-      status: shouldAutoPlay ? FenrirTTS.getStatus() : 'stopped'
+      status: shouldAutoPlay ? FenrirTTS.getStatus() : 'stopped',
+      translationMode: resolvedTranslationMode
     };
 
     this.session = nextSession;
@@ -748,6 +1009,7 @@ class GlobalTtsController {
 
     const loadToken = ++this.chapterLoadCounter;
     const epoch = this.playbackEpoch;
+    this.prefetchedInstantKey = null;
     const chapterMeta = chaptersList[targetChapterIndex];
     const chapterData = await this.readChapterWithRetry(bookId, chapterMeta.index);
 
@@ -765,13 +1027,54 @@ class GlobalTtsController {
       return false;
     }
 
-    const paragraphs = extractParagraphsFromChapterHtml(chapterData.content);
+    const fallbackTitle = chapterData.title || chapterMeta.title || `Bölüm ${targetChapterIndex + 1}`;
+    let resolved: {
+      title: string;
+      paragraphs: string[];
+      translationMode: 'default' | 'instant' | 'forced-original';
+    };
+
+    try {
+      resolved = await this.resolveChapterForTts(bookId, chapterData, fallbackTitle);
+    } catch (err) {
+      if (
+        loadToken !== this.chapterLoadCounter ||
+        epoch !== this.playbackEpoch ||
+        !this.session ||
+        this.session.bookId !== bookId
+      ) {
+        return false;
+      }
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Sonraki bölüm anlık çevrilemedi, sesli okuma duraklatıldı.';
+      this.uiHooks.onShowToast?.(msg, true);
+      if (autoPlay) {
+        FenrirTTS.pause();
+      }
+      this.session = {
+        ...this.session,
+        status: autoPlay ? 'paused' : 'stopped'
+      };
+      this.emit();
+      return false;
+    }
+
+    if (
+      loadToken !== this.chapterLoadCounter ||
+      epoch !== this.playbackEpoch ||
+      !this.session ||
+      this.session.bookId !== bookId
+    ) {
+      return false;
+    }
+
     FenrirTTS.setActiveBookId(bookId);
-    const builtSentences = FenrirTTS.setChapterParagraphs(paragraphs, 0, 0);
+    const builtSentences = FenrirTTS.setChapterParagraphs(resolved.paragraphs, 0, 0);
     const firstParagraphIdx = builtSentences[0]?.paragraphIndex ?? 0;
 
-    const nextChapterTitle =
-      chapterData.title || chapterMeta.title || `Bölüm ${targetChapterIndex + 1}`;
+    const nextChapterTitle = resolved.title;
     const isExplicitFirstChapterReset = targetChapterIndex === 0;
     this.lastIdbSaveAt = Date.now();
     saveTtsChapterProgress(bookId, targetChapterIndex, 0, firstParagraphIdx, {
@@ -802,7 +1105,8 @@ class GlobalTtsController {
       sentences: builtSentences,
       currentSentenceIndex: 0,
       currentParagraphIndex: firstParagraphIdx,
-      status: autoPlay ? 'playing' : 'stopped'
+      status: autoPlay ? 'playing' : 'stopped',
+      translationMode: resolved.translationMode
     };
 
     this.updateMediaSessionMetadata(this.session);
@@ -1027,6 +1331,17 @@ class GlobalTtsController {
     if (now - this.lastPlayCommandAt < 300) {
       return;
     }
+    const currentMeta = this.session.chaptersList[this.session.chapterIndex];
+    const desiredMode = currentMeta
+      ? this.getDesiredTranslationMode(this.session.bookId, currentMeta)
+      : 'default';
+    if (this.session.translationMode && this.session.translationMode !== desiredMode) {
+      this.lastPlayCommandAt = now;
+      FenrirTTS.primePlayback();
+      void this.refreshActiveChapterLanguage(true);
+      return;
+    }
+
     this.lastPlayCommandAt = now;
     this.playbackEpoch++;
 
@@ -1222,6 +1537,7 @@ class GlobalTtsController {
     startSentenceIndex?: number | null;
     startParagraphIndex?: number | null;
     coverSrc?: string | null;
+    translationMode?: 'default' | 'instant' | 'forced-original';
   }): void {
     this.ensureInitialized();
     // Never hijack another playing/paused book just because user opened a different book
@@ -1277,7 +1593,8 @@ class GlobalTtsController {
       sentences: builtSentences,
       currentSentenceIndex: sentenceIdx,
       currentParagraphIndex: paragraphIdx,
-      status: 'stopped'
+      status: 'stopped',
+      translationMode: params.translationMode ?? 'default'
     };
     this.updateMediaSessionMetadata(this.session);
     this.emit();
