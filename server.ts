@@ -609,8 +609,18 @@ async function startServer() {
     maxRequests: 30
   });
 
+  app.head('/api/health', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).end();
+  });
+
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json({
+      ok: true,
+      status: 'awake',
+      uptimeSec: Math.floor(process.uptime())
+    });
   });
 
   app.get('/api/auth/status', authRateLimiter, (req, res) => {

@@ -273,6 +273,39 @@ export default function App() {
   }, [loadLibrary, showToast]);
 
   useEffect(() => {
+    const PREWAKE_INTERVAL_MS = 10 * 60 * 1000;
+    let lastWakePingAt = 0;
+
+    const wakeServerSilently = () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      lastWakePingAt = Date.now();
+      void fetch('/api/health', { method: 'GET', cache: 'no-store' }).catch(() => {
+        // Silent background wake-up: ignore offline/network errors without disturbing the UI
+      });
+    };
+
+    wakeServerSilently();
+
+    const handleVisibilityChange = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        Date.now() - lastWakePingAt >= PREWAKE_INTERVAL_MS
+      ) {
+        wakeServerSilently();
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    return () => {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     GlobalTts.setUiHooks({
       onShowToast: showToast,
       onChapterReadUpdated: (bookId, nextRead) => {
