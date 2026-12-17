@@ -423,3 +423,20 @@ export async function instantTranslateChapter(
     }
   }
 }
+
+export function clearInstantTranslationCacheForChapter(chapterId: string): void {
+  if (!chapterId) return;
+  hydrateSessionCache();
+  const exactPrefix = `${chapterId}#`;
+  const origPrefix = `${chapterId}_orig#`;
+  let removed = false;
+  for (const key of Array.from(memoryCache.keys())) {
+    if (key.startsWith(exactPrefix) || key.startsWith(origPrefix)) {
+      memoryCache.delete(key);
+      removed = true;
+    }
+  }
+  if (removed) {
+    persistSessionCache();
+  }
+}

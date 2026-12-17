@@ -1,4 +1,4 @@
-import type { Book, BookTermRule, ChapterMeta, TranslationStyleId } from '../types';
+import type { Book, BookTermRule, ChapterContent, ChapterMeta, TranslationStyleId } from '../types';
 import { apiFetch } from '../utils/apiAuth';
 import { sanitizeChapterHtml } from '../utils/htmlSanitizer';
 import { buildAndDownloadBookEpub } from './backgroundScraper';
@@ -67,6 +67,19 @@ export interface StartTranslationOptions {
   targetIndices?: number[];
   autoDownloadTranslatedEpub?: boolean;
   model?: string;
+}
+
+export interface SingleChapterRetranslateProgress {
+  chunkIndex: number;
+  totalChunks: number;
+  statusText: string;
+}
+
+export interface RetranslateSingleChapterOptions {
+  signal?: AbortSignal;
+  style?: TranslationStyleId;
+  model?: string;
+  onProgress?: (progress: SingleChapterRetranslateProgress) => void;
 }
 
 export interface BrokenTranslationIssue {
@@ -175,6 +188,7 @@ const VALID_CLIENT_MODEL_RE = /^(gemini|gemma)-[a-z0-9.-]+$/;
 let currentJob: TranslationJob | null = null;
 let activeAbortController: AbortController | null = null;
 let isRunnerActive = false;
+let isSingleChapterRetranslating = false;
 let pendingQueue: QueuedTranslationRequest[] = [];
 let lastPausedRequest: QueuedTranslationRequest | null = null;
 let lastWorkingModel: string | null = null;
@@ -343,20 +357,31 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
 async function waitWithLiveCountdown(
   seconds: number,
   reasonPrefix: string,
-  signal: AbortSignal
+  signal: AbortSignal,
+  options?: {
+    suppressJobPatch?: boolean;
+    onStatusUpdate?: (statusText: string) => void;
+  }
 ): Promise<void> {
   const totalSec = Math.max(1, Math.ceil(seconds));
   for (let remaining = totalSec; remaining > 0; remaining--) {
     if (signal.aborted) throw new UserAbortError();
-    patchCurrentJob({
-      cooldownRemainingSec: remaining,
-      statusDetail: `${reasonPrefix}: ${remaining} sn...`
-    });
+    const detail = `${reasonPrefix}: ${remaining} sn...`;
+    if (options?.suppressJobPatch) {
+      options.onStatusUpdate?.(detail);
+    } else {
+      patchCurrentJob({
+        cooldownRemainingSec: remaining,
+        statusDetail: detail
+      });
+    }
     await sleepAbortable(1000, signal);
   }
-  patchCurrentJob({
-    cooldownRemainingSec: 0
-  });
+  if (!options?.suppressJobPatch) {
+    patchCurrentJob({
+      cooldownRemainingSec: 0
+    });
+  }
 }
 
 // --- HTML <-> Paragraph Chunking Helpers ---
@@ -1221,7 +1246,11 @@ async function translateBlockedSegmentViaInstantFallback(params: {
 }
 
 async function selectActiveApiKeyForAttempt(
-  signal: AbortSignal
+  signal: AbortSignal,
+  waitOptions?: {
+    suppressJobPatch?: boolean;
+    onStatusUpdate?: (statusText: string) => void;
+  }
 ): Promise<{ keyEntry: OrderedLocalKeyEntry | null; keyLabel: string }> {
   if (!hasConfiguredLocalKeys()) {
     return { keyEntry: null, keyLabel: 'Sunucu Havuzu' };
@@ -1242,7 +1271,8 @@ async function selectActiveApiKeyForAttempt(
       await waitWithLiveCountdown(
         Math.ceil(waitMs / 1000),
         'Tüm anahtarlar soğumada, bekleniyor',
-        signal
+        signal,
+        waitOptions
       );
       continue;
     }
@@ -1290,16 +1320,32 @@ async function translateChunkWithRecovery(params: {
   safetySplitDepth?: number;
   chapterNumber?: number;
   onSafetyFallbackParagraphs?: (count: number) => void;
+  suppressJobPatch?: boolean;
+  onStatusUpdate?: (statusText: string) => void;
   chunkDisplayLabel: string;
 }): Promise<ChunkApiSuccess> {
   let consecutive429 = 0;
   let overloadedRetries = 0;
   let transientRetries = 0;
 
+  const reportStatus = (patch: Partial<TranslationJob>, statusText?: string) => {
+    if (params.suppressJobPatch) {
+      if (statusText) {
+        params.onStatusUpdate?.(statusText);
+      }
+      return;
+    }
+    patchCurrentJob(patch);
+  };
+
+  const waitOptions = params.suppressJobPatch
+    ? { suppressJobPatch: true, onStatusUpdate: params.onStatusUpdate }
+    : undefined;
+
   while (true) {
     if (params.signal.aborted) throw new UserAbortError();
 
-    const { keyEntry, keyLabel } = await selectActiveApiKeyForAttempt(params.signal);
+    const { keyEntry, keyLabel } = await selectActiveApiKeyForAttempt(params.signal, waitOptions);
     const configuredModel =
       params.preferredModel && params.preferredModel !== 'auto'
         ? params.preferredModel
@@ -1310,11 +1356,14 @@ async function translateChunkWithRecovery(params: {
         ? configuredModel
         : lastWorkingModel || undefined;
 
-    patchCurrentJob({
-      activeKeyLabel: keyLabel,
-      cooldownRemainingSec: 0,
-      statusDetail: params.chunkDisplayLabel
-    });
+    reportStatus(
+      {
+        activeKeyLabel: keyLabel,
+        cooldownRemainingSec: 0,
+        statusDetail: params.chunkDisplayLabel
+      },
+      params.chunkDisplayLabel
+    );
 
     try {
       const res = await postTranslateChunkRequest({
@@ -1340,7 +1389,7 @@ async function translateChunkWithRecovery(params: {
       if (res.usedModel && res.usedModel !== 'auto' && !isTemporaryGemmaFallback) {
         lastWorkingModel = res.usedModel;
       }
-      patchCurrentJob({
+      reportStatus({
         usedModel: res.usedModel,
         activeKeyLabel: keyLabel,
         errorMessage: null,
@@ -1386,7 +1435,12 @@ async function translateChunkWithRecovery(params: {
         if (overloadedRetries < OVERLOADED_RETRY_DELAYS_SEC.length) {
           const waitSec = OVERLOADED_RETRY_DELAYS_SEC[overloadedRetries];
           overloadedRetries += 1;
-          await waitWithLiveCountdown(waitSec, 'Sunucular yoğun, tekrar deneniyor', params.signal);
+          await waitWithLiveCountdown(
+            waitSec,
+            'Sunucular yoğun, tekrar deneniyor',
+            params.signal,
+            waitOptions
+          );
           continue;
         }
         throw err;
@@ -1408,10 +1462,14 @@ async function translateChunkWithRecovery(params: {
           if (totalLocalKeys > 1) {
             const nextReady = getOrderedReadyLocalKeyEntries();
             if (nextReady.length > 0) {
-              patchCurrentJob({
-                activeKeyLabel: `Anahtar #${nextReady[0].keyNumber}`,
-                statusDetail: `${keyLabel} limit aldı, Anahtar #${nextReady[0].keyNumber} ile devam ediliyor...`
-              });
+              const rotationMsg = `${keyLabel} limit aldı, Anahtar #${nextReady[0].keyNumber} ile devam ediliyor...`;
+              reportStatus(
+                {
+                  activeKeyLabel: `Anahtar #${nextReady[0].keyNumber}`,
+                  statusDetail: rotationMsg
+                },
+                rotationMsg
+              );
               continue;
             }
           }
@@ -1433,7 +1491,7 @@ async function translateChunkWithRecovery(params: {
         }
 
         const waitSec = Math.max(10, Math.min(90, err.retryAfterSec || 20));
-        await waitWithLiveCountdown(waitSec, 'Kota bekleniyor', params.signal);
+        await waitWithLiveCountdown(waitSec, 'Kota bekleniyor', params.signal, waitOptions);
         continue;
       }
 
@@ -1449,9 +1507,8 @@ async function translateChunkWithRecovery(params: {
         if (transientRetries < TRANSIENT_RETRY_DELAYS_MS.length) {
           const delayMs = TRANSIENT_RETRY_DELAYS_MS[transientRetries];
           transientRetries += 1;
-          patchCurrentJob({
-            statusDetail: `${err.code === 'TIMEOUT' ? 'Zaman aşımı' : 'Geçici hata'}, yeniden deneniyor (${transientRetries}/${TRANSIENT_RETRY_DELAYS_MS.length})...`
-          });
+          const retryMsg = `${err.code === 'TIMEOUT' ? 'Zaman aşımı' : 'Geçici hata'}, yeniden deneniyor (${transientRetries}/${TRANSIENT_RETRY_DELAYS_MS.length})...`;
+          reportStatus({ statusDetail: retryMsg }, retryMsg);
           await sleepAbortable(delayMs, params.signal);
           continue;
         }
@@ -1461,9 +1518,8 @@ async function translateChunkWithRecovery(params: {
           const halves = splitChunkInHalf(params.text);
           if (halves) {
             const nextDepth = currentSplitDepth + 1;
-            patchCurrentJob({
-              statusDetail: `${params.chunkDisplayLabel} (parça ikiye bölünerek deneniyor...)`
-            });
+            const splitMsg = `${params.chunkDisplayLabel} (parça ikiye bölünerek deneniyor...)`;
+            reportStatus({ statusDetail: splitMsg }, splitMsg);
             const firstHalf = await translateChunkWithRecovery({
               ...params,
               text: halves[0],
@@ -1532,9 +1588,8 @@ async function translateChunkWithRecovery(params: {
               };
             };
 
-            patchCurrentJob({
-              statusDetail: `${params.chunkDisplayLabel} (güvenlik filtresi için parça bölünüyor...)`
-            });
+            const safetySplitMsg = `${params.chunkDisplayLabel} (güvenlik filtresi için parça bölünüyor...)`;
+            reportStatus({ statusDetail: safetySplitMsg }, safetySplitMsg);
 
             const firstHalf = await translateSafetySubChunk(
               halves[0],
@@ -2400,5 +2455,227 @@ export async function testTranslationApiConnection(
     };
   } finally {
     window.clearTimeout(timer);
+  }
+}
+
+export function isAnyTranslationRunning(): boolean {
+  return Boolean(isRunnerActive || currentJob?.status === 'translating' || isSingleChapterRetranslating);
+}
+
+/**
+ * Forces a clean, atomic v2 re-translation of a single chapter from its original source
+ * (chapterOriginals if present, otherwise current chapter content/title) without disturbing
+ * any bulk translation job state or other chapters.
+ */
+export async function retranslateSingleChapter(
+  bookId: string,
+  chapterIndex: number,
+  options?: RetranslateSingleChapterOptions
+): Promise<ChapterContent> {
+  if (isRunnerActive || currentJob?.status === 'translating') {
+    throw new Error(
+      'Arka planda başka bir çeviri işlemi çalışıyor. Çakışmayı önlemek için önce mevcut çeviriyi duraklatın veya bitmesini bekleyin.'
+    );
+  }
+  if (isSingleChapterRetranslating) {
+    throw new Error('Şu anda başka bir bölüm yeniden çevriliyor. Lütfen tamamlanmasını bekleyin.');
+  }
+
+  const externalSignal = options?.signal;
+  if (externalSignal?.aborted) {
+    throw new UserAbortError();
+  }
+
+  const fallbackController = new AbortController();
+  const signal = externalSignal || fallbackController.signal;
+
+  isSingleChapterRetranslating = true;
+  try {
+    const [book, chapter, originalRecord] = await Promise.all([
+      FenrirDB.getBook(bookId),
+      FenrirDB.getChapter(bookId, chapterIndex),
+      FenrirDB.getChapterOriginal(bookId, chapterIndex)
+    ]);
+
+    if (!book) {
+      throw new Error('Kitap bulunamadı.');
+    }
+    if (!chapter) {
+      throw new Error('Yeniden çevrilecek bölüm bulunamadı.');
+    }
+
+    const style: TranslationStyleId =
+      options?.style || book.translationStyle || DEFAULT_TRANSLATION_STYLE;
+    const glossary = serializeGlossaryForApi(book.termDictionary);
+
+    // Always translate from pristine original text when available so partial/broken Turkish is never re-fed
+    const sourceTitle = (
+      originalRecord?.originalTitle ||
+      chapter.title ||
+      `Bölüm ${chapterIndex + 1}`
+    ).trim();
+    const sourceHtml = originalRecord?.originalContent || chapter.content || '';
+    const originalWordCount =
+      chapter.originalWordCount || countPlainWordsFromHtml(sourceHtml);
+
+    const { paragraphs, imagePlaceholders } = extractParagraphsFromHtml(sourceHtml);
+    const chunks = buildSmartChunks(paragraphs);
+
+    if (chunks.length === 0) {
+      await FenrirDB.saveTranslatedChapter(book.id, chapterIndex, sourceTitle, sourceHtml, {
+        originalWordCount
+      });
+      emitBookTranslated({ bookId: book.id, chapterIndex });
+      const refreshedEmpty = await FenrirDB.getChapter(book.id, chapterIndex);
+      return (
+        refreshedEmpty || {
+          ...chapter,
+          title: sourceTitle,
+          content: sourceHtml,
+          isTranslated: true,
+          status: 'translated',
+          translationStatus: 'translated'
+        }
+      );
+    }
+
+    const translatedChunks: string[] = [];
+    const titleNeedsTranslation =
+      Boolean(sourceTitle) && !isNonTranslatableText(sourceTitle);
+    let translatedTitle: string | null = titleNeedsTranslation ? null : sourceTitle;
+    let sentTitleWithChunk = false;
+    let safetyFallbackParagraphCount = 0;
+
+    for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+      if (signal.aborted) throw new UserAbortError();
+
+      const rawChunkText = chunks[cIdx].slice(0, CHUNK_HARD_LIMIT_CHARS);
+      const { leading, core, trailing } = peelNonTranslatableEdges(rawChunkText);
+
+      // Only skip pure empty/image/divider noise; force-translate all text chunks
+      if (!core || isNonTranslatableText(core)) {
+        translatedChunks.push(rawChunkText);
+        continue;
+      }
+
+      const chunkDisplay = `Parça ${cIdx + 1}/${chunks.length} çevriliyor...`;
+      const attachTitle = titleNeedsTranslation && !sentTitleWithChunk ? sourceTitle : undefined;
+      if (attachTitle) {
+        sentTitleWithChunk = true;
+      }
+      const relevantGlossary = filterRelevantGlossaryForChunk(glossary, core, attachTitle);
+
+      options?.onProgress?.({
+        chunkIndex: cIdx + 1,
+        totalChunks: chunks.length,
+        statusText: chunkDisplay
+      });
+
+      const chunkResult = await translateChunkWithRecovery({
+        text: core,
+        title: attachTitle,
+        style,
+        glossary: relevantGlossary,
+        preferredModel: options?.model,
+        signal,
+        allowSplitOnFailure: true,
+        splitDepth: 0,
+        safetySplitDepth: 0,
+        chapterNumber: chapterIndex + 1,
+        suppressJobPatch: true,
+        onStatusUpdate: (statusText) => {
+          options?.onProgress?.({
+            chunkIndex: cIdx + 1,
+            totalChunks: chunks.length,
+            statusText
+          });
+        },
+        onSafetyFallbackParagraphs: (count) => {
+          safetyFallbackParagraphCount += count;
+          options?.onProgress?.({
+            chunkIndex: cIdx + 1,
+            totalChunks: chunks.length,
+            statusText: `${safetyFallbackParagraphCount} paragraf güvenlik filtresi yedeğiyle çevrildi...`
+          });
+        },
+        chunkDisplayLabel: chunkDisplay
+      });
+
+      const reassembled = [...leading, chunkResult.translatedText, ...trailing]
+        .filter(Boolean)
+        .join('\n\n');
+      translatedChunks.push(reassembled);
+      if (attachTitle && chunkResult.translatedTitle) {
+        translatedTitle = chunkResult.translatedTitle;
+      }
+
+      if (cIdx < chunks.length - 1) {
+        await sleepAbortable(INTER_CHUNK_DELAY_MS, signal);
+      }
+    }
+
+    if (!translatedTitle && titleNeedsTranslation && sourceTitle) {
+      try {
+        const titleGlossary = filterRelevantGlossaryForChunk(glossary, '', sourceTitle);
+        options?.onProgress?.({
+          chunkIndex: chunks.length,
+          totalChunks: chunks.length,
+          statusText: 'Başlık çevriliyor...'
+        });
+        const titleRes = await translateChunkWithRecovery({
+          text: '',
+          title: sourceTitle,
+          titleOnly: true,
+          style,
+          glossary: titleGlossary,
+          preferredModel: options?.model,
+          signal,
+          allowSplitOnFailure: false,
+          chapterNumber: chapterIndex + 1,
+          suppressJobPatch: true,
+          onStatusUpdate: (statusText) => {
+            options?.onProgress?.({
+              chunkIndex: chunks.length,
+              totalChunks: chunks.length,
+              statusText
+            });
+          },
+          chunkDisplayLabel: 'Başlık çevriliyor...'
+        });
+        translatedTitle = titleRes.translatedTitle || titleRes.translatedText || sourceTitle;
+      } catch (titleErr) {
+        if (titleErr instanceof UserAbortError || signal.aborted) {
+          throw new UserAbortError();
+        }
+        translatedTitle = sourceTitle;
+      }
+    }
+
+    if (signal.aborted) throw new UserAbortError();
+
+    const finalHtml = renderTranslatedTextToSafeHtml(translatedChunks, imagePlaceholders);
+    const finalTitle = (translatedTitle || sourceTitle).trim();
+
+    // Atomic single-chapter save: preserves existing chapterOriginals (originalTitle/originalContent)
+    await FenrirDB.saveTranslatedChapter(book.id, chapterIndex, finalTitle, finalHtml, {
+      originalWordCount
+    });
+
+    emitBookTranslated({ bookId: book.id, chapterIndex });
+
+    const updatedChapter = await FenrirDB.getChapter(book.id, chapterIndex);
+    return (
+      updatedChapter || {
+        ...chapter,
+        title: finalTitle,
+        content: finalHtml,
+        isTranslated: true,
+        status: 'translated',
+        translationStatus: 'translated',
+        hasOriginalContent: true
+      }
+    );
+  } finally {
+    isSingleChapterRetranslating = false;
   }
 }
