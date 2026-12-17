@@ -80,7 +80,7 @@ export interface StoredTtsProgress {
 
 export interface TtsCallbacks {
   onParagraphChange?: (index: number) => void;
-  onSentenceChange?: (sentenceIndex: number, paragraphIndex: number) => void;
+  onSentenceChange?: (sentenceIndex: number, paragraphIndex: number, isBatchTransition?: boolean) => void;
   onStateChange?: (status: TtsStatus) => void;
   onChapterEnd?: () => void;
   onVoicesChanged?: (voices: SpeechSynthesisVoice[]) => void;
@@ -534,13 +534,15 @@ export function splitParagraphsIntoSentences(
   return sentences;
 }
 
-const MAX_CACHE_ENTRIES = 32;
-const PREFETCH_BATCH_DEPTH = 4;
-const PREFETCH_CONCURRENCY = 3;
-const AI_FETCH_TIMEOUT_MS = 20_000;
-const BLOCK_TARGET_MIN_CHARS = 700;
-const BLOCK_TARGET_MAX_CHARS = 900;
-const BLOCK_HARD_MAX_CHARS = 980;
+const MAX_CACHE_ENTRIES = 16;
+const PREFETCH_BATCH_DEPTH = 10;
+const PREFETCH_CONCURRENCY = 2;
+const AI_FETCH_TIMEOUT_MS = 15_000;
+const AI_FETCH_MAX_RETRIES = 2;
+const BRIDGE_DELAY_MS = 300;
+const BLOCK_TARGET_MIN_CHARS = 1400;
+const BLOCK_TARGET_MAX_CHARS = 1800;
+const BLOCK_HARD_MAX_CHARS = 1950;
 const SERVER_MAX_TTS_CHARS = 3900;
 
 interface AiBatchSlice {
@@ -562,7 +564,7 @@ interface AiSpeechBatch {
 }
 
 class AiFetchTimeoutError extends Error {
-  constructor(message = 'Ses verisi 20 saniye içinde yüklenemedi, okuma duraklatıldı.') {
+  constructor(message = 'Ses verisi 15 saniye içinde yüklenemedi, okuma duraklatıldı.') {
     super(message);
     this.name = 'AiFetchTimeoutError';
   }
@@ -607,6 +609,7 @@ class FenrirTTSEngine {
   private persistentAudioBound = false;
   private visibilityListenerBound = false;
   private currentSpeechUrl: string | null = null;
+  private currentSpeechCacheKey: string | null = null;
   private retiredBlobUrls = new Set<string>();
   private audioMode: 'idle' | 'bridge' | 'speech' | 'preview' | 'wake_check' = 'idle';
   private activeAudioPlaybackId = '';
@@ -760,7 +763,7 @@ class FenrirTTSEngine {
     return Math.max(minDelayMs, Math.round(baseDelayMs / effectiveRate));
   }
 
-  private syncProgressFromActiveAudioTime(audio: HTMLAudioElement): void {
+  private syncProgressFromActiveAudioTime(audio: HTMLAudioElement, emitProgress = true): void {
     if (
       this.audioMode !== 'speech' ||
       this.status !== 'playing' ||
@@ -778,7 +781,9 @@ class FenrirTTSEngine {
     if (matched && matched.sentence.index !== this.currentIndex) {
       this.currentIndex = matched.sentence.index;
       this.activeAudioSentence = matched.sentence;
-      this.emitSentenceProgress(matched.sentence);
+      if (emitProgress) {
+        this.emitSentenceProgress(matched.sentence, false);
+      }
     }
   }
 
@@ -881,8 +886,12 @@ class FenrirTTSEngine {
     if (this.status !== 'playing') return;
 
     if (isPersistentAudioVoiceId(this.voiceURI)) {
-      if (this.persistentAudio && !this.persistentAudio.paused) {
-        this.syncProgressFromActiveAudioTime(this.persistentAudio);
+      if (
+        this.persistentAudio &&
+        !this.persistentAudio.paused &&
+        !(typeof document !== 'undefined' && document.hidden)
+      ) {
+        this.syncProgressFromActiveAudioTime(this.persistentAudio, true);
       }
       return;
     }
@@ -1022,13 +1031,15 @@ class FenrirTTSEngine {
               );
             } else if (audio.paused && this.audioMode !== 'idle' && !this.isPaused) {
               void audio.play().catch(() => {});
+            } else if (this.audioMode === 'speech') {
+              this.syncProgressFromActiveAudioTime(audio, false);
             }
           }
           this.enforceNavigatorPlayingState();
           this.syncMediaSessionPosition();
           const activeSentence = this.sentences[this.currentIndex];
           if (activeSentence) {
-            this.emitSentenceProgress(activeSentence);
+            this.emitSentenceProgress(activeSentence, true);
           }
           const fromEnd =
             this.activeAudioBatchEndIndex >= this.currentIndex
@@ -1286,7 +1297,10 @@ class FenrirTTSEngine {
         this.syncWakeCheckProgressFromAudio(audio);
         return;
       }
-      this.syncProgressFromActiveAudioTime(audio);
+      if (typeof document !== 'undefined' && document.hidden) {
+        return;
+      }
+      this.syncProgressFromActiveAudioTime(audio, true);
     });
 
     audio.addEventListener('pause', () => {
@@ -1702,6 +1716,7 @@ class FenrirTTSEngine {
       playbackId: string;
       epoch?: number;
       sentence: SpeechSentence | null;
+      cacheKey?: string;
       batchEndIndex?: number;
       batchStartParagraphIndex?: number;
       batchEndParagraphIndex?: number;
@@ -1710,6 +1725,8 @@ class FenrirTTSEngine {
     holdSwapGuardUntilPlaySettles = false
   ): number {
     const prevSpeechUrl = this.currentSpeechUrl;
+    const prevSpeechCacheKey = this.currentSpeechCacheKey;
+    const nextSpeechCacheKey = options.mode === 'speech' ? (options.cacheKey ?? null) : null;
     const swapToken = this.beginInternalSrcSwap();
     this.expectedAudioPause = false;
     this.rateSyncAttemptsForSrc = 0;
@@ -1739,6 +1756,18 @@ class FenrirTTSEngine {
     this.activeAudioBatchSlices = options.batchSlices ? options.batchSlices.slice() : [];
     this.currentSpeechUrl =
       options.mode === 'bridge' || options.mode === 'wake_check' ? null : nextSrc;
+    this.currentSpeechCacheKey = nextSpeechCacheKey;
+
+    // Release already-played speech chunk from audioCache so its Blob URL is promptly revoked
+    if (
+      prevSpeechCacheKey &&
+      prevSpeechUrl &&
+      prevSpeechUrl !== nextSrc &&
+      prevSpeechCacheKey !== nextSpeechCacheKey &&
+      this.audioCache.get(prevSpeechCacheKey) === prevSpeechUrl
+    ) {
+      this.audioCache.delete(prevSpeechCacheKey);
+    }
 
     try {
       audio.loop = options.loop;
@@ -1837,6 +1866,7 @@ class FenrirTTSEngine {
     const prevSpeechUrl = this.currentSpeechUrl;
     this.endInternalSrcSwap();
     this.currentSpeechUrl = null;
+    this.currentSpeechCacheKey = null;
     this.audioMode = 'idle';
     this.activeAudioPlaybackId = '';
     this.activeAudioEpoch = 0;
@@ -2044,8 +2074,8 @@ class FenrirTTSEngine {
     let combinedLength = firstSpoken.length;
     let lastParagraphIdx = first.paragraphIndex;
 
-    // Combine consecutive short paragraphs & sentences into continuous 700-900 char blocks
-    // with natural punctuation transitions so 2x-3x playback sounds like a seamless stream.
+    // Combine consecutive short paragraphs & sentences into continuous 1400-1800 char blocks
+    // with natural punctuation transitions so background playback minimizes mid-chapter transitions.
     for (let idx = startIndex + 1; idx < this.sentences.length; idx++) {
       const candidate = this.sentences[idx];
       if (!candidate) break;
@@ -2244,6 +2274,49 @@ class FenrirTTSEngine {
     }
   }
 
+  private async fetchAiAudioUrlWithRetry(
+    batch: AiSpeechBatch,
+    parentSignal: AbortSignal,
+    maxRetries = AI_FETCH_MAX_RETRIES,
+    timeoutMs = AI_FETCH_TIMEOUT_MS
+  ): Promise<string> {
+    let lastError: unknown = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (parentSignal.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      const cached = this.getCachedAiAudioUrl(batch.cacheKey);
+      if (cached) {
+        return cached;
+      }
+
+      const attemptController = new AbortController();
+      const onParentAbort = () => attemptController.abort();
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+
+      try {
+        return await this.fetchAiAudioUrlWithTimeout(batch, attemptController, timeoutMs);
+      } catch (err: unknown) {
+        lastError = err;
+        if (parentSignal.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        const isSharedAbort =
+          err instanceof DOMException &&
+          err.name === 'AbortError' &&
+          !attemptController.signal.aborted;
+        if (attempt >= maxRetries) {
+          throw err;
+        }
+        const backoffMs = isSharedAbort ? 100 : attempt === 0 ? 450 : 1000;
+        await this.waitAbortableMs(backoffMs, parentSignal);
+      } finally {
+        parentSignal.removeEventListener('abort', onParentAbort);
+      }
+    }
+    throw lastError instanceof Error ? lastError : new AiFetchTimeoutError();
+  }
+
   private pumpPrefetchQueue(): void {
     if (!isPersistentAudioVoiceId(this.voiceURI) || this.isPaused) return;
     const epoch = this.playbackEpoch;
@@ -2264,9 +2337,14 @@ class FenrirTTSEngine {
       }
 
       this.activePrefetchCount++;
-      void this.fetchAiAudioUrl(nextBatch.spokenText, nextBatch.voiceName, signal)
+      void this.fetchAiAudioUrlWithRetry(
+        nextBatch,
+        signal,
+        AI_FETCH_MAX_RETRIES,
+        AI_FETCH_TIMEOUT_MS
+      )
         .catch(() => {
-          // Prefetch failures are non-blocking; foreground play handles errors & timeouts
+          // Prefetch failures are non-blocking; foreground play handles errors & retries
         })
         .finally(() => {
           this.activePrefetchCount = Math.max(0, this.activePrefetchCount - 1);
@@ -2285,7 +2363,7 @@ class FenrirTTSEngine {
     const upcomingBatches: AiSpeechBatch[] = [];
     let cursor = fromEndIndex + 1;
 
-    // Keep at least 3-4 upcoming 700-900 char blocks queued & prefetched in parallel
+    // Keep up to 10 upcoming 1400-1800 char blocks queued & prefetched (2 concurrent workers)
     while (upcomingBatches.length < PREFETCH_BATCH_DEPTH) {
       const nextIdx = this.findNextNonEmptyIndex(cursor);
       if (nextIdx === -1) break;
@@ -2304,14 +2382,14 @@ class FenrirTTSEngine {
     );
     if (missing.length > 0) {
       const remainingQueue = this.prefetchQueue.filter((b) => !upcomingKeys.has(b.cacheKey));
-      this.prefetchQueue = [...missing, ...remainingQueue].slice(0, PREFETCH_BATCH_DEPTH + 3);
+      this.prefetchQueue = [...missing, ...remainingQueue].slice(0, PREFETCH_BATCH_DEPTH + 2);
     }
     this.pumpPrefetchQueue();
   }
 
-  private emitSentenceProgress(sentence: SpeechSentence): void {
+  private emitSentenceProgress(sentence: SpeechSentence, isBatchTransition = false): void {
     this.syncMediaSessionPosition();
-    this.callbacks.onSentenceChange?.(sentence.index, sentence.paragraphIndex);
+    this.callbacks.onSentenceChange?.(sentence.index, sentence.paragraphIndex, isBatchTransition);
     this.callbacks.onParagraphChange?.(sentence.paragraphIndex);
   }
 
@@ -2422,8 +2500,8 @@ class FenrirTTSEngine {
 
     const cachedUrl = this.getCachedAiAudioUrl(nextBatch.cacheKey);
     if (cachedUrl) {
-      // Gapless synchronous transition inside the ended event call stack (no awaits)
-      this.emitSentenceProgress(nextBatch.sentences[0]);
+      // Zero-bridge direct transition inside the ended event call stack (no awaits, no bridge WAV)
+      this.emitSentenceProgress(nextBatch.sentences[0], true);
       this.enforceNavigatorPlayingState();
       const swapToken = this.swapPersistentAudioSource(
         audio,
@@ -2436,6 +2514,7 @@ class FenrirTTSEngine {
           playbackId,
           epoch,
           sentence: nextBatch.sentences[0],
+          cacheKey: nextBatch.cacheKey,
           batchEndIndex: nextBatch.endIndex,
           batchStartParagraphIndex: nextBatch.startParagraphIndex,
           batchEndParagraphIndex: nextBatch.endParagraphIndex,
@@ -2497,9 +2576,8 @@ class FenrirTTSEngine {
       return;
     }
 
-    // Next segment is not in cache yet: switch synchronously to 15s dither bridge to preserve MediaSession
-    this.emitSentenceProgress(nextBatch.sentences[0]);
-    this.switchToSilentBridge(playbackId);
+    // Next segment is not in cache yet: await directly and only activate 15s bridge if wait exceeds 300ms
+    this.emitSentenceProgress(nextBatch.sentences[0], true);
     this.prefetchNextAiSegments(nextBatch.endIndex);
     void this.awaitAndPlayAiBatch(audio, nextBatch, playbackId, epoch);
   }
@@ -2537,66 +2615,44 @@ class FenrirTTSEngine {
       return;
     }
 
-    const deadlineAt = Date.now() + AI_FETCH_TIMEOUT_MS;
-    let controller = new AbortController();
+    const controller = new AbortController();
     this.activeAbortController = controller;
-    let hasRetriedNetworkError = false;
-    let prefetchAbortRecoveries = 0;
+    let bridgeTimer: number | null = null;
+
+    const clearBridgeTimer = () => {
+      if (bridgeTimer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(bridgeTimer);
+        bridgeTimer = null;
+      }
+    };
+
+    // Only engage the 15s dither keep-alive bridge if the chunk takes longer than 300ms to arrive
+    if (typeof window !== 'undefined' && this.audioMode !== 'bridge') {
+      bridgeTimer = window.setTimeout(() => {
+        bridgeTimer = null;
+        if (
+          epoch === this.playbackEpoch &&
+          !this.isPaused &&
+          playbackId === this.activePlaybackId &&
+          this.status === 'playing' &&
+          this.audioMode !== 'bridge'
+        ) {
+          this.switchToSilentBridge(playbackId);
+        }
+      }, BRIDGE_DELAY_MS);
+    }
 
     try {
       let blobUrl = '';
-      while (true) {
-        if (epoch !== this.playbackEpoch || this.isPaused || playbackId !== this.activePlaybackId) {
-          return;
-        }
-        const remainingMs = deadlineAt - Date.now();
-        if (remainingMs <= 0) {
-          throw new AiFetchTimeoutError();
-        }
-        try {
-          blobUrl = await this.fetchAiAudioUrlWithTimeout(batch, controller, remainingMs);
-          break;
-        } catch (fetchErr: unknown) {
-          if (
-            epoch !== this.playbackEpoch ||
-            this.isPaused ||
-            playbackId !== this.activePlaybackId ||
-            this.status !== 'playing'
-          ) {
-            return;
-          }
-          if (fetchErr instanceof DOMException && fetchErr.name === 'AbortError') {
-            if (controller.signal.aborted) {
-              return;
-            }
-            if (prefetchAbortRecoveries < 2) {
-              prefetchAbortRecoveries++;
-              controller = new AbortController();
-              this.activeAbortController = controller;
-              continue;
-            }
-          }
-          if (fetchErr instanceof AiFetchTimeoutError) {
-            throw fetchErr;
-          }
-          const budgetAfterDelay = deadlineAt - Date.now() - 600;
-          if (!hasRetriedNetworkError && budgetAfterDelay >= 1000) {
-            hasRetriedNetworkError = true;
-            await this.waitAbortableMs(600, controller.signal);
-            if (
-              epoch !== this.playbackEpoch ||
-              this.isPaused ||
-              playbackId !== this.activePlaybackId ||
-              this.status !== 'playing'
-            ) {
-              return;
-            }
-            controller = new AbortController();
-            this.activeAbortController = controller;
-            continue;
-          }
-          throw fetchErr;
-        }
+      try {
+        blobUrl = await this.fetchAiAudioUrlWithRetry(
+          batch,
+          controller.signal,
+          AI_FETCH_MAX_RETRIES,
+          AI_FETCH_TIMEOUT_MS
+        );
+      } finally {
+        clearBridgeTimer();
       }
 
       if (
@@ -2619,6 +2675,7 @@ class FenrirTTSEngine {
           playbackId,
           epoch,
           sentence: batch.sentences[0],
+          cacheKey: batch.cacheKey,
           batchEndIndex: batch.endIndex,
           batchStartParagraphIndex: batch.startParagraphIndex,
           batchEndParagraphIndex: batch.endParagraphIndex,
@@ -2649,6 +2706,7 @@ class FenrirTTSEngine {
         this.enforceNavigatorPlayingState();
       }
     } catch (err: unknown) {
+      clearBridgeTimer();
       if (epoch !== this.playbackEpoch || this.isPaused || playbackId !== this.activePlaybackId) {
         return;
       }
@@ -2662,6 +2720,11 @@ class FenrirTTSEngine {
       this.callbacks.onError?.(
         err instanceof Error ? err : new Error('Yapay zeka seslendirme hatası.')
       );
+    } finally {
+      clearBridgeTimer();
+      if (this.activeAbortController === controller) {
+        this.activeAbortController = null;
+      }
     }
   }
 
@@ -2679,7 +2742,7 @@ class FenrirTTSEngine {
 
     this.emitState('playing');
     this.enforceNavigatorPlayingState();
-    this.emitSentenceProgress(sentence);
+    this.emitSentenceProgress(sentence, true);
 
     const audio = this.ensurePersistentAudio();
     if (!audio) {
@@ -2703,6 +2766,7 @@ class FenrirTTSEngine {
           playbackId,
           epoch,
           sentence: batch.sentences[0],
+          cacheKey: batch.cacheKey,
           batchEndIndex: batch.endIndex,
           batchStartParagraphIndex: batch.startParagraphIndex,
           batchEndParagraphIndex: batch.endParagraphIndex,
@@ -2746,8 +2810,7 @@ class FenrirTTSEngine {
       return;
     }
 
-    // Keep the persistent <audio> element active on 15s dither bridge while awaiting network fetch (max 20s)
-    this.switchToSilentBridge(playbackId);
+    // Defer 15s dither keep-alive bridge by 300ms inside awaitAndPlayAiBatch so fast hits transition directly
     this.prefetchNextAiSegments(batch.endIndex);
     await this.awaitAndPlayAiBatch(audio, batch, playbackId, epoch);
   }
@@ -2856,7 +2919,7 @@ class FenrirTTSEngine {
     };
 
     this.emitState('playing');
-    this.emitSentenceProgress(sentence);
+    this.emitSentenceProgress(sentence, true);
     this.startBrowserHeartbeat(playbackId);
 
     const dispatchSpeak = () => {
@@ -3113,7 +3176,7 @@ class FenrirTTSEngine {
     } else {
       this.clearPrefetchPipeline();
       if (target) {
-        this.emitSentenceProgress(target);
+        this.emitSentenceProgress(target, true);
       }
     }
     return clamped;

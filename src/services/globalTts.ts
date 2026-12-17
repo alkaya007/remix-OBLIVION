@@ -253,7 +253,7 @@ class GlobalTtsController {
         }
         this.emit();
       },
-      onSentenceChange: (sentenceIdx, paragraphIdx) => {
+      onSentenceChange: (sentenceIdx, paragraphIdx, isBatchTransition) => {
         if (this.checkSleepDeadlineExpired()) return;
         if (!this.session) return;
 
@@ -263,16 +263,19 @@ class GlobalTtsController {
           currentParagraphIndex: paragraphIdx
         };
 
-        saveTtsChapterProgress(
-          this.session.bookId,
-          this.session.chapterIndex,
-          sentenceIdx,
-          paragraphIdx
-        );
+        const isHidden = typeof document !== 'undefined' && document.hidden;
 
-        const now = Date.now();
-        if (now - this.lastIdbSaveAt >= GlobalTtsController.PROGRESS_SYNC_THROTTLE_MS) {
-          this.lastIdbSaveAt = now;
+        // Only persist progress to storage/IndexedDB on chunk transitions (or seek/screen-wake),
+        // avoiding periodic background disk writes during active audio decoding.
+        if (isBatchTransition) {
+          saveTtsChapterProgress(
+            this.session.bookId,
+            this.session.chapterIndex,
+            sentenceIdx,
+            paragraphIdx
+          );
+
+          this.lastIdbSaveAt = Date.now();
           const activeBookId = this.session.bookId;
           const totalSentences = this.session.sentences.length;
           const estimatedScroll =
@@ -291,7 +294,10 @@ class GlobalTtsController {
           }).catch(() => {});
         }
 
-        this.emit({ throttleNotification: true });
+        // Skip React UI re-renders while the screen is off to save background CPU
+        if (!isHidden) {
+          this.emit({ throttleNotification: true });
+        }
       },
       onChapterEnd: () => {
         void this.handleEngineChapterEnd();
@@ -446,8 +452,18 @@ class GlobalTtsController {
 
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'hidden' && this.session && this.session.status === 'playing') {
-          this.persistCurrentSessionProgress();
+        if (document.visibilityState === 'hidden') {
+          if (this.session && this.session.status === 'playing') {
+            this.persistCurrentSessionProgress();
+          }
+          return;
+        }
+        // Screen turned back on: flush latest sentence/paragraph to IndexedDB (if not just saved) and sync UI once
+        if (this.session) {
+          if (Date.now() - this.lastIdbSaveAt > 500) {
+            this.persistCurrentSessionProgress();
+          }
+          this.emit();
         }
       });
     }
@@ -1421,7 +1437,9 @@ class GlobalTtsController {
     const nextSec = Math.ceil(remainingMs / 1000);
     if (nextSec !== this.sleepRemainingSec) {
       this.sleepRemainingSec = nextSec;
-      this.emit();
+      if (!(typeof document !== 'undefined' && document.hidden)) {
+        this.emit();
+      }
     }
     return false;
   }
