@@ -53,6 +53,7 @@ export interface BackgroundDownloadJob {
   currentTitle: string;
   serverQueued?: boolean;
   serverQueuePosition?: number | null;
+  serverQueuedSince?: number | null;
   usedRelay: boolean;
   blockedByCloudflare?: boolean;
   alsoDownloadEpub: boolean;
@@ -122,15 +123,24 @@ interface ServerJobPollResponse {
   hasMore: boolean;
   updates: ServerJobUpdate[];
   errorMessage: string | null;
+  lastActivityAt?: number;
 }
 
 const MAX_PARALLEL_DISTINCT_HOSTS = 3;
 const CLEANUP_COMPLETED_OLDER_THAN_MS = 24 * 60 * 60_000;
 const SERVER_STOP_TIMEOUT_MS = 3_000;
+const REATTACH_ACTIVE_WINDOW_MS = 30_000;
+const REATTACH_PROBE_TIMEOUT_MS = 8_000;
 
 const recordsById = new Map<string, DownloadJobRecord>();
 const currentTitleById = new Map<string, string>();
-const serverQueuedById = new Map<string, { queued: boolean; queuePosition: number | null }>();
+const serverQueuedById = new Map<
+  string,
+  { queued: boolean; queuePosition: number | null; queuedSince: number }
+>();
+const pendingReattachIds = new Set<string>();
+const replaceSameBookForId = new Set<string>();
+const restartingJobIds = new Set<string>();
 const runningControllers = new Map<string, AbortController>();
 const runningByHost = new Map<string, string>();
 const pendingServerStopPromises = new Map<string, Promise<void>>();
@@ -239,6 +249,7 @@ function toBackgroundDownloadJob(record: DownloadJobRecord): BackgroundDownloadJ
     currentTitle: liveTitle,
     serverQueued: Boolean(serverQueueInfo?.queued),
     serverQueuePosition: serverQueueInfo?.queuePosition ?? null,
+    serverQueuedSince: serverQueueInfo?.queued ? serverQueueInfo.queuedSince : null,
     usedRelay: record.usedRelay,
     blockedByCloudflare: Boolean(record.blockedByCloudflare),
     alsoDownloadEpub: record.alsoDownloadEpub,
@@ -498,6 +509,70 @@ export function stopBackgroundDownload(): void {
   if (target) {
     void stopDownloadJobById(target.id);
   }
+}
+
+export async function forceClearAndRestartDownloadJob(jobId: string): Promise<void> {
+  const record = recordsById.get(jobId);
+  if (!record) return;
+
+  const clearController = new AbortController();
+  const clearTimer =
+    typeof window !== 'undefined'
+      ? window.setTimeout(() => clearController.abort(), REATTACH_PROBE_TIMEOUT_MS)
+      : null;
+
+  try {
+    const res = await apiFetch('/api/scrape/force-clear', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        host: record.host,
+        bookId: record.bookId
+      }),
+      signal: clearController.signal
+    });
+    if (!res.ok) {
+      const errData = await readApiJson<Record<string, unknown>>(res).catch(
+        (): Record<string, unknown> => ({})
+      );
+      throw new Error(
+        typeof errData.error === 'string'
+          ? errData.error
+          : `Sunucu kuyruğu sıfırlanamadı (HTTP ${res.status}).`
+      );
+    }
+  } finally {
+    if (clearTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(clearTimer);
+    }
+  }
+
+  pendingReattachIds.delete(jobId);
+  replaceSameBookForId.add(jobId);
+  serverQueuedById.delete(jobId);
+  currentTitleById.delete(jobId);
+
+  const runningCtrl = runningControllers.get(jobId);
+  if (runningCtrl) {
+    restartingJobIds.add(jobId);
+    record.serverJobId = null;
+    record.serverCursor = 0;
+    runningCtrl.abort();
+    return;
+  }
+
+  for (const ch of record.chapters) {
+    if (ch.status === 'fetching') ch.status = 'pending';
+  }
+  record.serverJobId = null;
+  record.serverCursor = 0;
+  record.status = 'queued';
+  record.queueReason = null;
+  record.errorMessage = null;
+  record.finishedAt = null;
+  record.updatedAt = Date.now();
+  await persistRecord(record);
+  scheduleClientQueue();
 }
 
 export function dismissBackgroundJobById(jobId: string): void {
@@ -790,11 +865,16 @@ async function createServerJobForPending(
     throw new Error('İndirilecek bekleyen bölüm bulunamadı.');
   }
 
+  const replaceSameBook = replaceSameBookForId.delete(record.id);
+
   const res = await apiFetch('/api/scraper/jobs', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       bookTitle: record.bookTitle,
+      bookId: record.bookId,
+      sourceUrl: record.sourceUrl,
+      ...(replaceSameBook ? { replaceSameBook: true } : {}),
       initialUsedRelay: record.usedRelay,
       targets: pendingTargets
     }),
@@ -817,7 +897,12 @@ async function createServerJobForPending(
   record.serverCursor = 0;
   if (data.host) record.host = data.host;
   if (data.status === 'queued') {
-    serverQueuedById.set(record.id, { queued: true, queuePosition: null });
+    const existingQueue = serverQueuedById.get(record.id);
+    serverQueuedById.set(record.id, {
+      queued: true,
+      queuePosition: null,
+      queuedSince: existingQueue?.queued ? existingQueue.queuedSince : Date.now()
+    });
     currentTitleById.set(record.id, 'Sunucu kuyruğunda sıra bekleniyor...');
   } else {
     serverQueuedById.delete(record.id);
@@ -903,6 +988,48 @@ async function executeServerBackedJob(
     let cachedActiveTerms: BookTermRule[] = record.termDictionary || [];
     let termsFetchedFromBook = false;
 
+    // If resuming after a page refresh (F5), check if the previous serverJobId is still actively running (<30s)
+    if (pendingReattachIds.delete(record.id) && record.serverJobId && !signal.aborted) {
+      const candidateServerId = record.serverJobId;
+      let canReattach = false;
+      const probeCtrl = new AbortController();
+      const onParentAbort = () => probeCtrl.abort();
+      signal.addEventListener('abort', onParentAbort, { once: true });
+      const probeTimer = window.setTimeout(() => probeCtrl.abort(), REATTACH_PROBE_TIMEOUT_MS);
+
+      try {
+        const probeRes = await apiFetch(
+          `/api/scraper/jobs/${encodeURIComponent(candidateServerId)}?since=${record.serverCursor}&limit=1`,
+          { signal: probeCtrl.signal }
+        );
+        if (probeRes.ok) {
+          const probeSnap = await readApiJson<ServerJobPollResponse>(probeRes);
+          const recentlyActive =
+            typeof probeSnap.lastActivityAt === 'number' &&
+            Date.now() - probeSnap.lastActivityAt <= REATTACH_ACTIVE_WINDOW_MS;
+          if (probeSnap.status === 'running' && recentlyActive) {
+            canReattach = true;
+          }
+        }
+      } catch {
+        canReattach = false;
+      } finally {
+        window.clearTimeout(probeTimer);
+        signal.removeEventListener('abort', onParentAbort);
+      }
+
+      if (!canReattach && !signal.aborted) {
+        void stopServerJobOnServer(candidateServerId, record.bookId, record.host);
+        record.serverJobId = null;
+        record.serverCursor = 0;
+        for (const ch of record.chapters) {
+          if (ch.status === 'fetching') ch.status = 'pending';
+        }
+        replaceSameBookForId.add(record.id);
+        await persistRecord(record);
+      }
+    }
+
     while (!signal.aborted && !deletedBookIds.has(record.bookId)) {
       const remaining = record.chapters.filter(
         (ch) => ch.status === 'pending' || ch.status === 'fetching'
@@ -951,12 +1078,13 @@ async function executeServerBackedJob(
       }
 
       if (pollRes.status === 404) {
-        // Server memory queue restarted or expired; recreate seamlessly for remaining chapters
+        // Server memory queue restarted or expired; recreate seamlessly with replaceSameBook
         record.serverJobId = null;
         record.serverCursor = 0;
         for (const ch of record.chapters) {
           if (ch.status === 'fetching') ch.status = 'pending';
         }
+        replaceSameBookForId.add(record.id);
         await persistRecord(record);
         serverRecreates++;
         if (serverRecreates > 3) {
@@ -999,7 +1127,11 @@ async function executeServerBackedJob(
           typeof snapshot.queuePosition === 'number' && snapshot.queuePosition > 0
             ? snapshot.queuePosition
             : null;
-        serverQueuedById.set(record.id, { queued: true, queuePosition: nextPos });
+        serverQueuedById.set(record.id, {
+          queued: true,
+          queuePosition: nextPos,
+          queuedSince: prevServerQueue?.queued ? prevServerQueue.queuedSince : Date.now()
+        });
         currentTitleById.set(
           record.id,
           nextPos && nextPos > 1
@@ -1141,6 +1273,9 @@ async function executeServerBackedJob(
     }
 
     if (signal.aborted) {
+      if (restartingJobIds.has(record.id)) {
+        return;
+      }
       if (record.serverJobId) {
         const toStop = record.serverJobId;
         record.serverJobId = null;
@@ -1220,6 +1355,9 @@ async function executeServerBackedJob(
     }
 
     if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      if (restartingJobIds.has(record.id)) {
+        return;
+      }
       if (record.serverJobId) {
         const toStop = record.serverJobId;
         record.serverJobId = null;
@@ -1261,6 +1399,20 @@ async function executeServerBackedJob(
     }
     currentTitleById.delete(record.id);
     serverQueuedById.delete(record.id);
+    if (restartingJobIds.delete(record.id)) {
+      for (const ch of record.chapters) {
+        if (ch.status === 'fetching') ch.status = 'pending';
+      }
+      record.serverJobId = null;
+      record.serverCursor = 0;
+      record.status = 'queued';
+      record.queueReason = null;
+      record.errorMessage = null;
+      record.finishedAt = null;
+      record.updatedAt = Date.now();
+      replaceSameBookForId.add(record.id);
+      void persistRecord(record);
+    }
     scheduleClientQueue();
   }
 }
@@ -1446,8 +1598,17 @@ export async function resumeInterruptedDownloadJob(jobId: string): Promise<void>
 
   deletedBookIds.delete(existing.bookId);
   existing.blockedByCloudflare = false;
-  existing.serverJobId = null;
-  existing.serverCursor = 0;
+  if (!wasCloudflareBlocked && existing.serverJobId) {
+    // Keep serverJobId so executeServerBackedJob can probe & re-attach if still actively running
+    pendingReattachIds.add(existing.id);
+  } else {
+    if (existing.serverJobId) {
+      void stopServerJobOnServer(existing.serverJobId, existing.bookId, existing.host);
+    }
+    existing.serverJobId = null;
+    existing.serverCursor = 0;
+    replaceSameBookForId.add(existing.id);
+  }
   existing.status = 'queued';
   existing.queueReason = null;
   existing.errorMessage = null;

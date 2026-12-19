@@ -15,6 +15,7 @@ import {
 import {
   acknowledgeServerScrapeJob,
   createServerScrapeJob,
+  forceClearScrapeQueue,
   pollServerScrapeJob,
   stopServerScrapeJob
 } from './server/scrapeQueue.ts';
@@ -1816,6 +1817,23 @@ async function startServer() {
         return;
       }
       res.json({ ok: true });
+    }
+  );
+
+  app.post(
+    '/api/scrape/force-clear',
+    scraperRateLimiter,
+    requireOptionalAccessPin,
+    (req, res) => {
+      const host =
+        typeof req.body?.host === 'string' ? req.body.host.trim().slice(0, 120) : undefined;
+      const bookId =
+        typeof req.body?.bookId === 'string' ? req.body.bookId.trim().slice(0, 120) : undefined;
+      const cleared = forceClearScrapeQueue({
+        ...(host ? { host } : {}),
+        ...(bookId ? { bookId } : {})
+      });
+      res.json({ ok: true, cleared });
     }
   );
 

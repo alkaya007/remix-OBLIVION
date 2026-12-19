@@ -23,6 +23,9 @@ export type ServerScrapeJobStatus = 'queued' | 'running' | 'completed' | 'stoppe
 export interface ServerScrapeJob {
   id: string;
   host: string;
+  bookId: string | null;
+  sourceUrl: string | null;
+  sourcePrefix: string | null;
   bookTitle: string;
   status: ServerScrapeJobStatus;
   targets: ServerScrapeTarget[];
@@ -38,6 +41,7 @@ export interface ServerScrapeJob {
   aborted: boolean;
   createdAt: number;
   updatedAt: number;
+  lastActivityAt: number;
   lastPolledAt: number;
   finishedAt: number | null;
   errorMessage: string | null;
@@ -47,6 +51,12 @@ const MAX_PARALLEL_DISTINCT_HOSTS = 3;
 const MAX_TARGETS_PER_JOB = 4000;
 const JOB_TTL_AFTER_FINISH_MS = 2 * 60 * 60_000;
 const JOB_TTL_STALE_MS = 6 * 60 * 60_000;
+const ZOMBIE_ACTIVITY_TIMEOUT_MS = 90_000;
+const ZOMBIE_POLL_TIMEOUT_MS = 60_000;
+const WATCHDOG_INTERVAL_MS = 30_000;
+const WATCHDOG_STALE_ACTIVITY_MS = 120_000;
+const WATCHDOG_STALE_POLL_MS = 180_000;
+const CHAPTER_FETCH_TIMEOUT_MS = 25_000;
 
 const jobs = new Map<string, ServerScrapeJob>();
 const jobAbortControllers = new Map<string, AbortController>();
@@ -58,6 +68,43 @@ function normalizeHost(rawUrl: string): string {
     return new URL(rawUrl).hostname.replace(/^www\./i, '').toLowerCase() || 'unknown';
   } catch {
     return 'unknown';
+  }
+}
+
+function extractSourcePrefix(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.replace(/^www\./i, '').toLowerCase();
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (segments.length >= 2) {
+      return `${host}/${segments.slice(0, -1).join('/').toLowerCase()}`;
+    }
+    if (segments.length === 1) {
+      return `${host}/${segments[0].toLowerCase()}`;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function evictJobLock(job: ServerScrapeJob, reason: string): void {
+  abortJob(job);
+  const now = Date.now();
+  if (job.status === 'queued' || job.status === 'running') {
+    job.status = 'stopped';
+    job.finishedAt = now;
+    job.updatedAt = now;
+    job.errorMessage = reason;
+  }
+  jobAbortControllers.delete(job.id);
+  const qIdx = pendingQueue.indexOf(job.id);
+  if (qIdx >= 0) {
+    pendingQueue.splice(qIdx, 1);
+  }
+  if (runningByHost.get(job.host) === job.id) {
+    runningByHost.delete(job.host);
   }
 }
 
@@ -132,11 +179,66 @@ function scheduleQueue(): void {
     const job = jobs.get(jobId);
     if (!job || job.aborted) continue;
 
+    const now = Date.now();
     runningByHost.set(job.host, job.id);
     job.status = 'running';
-    job.updatedAt = Date.now();
+    job.updatedAt = now;
+    job.lastActivityAt = now;
     void executeServerJob(job);
   }
+}
+
+function withFetchTimeoutAndAbort<T>(
+  promise: Promise<T>,
+  job: ServerScrapeJob,
+  timeoutMs: number
+): Promise<T> {
+  const signal = jobAbortControllers.get(job.id)?.signal;
+  if (job.aborted || signal?.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(new Error('İndirme durduruldu.'));
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error('İndirme durduruldu.'));
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new ScraperError('Bölüm indirme isteği zaman aşımına uğradı (25 sn).', 504));
+    }, timeoutMs);
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      }
+    );
+  });
 }
 
 async function fetchOneTargetWithRetry(
@@ -152,7 +254,11 @@ async function fetchOneTargetWithRetry(
       throw new Error('İndirme durduruldu.');
     }
     try {
-      const result = await fetchChapterContent(targetUrl, { maxRetries: 0 });
+      const result = await withFetchTimeoutAndAbort(
+        fetchChapterContent(targetUrl, { maxRetries: 0 }),
+        job,
+        CHAPTER_FETCH_TIMEOUT_MS
+      );
       if (result.usedRelay && !job.usedRelay) {
         job.usedRelay = true;
       }
@@ -239,7 +345,9 @@ async function executeServerJob(job: ServerScrapeJob): Promise<void> {
 
           job.done += 1;
           job.savedCount += 1;
-          job.updatedAt = Date.now();
+          const savedAt = Date.now();
+          job.updatedAt = savedAt;
+          job.lastActivityAt = savedAt;
           job.updates.push({
             seq: ++job.nextSeq,
             index: target.index,
@@ -260,7 +368,9 @@ async function executeServerJob(job: ServerScrapeJob): Promise<void> {
 
           job.done += 1;
           job.failedCount += 1;
-          job.updatedAt = Date.now();
+          const failedAt = Date.now();
+          job.updatedAt = failedAt;
+          job.lastActivityAt = failedAt;
           job.updates.push({
             seq: ++job.nextSeq,
             index: target.index,
@@ -333,6 +443,9 @@ async function executeServerJob(job: ServerScrapeJob): Promise<void> {
 
 export async function createServerScrapeJob(params: {
   bookTitle: string;
+  bookId?: string | null;
+  sourceUrl?: string | null;
+  replaceSameBook?: boolean;
   initialUsedRelay?: boolean;
   targets: ServerScrapeTarget[];
 }): Promise<ServerScrapeJob> {
@@ -382,11 +495,86 @@ export async function createServerScrapeJob(params: {
   const host = normalizeHost(sanitizedTargets[0].url);
   const now = Date.now();
   const id = `sjob_${crypto.randomUUID().replace(/-/g, '')}`;
+  const cleanBookTitle = (params.bookTitle || 'Web Romanı').trim().slice(0, 220);
+  const cleanBookId =
+    typeof params.bookId === 'string' && params.bookId.trim()
+      ? params.bookId.trim().slice(0, 120)
+      : null;
+  const cleanSourceUrl =
+    typeof params.sourceUrl === 'string' && params.sourceUrl.trim()
+      ? params.sourceUrl.trim().slice(0, 600)
+      : null;
+  const sourcePrefix =
+    extractSourcePrefix(cleanSourceUrl) || extractSourcePrefix(sanitizedTargets[0].url);
+  const incomingUrlSample = new Set(sanitizedTargets.slice(0, 40).map((t) => t.url));
+
+  const isSameBookJob = (existing: ServerScrapeJob): boolean => {
+    if (cleanBookId && existing.bookId && cleanBookId === existing.bookId) {
+      return true;
+    }
+    if (cleanSourceUrl && existing.sourceUrl && cleanSourceUrl === existing.sourceUrl) {
+      return true;
+    }
+    if (sourcePrefix && existing.sourcePrefix && sourcePrefix === existing.sourcePrefix) {
+      return true;
+    }
+    if (existing.targets.some((t) => incomingUrlSample.has(t.url))) {
+      return true;
+    }
+    if (
+      cleanBookTitle &&
+      cleanBookTitle !== 'Web Romanı' &&
+      existing.host === host &&
+      existing.bookTitle.toLowerCase() === cleanBookTitle.toLowerCase()
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  // Zombie-lock eviction: if runningByHost holds a same-book or stale lock, abort & free it immediately
+  const activeHostJobId = runningByHost.get(host);
+  if (activeHostJobId) {
+    const activeJob = jobs.get(activeHostJobId);
+    if (!activeJob || activeJob.aborted || activeJob.status !== 'running') {
+      runningByHost.delete(host);
+    } else {
+      const sameBook = isSameBookJob(activeJob);
+      const activityStale = now - activeJob.lastActivityAt > ZOMBIE_ACTIVITY_TIMEOUT_MS;
+      const pollStale = now - activeJob.lastPolledAt > ZOMBIE_POLL_TIMEOUT_MS;
+      if (sameBook || activityStale || pollStale) {
+        evictJobLock(
+          activeJob,
+          sameBook
+            ? 'Aynı kitap için yeni indirme başlatıldığı için önceki iş durduruldu.'
+            : 'Bayat sunucu kilidi otomatik olarak serbest bırakıldı.'
+        );
+      }
+    }
+  }
+
+  // Also evict any duplicate queued jobs for the same book so the fresh job starts right away
+  for (let i = pendingQueue.length - 1; i >= 0; i--) {
+    const queuedJob = jobs.get(pendingQueue[i]);
+    if (!queuedJob) {
+      pendingQueue.splice(i, 1);
+      continue;
+    }
+    if (queuedJob.host === host && isSameBookJob(queuedJob)) {
+      evictJobLock(
+        queuedJob,
+        'Aynı kitap için yeni indirme başlatıldığı için önceki kuyruk kaydı kaldırıldı.'
+      );
+    }
+  }
 
   const job: ServerScrapeJob = {
     id,
     host,
-    bookTitle: (params.bookTitle || 'Web Romanı').trim().slice(0, 220),
+    bookId: cleanBookId,
+    sourceUrl: cleanSourceUrl,
+    sourcePrefix,
+    bookTitle: cleanBookTitle,
     status: 'queued',
     targets: sanitizedTargets,
     done: 0,
@@ -401,6 +589,7 @@ export async function createServerScrapeJob(params: {
     aborted: false,
     createdAt: now,
     updatedAt: now,
+    lastActivityAt: now,
     lastPolledAt: now,
     finishedAt: null,
     errorMessage: null
@@ -434,6 +623,7 @@ export function pollServerScrapeJob(
   hasMore: boolean;
   updates: ServerScrapeUpdate[];
   errorMessage: string | null;
+  lastActivityAt: number;
 } | null {
   const job = jobs.get(jobId);
   if (!job) return null;
@@ -465,7 +655,8 @@ export function pollServerScrapeJob(
     latestSeq: job.nextSeq,
     hasMore: pending.length > slice.length,
     updates: slice,
-    errorMessage: job.errorMessage
+    errorMessage: job.errorMessage,
+    lastActivityAt: job.lastActivityAt
   };
 }
 
@@ -483,21 +674,82 @@ export function acknowledgeServerScrapeJob(jobId: string, upToSeq: number): bool
 export function stopServerScrapeJob(jobId: string): boolean {
   const job = jobs.get(jobId);
   if (!job) return false;
-  abortJob(job);
-  if (job.status === 'queued' || job.status === 'running') {
-    job.status = 'stopped';
-    job.finishedAt = Date.now();
-    job.updatedAt = job.finishedAt;
-    jobAbortControllers.delete(jobId);
-    const idx = pendingQueue.indexOf(jobId);
-    if (idx >= 0) pendingQueue.splice(idx, 1);
-    if (runningByHost.get(job.host) === jobId) {
-      runningByHost.delete(job.host);
-    }
-    scheduleQueue();
-  }
+  evictJobLock(job, 'İndirme durduruldu.');
+  scheduleQueue();
   return true;
 }
+
+export function forceClearScrapeQueue(options?: {
+  host?: string;
+  bookId?: string;
+}): number {
+  const targetHost =
+    typeof options?.host === 'string' && options.host.trim()
+      ? options.host.trim().replace(/^www\./i, '').toLowerCase().slice(0, 120)
+      : null;
+  const targetBookId =
+    typeof options?.bookId === 'string' && options.bookId.trim()
+      ? options.bookId.trim().slice(0, 120)
+      : null;
+
+  let cleared = 0;
+
+  for (const job of jobs.values()) {
+    if (job.status !== 'running' && job.status !== 'queued') {
+      continue;
+    }
+    const matchesFilter =
+      (!targetHost && !targetBookId) ||
+      (targetHost !== null && job.host === targetHost) ||
+      (targetBookId !== null && job.bookId !== null && job.bookId === targetBookId);
+
+    if (matchesFilter) {
+      evictJobLock(job, 'İndirme kuyruğu sıfırlandı.');
+      cleared++;
+    }
+  }
+
+  for (const [host, jobId] of Array.from(runningByHost.entries())) {
+    const matchesHost = !targetHost || host === targetHost;
+    const job = jobs.get(jobId);
+    if (!job || job.aborted || job.status !== 'running' || (matchesHost && !targetBookId)) {
+      if (runningByHost.delete(host) && (!job || (job.status !== 'running' && job.status !== 'queued'))) {
+        cleared++;
+      }
+    }
+  }
+
+  scheduleQueue();
+  return cleared;
+}
+
+// Lightweight 30s watchdog: clears stale running/queued jobs that haven't progressed (120s) or been polled (180s)
+setInterval(() => {
+  const now = Date.now();
+  let freedAny = false;
+
+  for (const job of jobs.values()) {
+    if (job.status !== 'running' && job.status !== 'queued') continue;
+    const activityExpired = now - job.lastActivityAt > WATCHDOG_STALE_ACTIVITY_MS;
+    const pollExpired = now - job.lastPolledAt > WATCHDOG_STALE_POLL_MS;
+    if (activityExpired || pollExpired) {
+      evictJobLock(job, 'Zaman aşımı nedeniyle bayat indirme işi otomatik olarak kapatıldı.');
+      freedAny = true;
+    }
+  }
+
+  for (const [host, jobId] of Array.from(runningByHost.entries())) {
+    const activeJob = jobs.get(jobId);
+    if (!activeJob || activeJob.aborted || activeJob.status !== 'running') {
+      runningByHost.delete(host);
+      freedAny = true;
+    }
+  }
+
+  if (freedAny) {
+    scheduleQueue();
+  }
+}, WATCHDOG_INTERVAL_MS).unref();
 
 setInterval(() => {
   const now = Date.now();

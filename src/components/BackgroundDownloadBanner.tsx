@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Bell,
   BookOpen,
@@ -8,11 +8,15 @@ import {
   Copy,
   Loader2,
   Play,
+  RotateCcw,
   ShieldAlert,
   Square,
   X
 } from 'lucide-react';
-import type { BackgroundDownloadJob } from '../services/backgroundScraper';
+import {
+  forceClearAndRestartDownloadJob,
+  type BackgroundDownloadJob
+} from '../services/backgroundScraper';
 import { generateNovelBookmarklet } from '../services/bookmarkletGenerator';
 import {
   getDownloadNotificationPermission,
@@ -68,6 +72,8 @@ export function BackgroundDownloadBanner({
   );
   const [requestingNotif, setRequestingNotif] = useState(false);
   const [copiedBmJobId, setCopiedBmJobId] = useState<string | null>(null);
+  const [resettingJobId, setResettingJobId] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const effectiveJobs = (jobs && jobs.length > 0 ? jobs : job ? [job] : []).filter((item) => {
     if (!item || item.status === 'idle') return false;
@@ -75,6 +81,19 @@ export function BackgroundDownloadBanner({
     const hasSaved = Boolean(item.bookId && item.savedCount > 0);
     return isRunningOrQueued || hasSaved || item.status === 'error';
   });
+
+  const hasAnyServerQueued = effectiveJobs.some(
+    (j) => j.status === 'running' && Boolean(j.serverQueued)
+  );
+
+  useEffect(() => {
+    if (!hasAnyServerQueued) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [hasAnyServerQueued]);
 
   const hasAnyActive = effectiveJobs.some(
     (j) => j.status === 'running' || j.status === 'queued'
@@ -88,6 +107,22 @@ export function BackgroundDownloadBanner({
   if (effectiveJobs.length === 0 && interruptedJobs.length === 0) {
     return null;
   }
+
+  const handleForceClearAndRestart = async (jobId: string) => {
+    if (resettingJobId === jobId) return;
+    setResettingJobId(jobId);
+    try {
+      await forceClearAndRestartDownloadJob(jobId);
+      onShowToast?.('Sunucu kuyruğu sıfırlandı, indirme yeniden başlatılıyor.');
+    } catch (err) {
+      onShowToast?.(
+        err instanceof Error ? err.message : 'Sunucu kuyruğu sıfırlanamadı.',
+        true
+      );
+    } finally {
+      setResettingJobId((prev) => (prev === jobId ? null : prev));
+    }
+  };
 
   const handleEnableNotifications = async () => {
     setRequestingNotif(true);
@@ -312,7 +347,27 @@ export function BackgroundDownloadBanner({
                 </div>
               </div>
 
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {isRunning &&
+                  item.serverQueued &&
+                  typeof item.serverQueuedSince === 'number' &&
+                  nowMs - item.serverQueuedSince >= 20_000 && (
+                    <button
+                      type="button"
+                      disabled={resettingJobId === item.id}
+                      onClick={() => void handleForceClearAndRestart(item.id)}
+                      className="min-h-[38px] px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 text-amber-200 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap disabled:opacity-60"
+                    >
+                      <RotateCcw
+                        className={`w-3.5 h-3.5 ${resettingJobId === item.id ? 'animate-spin' : ''}`}
+                        aria-hidden="true"
+                      />
+                      <span>
+                        {resettingJobId === item.id ? 'Sıfırlanıyor...' : 'Kuyruğu Sıfırla ve Başlat'}
+                      </span>
+                    </button>
+                  )}
+
                 {hasSavedChapters && onOpenBook && item.bookId && (
                   <button
                     type="button"
