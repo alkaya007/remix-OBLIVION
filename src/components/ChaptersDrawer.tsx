@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { BookOpen, Check, CheckCircle2, Circle, Compass, X } from 'lucide-react';
+import { BookOpen, Check, CheckCircle2, Circle, Compass, Search, X } from 'lucide-react';
 import type { ChapterMeta } from '../types';
 
 type ChapterFilter = 'all' | 'unread' | 'read';
@@ -26,7 +26,10 @@ export function ChaptersDrawer({
   onMarkPreviousRead
 }: ChaptersDrawerProps) {
   const [filter, setFilter] = useState<ChapterFilter>('all');
+  const [searchQuery, setSearchQuery] = useState('');
   const activeItemRef = useRef<HTMLLIElement>(null);
+  const asideRef = useRef<HTMLElement>(null);
+  const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
 
   const readSet = useMemo(() => new Set(readChapters), [readChapters]);
   const readCount = readSet.size;
@@ -41,14 +44,22 @@ export function ChaptersDrawer({
   }, [currentChapterIndex, readSet]);
 
   const filteredChapters = useMemo(() => {
-    if (filter === 'read') {
-      return chapters.filter((ch) => readSet.has(ch.index));
-    }
-    if (filter === 'unread') {
-      return chapters.filter((ch) => !readSet.has(ch.index));
-    }
-    return chapters;
-  }, [chapters, filter, readSet]);
+    const base =
+      filter === 'read'
+        ? chapters.filter((ch) => readSet.has(ch.index))
+        : filter === 'unread'
+        ? chapters.filter((ch) => !readSet.has(ch.index))
+        : chapters;
+
+    const trimmed = searchQuery.trim().toLocaleLowerCase('tr');
+    if (!trimmed) return base;
+    const numericQuery = trimmed.replace(/^#/, '');
+    return base.filter((ch) => {
+      const displayNo = String(ch.index + 1);
+      const titleLower = (ch.title || '').toLocaleLowerCase('tr');
+      return displayNo.includes(numericQuery) || titleLower.includes(trimmed);
+    });
+  }, [chapters, filter, readSet, searchQuery]);
 
   useEffect(() => {
     if (!open) return;
@@ -58,20 +69,67 @@ export function ChaptersDrawer({
     return () => window.clearTimeout(timer);
   }, [open]);
 
+  // Passive swipe-right-to-close gesture on the drawer
+  useEffect(() => {
+    const el = asideRef.current;
+    if (!el || !open) return;
+
+    const handleTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1) {
+        swipeStartRef.current = null;
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (target && target.closest('input, textarea')) {
+        swipeStartRef.current = null;
+        return;
+      }
+      const t = e.touches[0];
+      swipeStartRef.current = { x: t.clientX, y: t.clientY };
+    };
+
+    const handleTouchEnd = (e: TouchEvent) => {
+      const start = swipeStartRef.current;
+      swipeStartRef.current = null;
+      if (!start || e.changedTouches.length === 0) return;
+      const t = e.changedTouches[0];
+      const dx = t.clientX - start.x;
+      const dy = t.clientY - start.y;
+      if (dx >= 60 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+        onClose();
+      }
+    };
+
+    const handleTouchCancel = () => {
+      swipeStartRef.current = null;
+    };
+
+    el.addEventListener('touchstart', handleTouchStart, { passive: true });
+    el.addEventListener('touchend', handleTouchEnd, { passive: true });
+    el.addEventListener('touchcancel', handleTouchCancel, { passive: true });
+    return () => {
+      el.removeEventListener('touchstart', handleTouchStart);
+      el.removeEventListener('touchend', handleTouchEnd);
+      el.removeEventListener('touchcancel', handleTouchCancel);
+    };
+  }, [onClose, open]);
+
   return (
     <div
-      className={`fixed inset-0 z-50 transition-opacity duration-200 ${
+      className={`fixed inset-0 z-50 transition-opacity duration-250 ${
         open ? 'opacity-100 pointer-events-auto bg-black/70 backdrop-blur-xs' : 'opacity-0 pointer-events-none bg-black/0'
       }`}
       role="dialog"
       aria-modal="true"
       aria-labelledby="drawer-title"
+      aria-hidden={!open}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <aside
-        className={`fixed top-0 bottom-0 right-0 w-[88%] max-w-[390px] bg-[#12101E]/95 backdrop-blur-xl border-l border-[#2A2442] flex flex-col shadow-2xl pt-[var(--safe-top)] pb-[var(--safe-bottom)] transition-transform duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+        ref={asideRef}
+        className={`fixed top-0 bottom-0 right-0 w-[86%] max-w-[380px] bg-[#12101E]/96 cream:bg-[#FBF7F0]/98 backdrop-blur-xl border-l border-[#2A2442] cream:border-[#E2D8C8] flex flex-col shadow-2xl pt-[var(--safe-top)] pb-[var(--safe-bottom)] transition-transform duration-250 ease-out ${
           open ? 'translate-x-0' : 'translate-x-full'
         }`}
       >
@@ -109,6 +167,31 @@ export function ChaptersDrawer({
                 style={{ width: `${readPct}%` }}
               />
             </div>
+          </div>
+
+          <div className="relative">
+            <Search
+              className="w-3.5 h-3.5 text-[#64748B] cream:text-[#8C7F73] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+              aria-hidden="true"
+            />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Bölüm no veya başlık ara..."
+              aria-label="Bölüm listesinde ara"
+              className="w-full min-h-[36px] bg-[#09080E] cream:bg-[#FFFFFF] text-[#E2E8F0] cream:text-[#241E1A] placeholder:text-[#64748B] cream:placeholder:text-[#8C7F73] border border-[#2A2442] cream:border-[#E2D8C8] focus:border-[#8B5CF6] rounded-lg pl-8 pr-8 py-1.5 text-xs outline-none transition-colors"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="Bölüm aramasını temizle"
+                className="w-7 h-7 rounded-md flex items-center justify-center text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#1A172B] absolute right-1 top-1/2 -translate-y-1/2 transition-colors"
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            )}
           </div>
 
           <div
@@ -185,6 +268,10 @@ export function ChaptersDrawer({
             filteredChapters.map((ch) => {
               const isCurrent = ch.index === currentChapterIndex;
               const isRead = readSet.has(ch.index);
+              const isTranslated =
+                ch.status === 'translated' ||
+                ch.translationStatus === 'translated' ||
+                Boolean(ch.isTranslated);
 
               let rowClasses =
                 'bg-transparent hover:bg-[#1A172B]/80 border-transparent text-[#CBD5E1]';
@@ -214,7 +301,7 @@ export function ChaptersDrawer({
                         onSelectChapter(ch.index);
                       }
                     }}
-                    className="flex-1 min-w-0 min-h-[48px] px-3 py-2.5 flex items-center gap-3 text-left"
+                    className="flex-1 min-w-0 min-h-[48px] px-3 py-2.5 flex items-center gap-2.5 text-left"
                   >
                     <span className={`text-xs min-w-[28px] tabular-nums ${indexClasses}`}>
                       {ch.index + 1}
@@ -222,17 +309,24 @@ export function ChaptersDrawer({
 
                     <span className="flex-1 truncate text-sm">{ch.title}</span>
 
-                    {isCurrent && (
-                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#C4B5FD] shrink-0">
-                        <BookOpen className="w-3.5 h-3.5 text-[#A855F7]" aria-hidden="true" />
-                        <span>Okunuyor</span>
-                      </span>
-                    )}
-                    {!isCurrent && isRead && (
-                      <span className="text-[11px] font-medium text-emerald-400/90 shrink-0">
-                        Okundu
-                      </span>
-                    )}
+                    <span className="inline-flex items-center gap-1.5 shrink-0">
+                      {isTranslated && (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/12 border border-emerald-500/35 text-[10px] font-semibold text-emerald-300">
+                          TR
+                        </span>
+                      )}
+                      {isCurrent && (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#C4B5FD]">
+                          <BookOpen className="w-3.5 h-3.5 text-[#A855F7]" aria-hidden="true" />
+                          <span>Okunuyor</span>
+                        </span>
+                      )}
+                      {!isCurrent && isRead && (
+                        <span className="text-[11px] font-medium text-emerald-400/90">
+                          Okundu
+                        </span>
+                      )}
+                    </span>
                   </button>
 
                   <button
@@ -271,6 +365,7 @@ export function ChaptersDrawer({
             type="button"
             onClick={() => {
               setFilter('all');
+              setSearchQuery('');
               window.setTimeout(() => {
                 activeItemRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
               }, 30);

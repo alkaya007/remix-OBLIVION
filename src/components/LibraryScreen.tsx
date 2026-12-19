@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   DatabaseBackup,
   Languages,
@@ -23,6 +23,7 @@ import { useBookCoverState } from '../utils/useBookCoverUrl';
 import { BackgroundDownloadBanner } from './BackgroundDownloadBanner';
 import { DesktopTopTabs, type MainTab } from './MainTabBar';
 import { PWAInstallButton } from './PWAInstallButton';
+import { LibraryThemeRatingBadge } from './SealRating';
 import { TranslationBanner } from './TranslationBanner';
 
 function LibraryBookCover({ book }: { book: Book }) {
@@ -51,10 +52,10 @@ function LibraryBookCover({ book }: { book: Book }) {
 
   return (
     <div className="w-full h-full p-4 flex flex-col justify-between bg-gradient-to-br from-[#1C1630] via-[#12101E] to-[#09080E]">
-      <div className="font-brand-gothic text-sm font-semibold leading-snug text-[#E2E8F0] line-clamp-4">
+      <div className="font-brand-gothic text-sm font-semibold leading-snug text-[#E2E8F0] cream:text-[#F8FAFC] line-clamp-4">
         {book.title}
       </div>
-      <div className="text-xs text-[#94A3B8] truncate">
+      <div className="text-xs text-[#94A3B8] cream:text-[#CBD5E1] truncate">
         {book.author || 'Bilinmeyen Yazar'}
       </div>
     </div>
@@ -63,10 +64,9 @@ function LibraryBookCover({ book }: { book: Book }) {
 
 type ShelfFilter = 'all' | ReadingShelfStatus;
 
-const SHELF_TABS: Array<{ id: ShelfFilter; label: string }> = [
-  { id: 'all', label: 'Tümü' },
+const SHELF_SECONDARY_TABS: Array<{ id: ReadingShelfStatus; label: string }> = [
   { id: 'reading', label: 'Okunuyor' },
-  { id: 'awaiting_update', label: 'Güncel Bekliyor' },
+  { id: 'awaiting_update', label: 'Askıda' },
   { id: 'completed', label: 'Bitti' }
 ];
 
@@ -111,6 +111,7 @@ interface LibraryScreenProps {
   onChangeShelfStatus: (bookId: string, status: ReadingShelfStatus) => void;
   onOpenBackup: () => void;
   onOpenSettings: () => void;
+  swipeDisabled?: boolean;
 }
 
 export function LibraryScreen({
@@ -147,12 +148,100 @@ export function LibraryScreen({
   onDeleteBook,
   onChangeShelfStatus,
   onOpenBackup,
-  onOpenSettings
+  onOpenSettings,
+  swipeDisabled = false
 }: LibraryScreenProps) {
+  const sectionRef = useRef<HTMLElement>(null);
+  const swipeStateRef = useRef<{ startX: number; startY: number; active: boolean } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [shelfFilter, setShelfFilter] = useState<ShelfFilter>('all');
   const dragDepthRef = useRef(0);
+
+  // Passive swipe-left gesture on Library screen to open "Web'den Ekle" tab
+  useEffect(() => {
+    const el = sectionRef.current;
+    if (!el) return;
+
+    const hasOpenModal = () =>
+      Boolean(document.querySelector('[role="dialog"][aria-modal="true"]:not([aria-hidden="true"])'));
+
+    const onTouchStart = (e: TouchEvent) => {
+      swipeStateRef.current = null;
+      if (swipeDisabled || activeTab !== 'library') return;
+      if (e.touches.length !== 1) return;
+      if (hasOpenModal()) return;
+      const sel = window.getSelection();
+      if (sel && sel.toString().trim().length > 0) return;
+
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest(
+          'input, textarea, select, button, a, [role="dialog"], [role="menu"], [data-swipe-ignore="true"]'
+        )
+      ) {
+        return;
+      }
+
+      const touch = e.touches[0];
+      const viewportW = window.innerWidth || document.documentElement.clientWidth || 0;
+      if (touch.clientX < 18 || (viewportW > 0 && touch.clientX > viewportW - 18)) {
+        return;
+      }
+
+      swipeStateRef.current = {
+        startX: touch.clientX,
+        startY: touch.clientY,
+        active: true
+      };
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      const state = swipeStateRef.current;
+      if (!state || !state.active) return;
+      if (e.touches.length !== 1) {
+        state.active = false;
+        return;
+      }
+      const touch = e.touches[0];
+      const dx = touch.clientX - state.startX;
+      const dy = touch.clientY - state.startY;
+      if (Math.abs(dy) > 28 && Math.abs(dy) > Math.abs(dx)) {
+        state.active = false;
+      }
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      const state = swipeStateRef.current;
+      swipeStateRef.current = null;
+      if (!state || !state.active || swipeDisabled || activeTab !== 'library') return;
+      if (hasOpenModal()) return;
+      const touch = e.changedTouches[0];
+      if (!touch) return;
+
+      const dx = touch.clientX - state.startX;
+      const dy = touch.clientY - state.startY;
+      if (dx < -75 && Math.abs(dx) > Math.abs(dy) * 1.7) {
+        onChangeTab('scraper');
+      }
+    };
+
+    const onTouchCancel = () => {
+      swipeStateRef.current = null;
+    };
+
+    el.addEventListener('touchstart', onTouchStart, { passive: true });
+    el.addEventListener('touchmove', onTouchMove, { passive: true });
+    el.addEventListener('touchend', onTouchEnd, { passive: true });
+    el.addEventListener('touchcancel', onTouchCancel, { passive: true });
+
+    return () => {
+      el.removeEventListener('touchstart', onTouchStart);
+      el.removeEventListener('touchmove', onTouchMove);
+      el.removeEventListener('touchend', onTouchEnd);
+      el.removeEventListener('touchcancel', onTouchCancel);
+    };
+  }, [activeTab, onChangeTab, swipeDisabled]);
 
   const shelfCounts = useMemo(() => {
     const counts: Record<ShelfFilter, number> = {
@@ -217,6 +306,7 @@ export function LibraryScreen({
 
   return (
     <section
+      ref={sectionRef}
       className="min-h-dvh w-full max-w-full overflow-x-clip flex flex-col oblivion-backdrop pb-[calc(82px+var(--safe-bottom))] md:pb-8"
       aria-label="Kütüphane"
       onDragEnter={handleDragEnter}
@@ -275,7 +365,7 @@ export function LibraryScreen({
             disabled={radarSnapshot.running}
             onClick={onCheckAllUpdates}
             aria-label="Tümünü Denetle"
-            title="Okunuyor ve Güncel Bekliyor serilerinde yeni bölüm ara"
+            title="Okunuyor ve Askıda serilerinde yeni bölüm ara"
             className="min-h-[40px] min-w-[40px] sm:min-h-[42px] sm:px-3 rounded-xl bg-[#12101E]/85 hover:bg-[#1A172B] disabled:opacity-75 border border-[#2A2442] hover:border-[#8B5CF6]/55 text-[#E2E8F0] text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
           >
             {radarSnapshot.running ? (
@@ -398,35 +488,54 @@ export function LibraryScreen({
             </button>
           </div>
 
-          <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-2.5 max-w-full">
+          <div className="flex flex-col gap-2.5 w-full max-w-full">
             {books.length > 0 && (
               <div
                 role="tablist"
                 aria-label="Kütüphane Rafları"
-                className="w-full sm:w-auto grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-1 p-1 rounded-xl bg-[#09080E]/90 border border-[#2A2442]"
+                className="w-full p-1.5 rounded-2xl bg-[#09080E]/90 border border-[#2A2442] space-y-2"
               >
-                {SHELF_TABS.map((tab) => {
-                  const active = shelfFilter === tab.id;
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={active}
-                      onClick={() => setShelfFilter(tab.id)}
-                      className={`min-h-[36px] px-2 sm:px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center justify-center gap-1 transition-all whitespace-nowrap ${
-                        active
-                          ? 'bg-[#8B5CF6]/25 border border-[#8B5CF6]/55 text-[#E2E8F0] shadow-[0_0_12px_rgba(139,92,246,0.22)]'
-                          : 'border border-transparent text-[#94A3B8] hover:text-[#E2E8F0]'
-                      }`}
-                    >
-                      <span>{tab.label}</span>
-                      <span className="text-[10px] opacity-80 tabular-nums">
-                        ({shelfCounts[tab.id]})
-                      </span>
-                    </button>
-                  );
-                })}
+                {/* 1. Satır: Tam Genişlikte Tümü */}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={shelfFilter === 'all'}
+                  onClick={() => setShelfFilter('all')}
+                  className={`w-full min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-all whitespace-nowrap ${
+                    shelfFilter === 'all'
+                      ? 'bg-[#8B5CF6]/25 border border-[#8B5CF6]/55 text-[#E2E8F0] shadow-[0_0_12px_rgba(139,92,246,0.22)]'
+                      : 'border border-transparent text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#1A172B]/55'
+                  }`}
+                >
+                  <span>Tümü</span>
+                  <span className="text-[11px] opacity-80 tabular-nums">({shelfCounts.all})</span>
+                </button>
+
+                {/* 2. Satır: Eşit 3 Sütun (Okunuyor / Askıda / Bitti) */}
+                <div className="grid grid-cols-3 gap-2">
+                  {SHELF_SECONDARY_TABS.map((tab) => {
+                    const active = shelfFilter === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => setShelfFilter(tab.id)}
+                        className={`w-full min-h-[38px] px-1.5 sm:px-3 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1 transition-all whitespace-nowrap overflow-hidden ${
+                          active
+                            ? 'bg-[#8B5CF6]/25 border border-[#8B5CF6]/55 text-[#E2E8F0] shadow-[0_0_12px_rgba(139,92,246,0.22)]'
+                            : 'border border-transparent text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#1A172B]/55'
+                        }`}
+                      >
+                        <span className="truncate">{tab.label}</span>
+                        <span className="text-[10px] opacity-80 tabular-nums shrink-0">
+                          ({shelfCounts[tab.id]})
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             )}
 
@@ -562,7 +671,7 @@ export function LibraryScreen({
                         e.stopPropagation();
                         onDeleteBook(book);
                       }}
-                      className="absolute top-1.5 left-1.5 w-9 h-9 rounded-full bg-[#09080E]/75 border border-[#2A2442]/80 hover:bg-red-600/85 hover:border-red-400/50 text-red-400 hover:text-white flex items-center justify-center opacity-85 group-hover:opacity-100 transition-colors"
+                      className="absolute top-1.5 left-1.5 w-9 h-9 rounded-full bg-[#09080E]/75 cream:bg-[#241E1A]/75 border border-[#2A2442]/80 cream:border-white/25 hover:bg-red-600/85 hover:border-red-400/50 text-red-400 cream:text-red-200 hover:text-white flex items-center justify-center opacity-85 group-hover:opacity-100 transition-colors"
                     >
                       <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                     </button>
@@ -615,26 +724,31 @@ export function LibraryScreen({
                         }
                         className={`w-full min-h-[28px] px-2 py-0.5 rounded-lg border text-[11px] font-medium outline-none cursor-pointer transition-colors ${SHELF_BADGE_STYLES[shelfStatus]}`}
                       >
-                        <option value="reading" className="bg-[#12101E] text-[#E2E8F0]">
+                        <option value="reading" className="bg-[#12101E] cream:bg-[#FFFFFF] text-[#E2E8F0] cream:text-[#241E1A]">
                           Okunuyor
                         </option>
-                        <option value="awaiting_update" className="bg-[#12101E] text-[#E2E8F0]">
-                          Güncel Bekliyor
+                        <option value="awaiting_update" className="bg-[#12101E] cream:bg-[#FFFFFF] text-[#E2E8F0] cream:text-[#241E1A]">
+                          Askıda
                         </option>
-                        <option value="completed" className="bg-[#12101E] text-[#E2E8F0]">
+                        <option value="completed" className="bg-[#12101E] cream:bg-[#FFFFFF] text-[#E2E8F0] cream:text-[#241E1A]">
                           Bitti
                         </option>
                       </select>
                     </div>
 
                     <div className="mt-auto pt-1 space-y-1.5">
-                      <div className="flex items-center justify-between text-[11px] text-[#94A3B8] tabular-nums">
-                        <span>
+                      <div className="flex items-center justify-between gap-1.5 text-[11px] text-[#94A3B8] tabular-nums min-w-0">
+                        <span className="truncate">
                           Bölüm {currentChapter}/{totalChapters}
                         </span>
-                        <span>
-                          {book.rating > 0 ? `★ ${book.rating} · ` : ''}
-                          {readCount > 0 ? `${readCount} okundu` : `%${pct}`}
+                        <span className="inline-flex items-center gap-1 shrink-0">
+                          {book.rating > 0 && (
+                            <>
+                              <LibraryThemeRatingBadge rating={book.rating} />
+                              <span aria-hidden="true" className="opacity-60">·</span>
+                            </>
+                          )}
+                          <span>{readCount > 0 ? `${readCount} okundu` : `%${pct}`}</span>
                         </span>
                       </div>
                       <div className="w-full h-1.5 rounded-full bg-[#09080E] border border-[#2A2442]/50 overflow-hidden">

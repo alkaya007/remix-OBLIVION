@@ -16,6 +16,7 @@ import {
   Settings,
   ShieldCheck,
   Sparkles,
+  Sun,
   Trash2,
   Type,
   Volume2,
@@ -55,11 +56,11 @@ import {
   saveAutoRadarOnStartupEnabled
 } from '../services/updateRadar';
 import { apiFetch, buildApiHeaders } from '../utils/apiAuth';
+import { useAppTheme, type AppTheme } from '../utils/theme';
 import { PWAInstallButton } from './PWAInstallButton';
 import type { StorageOverview } from '../types';
 
 const FONT_FAMILY_KEY = 'fenrir_reader_font_family';
-const READER_THEME_KEY = 'oblivion_reader_theme';
 
 function formatBytes(bytes: number | null | undefined): string {
   if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '0 B';
@@ -211,13 +212,7 @@ export function SettingsModal({
   onClose
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>('general');
-  const [readerTheme, setReaderTheme] = useState<'oblivion' | 'oled'>(() => {
-    try {
-      return localStorage.getItem(READER_THEME_KEY) === 'oled' ? 'oled' : 'oblivion';
-    } catch {
-      return 'oblivion';
-    }
-  });
+  const [readerTheme, setAppTheme] = useAppTheme();
 
   const [useSerif, setUseSerif] = useState<boolean>(() => {
     try {
@@ -297,10 +292,8 @@ export function SettingsModal({
   useEffect(() => {
     if (!open) return;
     try {
-      setReaderTheme(localStorage.getItem(READER_THEME_KEY) === 'oled' ? 'oled' : 'oblivion');
       setUseSerif(localStorage.getItem(FONT_FAMILY_KEY) !== 'sans');
     } catch {
-      setReaderTheme('oblivion');
       setUseSerif(true);
     }
     setRecapEnabled(safeReadBool(() => loadRecapSettingEnabled(), true));
@@ -373,13 +366,8 @@ export function SettingsModal({
     }
   })();
 
-  const handleSelectTheme = (next: 'oblivion' | 'oled') => {
-    setReaderTheme(next);
-    try {
-      localStorage.setItem(READER_THEME_KEY, next);
-    } catch {
-      // Ignore
-    }
+  const handleSelectTheme = (next: AppTheme) => {
+    setAppTheme(next);
   };
 
   const handleSelectFontFamily = (serif: boolean) => {
@@ -622,34 +610,86 @@ export function SettingsModal({
         <div className="p-4 sm:p-5 space-y-4 overflow-y-auto">
           {activeTab === 'general' ? (
             <>
-              {/* Default Reader Theme */}
+              {/* Default App & Reader Theme */}
               <div className="space-y-2">
-                <div className="text-xs font-semibold text-[#94A3B8]">Varsayılan Okuma Teması</div>
-                <div className="grid grid-cols-2 gap-2">
+                <div className="text-xs font-semibold text-[#94A3B8] cream:text-[#6B6056]">
+                  Uygulama ve Okuma Teması
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                   <button
                     type="button"
                     onClick={() => handleSelectTheme('oblivion')}
-                    className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-medium flex items-center gap-2 transition-colors ${
+                    className={`min-h-[52px] px-2.5 py-2 rounded-xl border text-xs font-medium flex flex-col items-center justify-center gap-1.5 transition-colors ${
                       readerTheme === 'oblivion'
-                        ? 'bg-[#8B5CF6]/20 border-[#8B5CF6]/55 text-[#E2E8F0]'
-                        : 'bg-[#0D0B16]/80 border-[#2A2442] text-[#CBD5E1] hover:bg-[#1A172B]'
+                        ? 'bg-[#8B5CF6]/20 cream:bg-[#7C3AED]/14 border-[#8B5CF6]/60 cream:border-[#7C3AED] text-[#E2E8F0] cream:text-[#241E1A]'
+                        : 'bg-[#0D0B16]/80 cream:bg-[#FFFFFF] border-[#2A2442] cream:border-[#E2D8C8] text-[#CBD5E1] cream:text-[#463C34] hover:bg-[#1A172B] cream:hover:bg-[#EFE7D9]'
                     }`}
                   >
-                    <Sparkles className="w-3.5 h-3.5 text-[#A855F7] shrink-0" aria-hidden="true" />
-                    <span>Oblivion Mor</span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span
+                        className="w-3.5 h-3.5 rounded-full bg-gradient-to-br from-[#8B5CF6] to-[#12101E] border border-[#A855F7]/75 shrink-0"
+                        aria-hidden="true"
+                      />
+                      <Sparkles className="w-3.5 h-3.5 text-[#A855F7] shrink-0" aria-hidden="true" />
+                    </span>
+                    <span className="leading-tight text-[11px] font-semibold">Oblivion Mor</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={() => handleSelectTheme('oled')}
-                    className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-medium flex items-center gap-2 transition-colors ${
+                    className={`min-h-[52px] px-2.5 py-2 rounded-xl border text-xs font-medium flex flex-col items-center justify-center gap-1.5 transition-colors ${
                       readerTheme === 'oled'
-                        ? 'bg-[#8B5CF6]/20 border-[#8B5CF6]/55 text-[#E2E8F0]'
-                        : 'bg-[#0D0B16]/80 border-[#2A2442] text-[#CBD5E1] hover:bg-[#1A172B]'
+                        ? 'bg-[#8B5CF6]/20 cream:bg-[#7C3AED]/14 border-[#8B5CF6]/60 cream:border-[#7C3AED] text-[#E2E8F0] cream:text-[#241E1A]'
+                        : 'bg-[#0D0B16]/80 cream:bg-[#FFFFFF] border-[#2A2442] cream:border-[#E2D8C8] text-[#CBD5E1] cream:text-[#463C34] hover:bg-[#1A172B] cream:hover:bg-[#EFE7D9]'
                     }`}
                   >
-                    <Moon className="w-3.5 h-3.5 text-[#C4B5FD] shrink-0" aria-hidden="true" />
-                    <span>Tam Siyah (OLED)</span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span
+                        className="w-3.5 h-3.5 rounded-full bg-black border border-[#475569] shrink-0"
+                        aria-hidden="true"
+                      />
+                      <Moon className="w-3.5 h-3.5 text-[#C4B5FD] cream:text-[#6B6056] shrink-0" aria-hidden="true" />
+                    </span>
+                    <span className="leading-tight text-[11px] font-semibold">Tam Siyah</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleSelectTheme('cream')}
+                    className={`min-h-[52px] px-2.5 py-2 rounded-xl border text-xs font-medium flex flex-col items-center justify-center gap-1.5 transition-colors ${
+                      readerTheme === 'cream'
+                        ? 'bg-[#8B5CF6]/20 cream:bg-[#7C3AED]/14 border-[#8B5CF6]/60 cream:border-[#7C3AED] text-[#E2E8F0] cream:text-[#241E1A]'
+                        : 'bg-[#0D0B16]/80 cream:bg-[#FFFFFF] border-[#2A2442] cream:border-[#E2D8C8] text-[#CBD5E1] cream:text-[#463C34] hover:bg-[#1A172B] cream:hover:bg-[#EFE7D9]'
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <span
+                        className="w-3.5 h-3.5 rounded-full bg-[#FBF7F0] border border-[#C8B9A3] shrink-0"
+                        aria-hidden="true"
+                      />
+                      <Sun className="w-3.5 h-3.5 text-amber-400 cream:text-amber-600 shrink-0" aria-hidden="true" />
+                    </span>
+                    <span className="leading-tight text-[11px] font-semibold">Krem / Kağıt</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleSelectTheme('neon-green')}
+                    className={`min-h-[52px] px-2.5 py-2 rounded-xl border text-xs font-medium flex flex-col items-center justify-center gap-1.5 transition-colors ${
+                      readerTheme === 'neon-green'
+                        ? 'bg-[#8B5CF6]/20 cream:bg-[#7C3AED]/14 border-[#8B5CF6]/60 cream:border-[#7C3AED] text-[#E2E8F0] cream:text-[#241E1A]'
+                        : 'bg-[#0D0B16]/80 cream:bg-[#FFFFFF] border-[#2A2442] cream:border-[#E2D8C8] text-[#CBD5E1] cream:text-[#463C34] hover:bg-[#1A172B] cream:hover:bg-[#EFE7D9]'
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <span
+                        className="w-3.5 h-3.5 rounded-full bg-gradient-to-br from-[#00E676] via-[#2DD4BF] to-[#070C0A] border border-[#00E676]/80 shrink-0"
+                        aria-hidden="true"
+                      />
+                      <Sparkles className="w-3.5 h-3.5 text-[#00E676] shrink-0" aria-hidden="true" />
+                    </span>
+                    <span className="leading-tight text-[11px] font-semibold">Neon Yeşil</span>
                   </button>
                 </div>
               </div>

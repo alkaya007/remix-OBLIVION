@@ -1,5 +1,7 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
+@custom-variant cream (&:where(html[data-theme="cream"], html[data-theme="cream"] *));
+@custom-variant neon-green (&:where(html[data-theme="neon-green"], html[data-theme="neon-green"] *));
 
 :root {
   --reader-font-size: 18px;
@@ -12,6 +14,48 @@
   --oblivion-border: #2a2442;
   --oblivion-accent: #8b5cf6;
   --oblivion-accent-bright: #a855f7;
+  --rating-bar-bg: rgba(139, 92, 246, 0.12);
+  --rating-bar-border: rgba(139, 92, 246, 0.34);
+  --rating-badge-bg: #8b5cf6;
+  --rating-badge-fg: #ffffff;
+  --rating-accent-text: #c4b5fd;
+}
+
+html[data-theme="oled"] {
+  --oblivion-bg: #000000;
+  --oblivion-surface: #0b0a12;
+  --oblivion-border: #1e1a2d;
+  --rating-bar-bg: rgba(139, 92, 246, 0.13);
+  --rating-bar-border: rgba(139, 92, 246, 0.36);
+  --rating-badge-bg: #8b5cf6;
+  --rating-badge-fg: #ffffff;
+  --rating-accent-text: #c4b5fd;
+}
+
+html[data-theme="cream"] {
+  --oblivion-bg: #fbf7f0;
+  --oblivion-surface: #f3ede2;
+  --oblivion-border: #e2d8c8;
+  --oblivion-accent: #7c3aed;
+  --oblivion-accent-bright: #6d28d9;
+  --rating-bar-bg: rgba(124, 58, 237, 0.08);
+  --rating-bar-border: rgba(124, 58, 237, 0.26);
+  --rating-badge-bg: #7c3aed;
+  --rating-badge-fg: #ffffff;
+  --rating-accent-text: #6d28d9;
+}
+
+html[data-theme="neon-green"] {
+  --oblivion-bg: #070c0a;
+  --oblivion-surface: #0e1713;
+  --oblivion-border: rgba(0, 230, 118, 0.2);
+  --oblivion-accent: #00e676;
+  --oblivion-accent-bright: #2dd4bf;
+  --rating-bar-bg: rgba(0, 230, 118, 0.1);
+  --rating-bar-border: rgba(0, 230, 118, 0.3);
+  --rating-badge-bg: #00e676;
+  --rating-badge-fg: #04130b;
+  --rating-accent-text: #00e676;
 }
 
 @layer base {
@@ -21,7 +65,7 @@
   }
 
   html {
-    background-color: #09080e;
+    background-color: var(--oblivion-bg);
     color: #e2e8f0;
     font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
     overflow-x: clip;
@@ -30,7 +74,7 @@
   }
 
   body {
-    background-color: #09080e;
+    background-color: var(--oblivion-bg);
     color: #e2e8f0;
     font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
     overscroll-behavior-y: contain;
@@ -38,6 +82,23 @@
     min-height: 100dvh;
     box-sizing: border-box;
     touch-action: pan-y;
+  }
+
+  html[data-theme="cream"],
+  html[data-theme="cream"] body {
+    background-color: #fbf7f0;
+    color: #241e1a;
+  }
+
+  html[data-theme="oled"],
+  html[data-theme="oled"] body {
+    background-color: #000000;
+  }
+
+  html[data-theme="neon-green"],
+  html[data-theme="neon-green"] body {
+    background-color: #070c0a;
+    color: #e8f3ec;
   }
 
   #root {
@@ -49,6 +110,16 @@
   ::selection {
     background-color: rgba(139, 92, 246, 0.35);
     color: #f8fafc;
+  }
+
+  html[data-theme="cream"] ::selection {
+    background-color: rgba(124, 58, 237, 0.22);
+    color: #1a1512;
+  }
+
+  html[data-theme="neon-green"] ::selection {
+    background-color: rgba(0, 230, 118, 0.28);
+    color: #e8f3ec;
   }
 }
 
@@ -71,6 +142,25 @@
     radial-gradient(ellipse 60% 40% at 85% 15%, rgba(168, 85, 247, 0.08), transparent 60%);
 }
 
+html[data-theme="oled"] .oblivion-backdrop {
+  background-color: #000000;
+  background-image: none;
+}
+
+html[data-theme="cream"] .oblivion-backdrop {
+  background-color: #fbf7f0;
+  background-image:
+    radial-gradient(ellipse 80% 45% at 50% -10%, rgba(124, 58, 237, 0.055), transparent 65%),
+    radial-gradient(ellipse 65% 40% at 85% 15%, rgba(212, 181, 140, 0.14), transparent 60%);
+}
+
+html[data-theme="neon-green"] .oblivion-backdrop {
+  background-color: #070c0a;
+  background-image:
+    radial-gradient(ellipse 80% 45% at 50% -10%, rgba(0, 230, 118, 0.11), transparent 65%),
+    radial-gradient(ellipse 60% 40% at 85% 15%, rgba(45, 212, 191, 0.07), transparent 60%);
+}
+
 .oblivion-glass {
   background-color: rgba(18, 16, 30, 0.78);
   backdrop-filter: blur(14px);
@@ -78,8 +168,26 @@
   border-color: #2a2442;
 }
 
+html[data-theme="cream"] .oblivion-glass {
+  background-color: rgba(243, 237, 226, 0.88);
+  border-color: #e2d8c8;
+}
+
+html[data-theme="neon-green"] .oblivion-glass {
+  background-color: rgba(14, 23, 19, 0.86);
+  border-color: rgba(0, 230, 118, 0.2);
+}
+
 .oblivion-glow {
   box-shadow: 0 0 20px rgba(139, 92, 246, 0.32);
+}
+
+html[data-theme="cream"] .oblivion-glow {
+  box-shadow: 0 6px 20px rgba(124, 58, 237, 0.16);
+}
+
+html[data-theme="neon-green"] .oblivion-glow {
+  box-shadow: 0 0 20px rgba(0, 230, 118, 0.24);
 }
 
 .reader-content {
@@ -87,6 +195,14 @@
   line-height: var(--reader-line-height);
   color: #cbd5e1;
   word-break: break-word;
+}
+
+html[data-theme="cream"] .reader-content {
+  color: #241e1a;
+}
+
+html[data-theme="neon-green"] .reader-content {
+  color: #e8f3ec;
 }
 
 .reader-content p {
@@ -115,6 +231,20 @@
   font-weight: 700;
 }
 
+html[data-theme="cream"] .reader-content h1,
+html[data-theme="cream"] .reader-content h2,
+html[data-theme="cream"] .reader-content h3,
+html[data-theme="cream"] .reader-content h4 {
+  color: #1a1512;
+}
+
+html[data-theme="neon-green"] .reader-content h1,
+html[data-theme="neon-green"] .reader-content h2,
+html[data-theme="neon-green"] .reader-content h3,
+html[data-theme="neon-green"] .reader-content h4 {
+  color: #f4fbf6;
+}
+
 .reader-content blockquote {
   margin: 1.25rem 0;
   padding: 0.75rem 1rem;
@@ -123,6 +253,18 @@
   background-color: rgba(18, 16, 30, 0.8);
   color: #cbd5e1;
   font-style: italic;
+}
+
+html[data-theme="cream"] .reader-content blockquote {
+  border-color: #e2d8c8;
+  background-color: #f3ede2;
+  color: #3d332b;
+}
+
+html[data-theme="neon-green"] .reader-content blockquote {
+  border-color: rgba(0, 230, 118, 0.22);
+  background-color: rgba(14, 23, 19, 0.88);
+  color: #d6e9dd;
 }
 
 .reader-content ul,
@@ -140,11 +282,27 @@
   text-underline-offset: 3px;
 }
 
+html[data-theme="cream"] .reader-content a {
+  color: #6d28d9;
+}
+
+html[data-theme="neon-green"] .reader-content a {
+  color: #2dd4bf;
+}
+
 .reader-content hr {
   border: none;
   border-top: 1px solid #2a2442;
   margin: 2rem auto;
   width: 60%;
+}
+
+html[data-theme="cream"] .reader-content hr {
+  border-top-color: #e2d8c8;
+}
+
+html[data-theme="neon-green"] .reader-content hr {
+  border-top-color: rgba(0, 230, 118, 0.2);
 }
 
 .reader-content figure {
@@ -158,6 +316,14 @@
   margin-top: 0.5rem;
 }
 
+html[data-theme="cream"] .reader-content figcaption {
+  color: #6b6056;
+}
+
+html[data-theme="neon-green"] .reader-content figcaption {
+  color: #8aa696;
+}
+
 .reader-content .tts-active-paragraph {
   background-color: rgba(139, 92, 246, 0.16);
   outline: 1px solid rgba(168, 85, 247, 0.45);
@@ -167,6 +333,18 @@
   margin-left: -12px;
   margin-right: -12px;
   transition: background-color 0.2s ease, outline-color 0.2s ease;
+}
+
+html[data-theme="cream"] .reader-content .tts-active-paragraph {
+  background-color: rgba(124, 58, 237, 0.11);
+  outline-color: rgba(124, 58, 237, 0.42);
+  box-shadow: 0 0 14px rgba(124, 58, 237, 0.08);
+}
+
+html[data-theme="neon-green"] .reader-content .tts-active-paragraph {
+  background-color: rgba(0, 230, 118, 0.12);
+  outline-color: rgba(45, 212, 191, 0.45);
+  box-shadow: 0 0 18px rgba(0, 230, 118, 0.12);
 }
 
 .reader-content .oblivion-hl-purple,
@@ -200,6 +378,22 @@
   background-color: rgba(16, 185, 129, 0.13);
 }
 
+html[data-theme="cream"] .reader-content .oblivion-hl-purple {
+  background-color: rgba(124, 58, 237, 0.11);
+}
+
+html[data-theme="cream"] .reader-content .oblivion-hl-amber {
+  background-color: rgba(217, 119, 6, 0.13);
+}
+
+html[data-theme="cream"] .reader-content .oblivion-hl-crimson {
+  background-color: rgba(220, 38, 38, 0.1);
+}
+
+html[data-theme="cream"] .reader-content .oblivion-hl-emerald {
+  background-color: rgba(5, 150, 105, 0.11);
+}
+
 @keyframes oblivionJumpFlash {
   0% {
     box-shadow: 0 0 0 2px rgba(168, 85, 247, 0.85), 0 0 26px rgba(139, 92, 246, 0.45);
@@ -213,6 +407,316 @@
 .reader-content .oblivion-jump-flash {
   border-radius: 10px;
   animation: oblivionJumpFlash 1.7s ease-out;
+}
+
+/* Warm Cream / Paper Theme Harmonization for Shared & Secondary Surfaces
+   Scoped strictly to html[data-theme="cream"], zero !important, preserves text-white CTAs
+   and yields cleanly to any explicit cream:* utility class. */
+@layer utilities {
+  html[data-theme="cream"] .bg-\[\#09080E\]:not([class*="cream:bg-"]) {
+    background-color: #fbf7f0;
+  }
+  html[data-theme="cream"] .bg-\[\#09080E\]\/95:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-\[\#09080E\]\/92:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-\[\#09080E\]\/90:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-\[\#09080E\]\/88:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-\[\#09080E\]\/80:not([class*="cream:bg-"]) {
+    background-color: rgba(251, 247, 240, 0.94);
+  }
+
+  html[data-theme="cream"] .bg-\[\#0D0B16\]:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-\[\#0D0B16\]\/85:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-\[\#0D0B16\]\/80:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-\[\#0D0B16\]\/75:not([class*="cream:bg-"]) {
+    background-color: #efe7d9;
+  }
+
+  html[data-theme="cream"] .bg-\[\#12101E\]:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-\[\#12101E\]\/98:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-\[\#12101E\]\/96:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-\[\#12101E\]\/95:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-\[\#12101E\]\/92:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-\[\#12101E\]\/90:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-\[\#12101E\]\/88:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-\[\#12101E\]\/85:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-\[\#12101E\]\/80:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-\[\#12101E\]\/65:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-\[\#12101E\]\/60:not([class*="cream:bg-"]) {
+    background-color: #f3ede2;
+  }
+
+  html[data-theme="cream"] .bg-\[\#1A172B\]:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-\[\#1A172B\]\/80:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-\[\#1A172B\]\/70:not([class*="cream:bg-"]) {
+    background-color: #eae0d0;
+  }
+
+  html[data-theme="cream"] .hover\:bg-\[\#1A172B\]:not([class*="cream:hover:bg-"]):hover,
+  html[data-theme="cream"] .hover\:bg-\[\#1A172B\]\/90:not([class*="cream:hover:bg-"]):hover,
+  html[data-theme="cream"] .hover\:bg-\[\#1A172B\]\/70:not([class*="cream:hover:bg-"]):hover,
+  html[data-theme="cream"] .hover\:bg-\[\#1A172B\]\/55:not([class*="cream:hover:bg-"]):hover {
+    background-color: #e8dece;
+  }
+
+  html[data-theme="cream"] .hover\:bg-\[\#231F3A\]:not([class*="cream:hover:bg-"]):hover,
+  html[data-theme="cream"] .hover\:bg-\[\#241F3A\]:not([class*="cream:hover:bg-"]):hover {
+    background-color: #dfd3bf;
+  }
+
+  html[data-theme="cream"] input.bg-\[\#09080E\]:not([class*="cream:bg-"]),
+  html[data-theme="cream"] textarea.bg-\[\#09080E\]:not([class*="cream:bg-"]),
+  html[data-theme="cream"] select.bg-\[\#09080E\]:not([class*="cream:bg-"]),
+  html[data-theme="cream"] input.bg-\[\#12101E\]:not([class*="cream:bg-"]),
+  html[data-theme="cream"] input.bg-\[\#12101E\]\/85:not([class*="cream:bg-"]),
+  html[data-theme="cream"] textarea.bg-\[\#12101E\]\/85:not([class*="cream:bg-"]),
+  html[data-theme="cream"] select.bg-\[\#12101E\]\/85:not([class*="cream:bg-"]),
+  html[data-theme="cream"] select.bg-\[\#12101E\]:not([class*="cream:bg-"]) {
+    background-color: #ffffff;
+  }
+
+  html[data-theme="cream"] .border-\[\#2A2442\]:not([class*="cream:border-"]),
+  html[data-theme="cream"] .border-\[\#2A2442\]\/80:not([class*="cream:border-"]),
+  html[data-theme="cream"] .border-\[\#2A2442\]\/70:not([class*="cream:border-"]),
+  html[data-theme="cream"] .border-\[\#2A2442\]\/60:not([class*="cream:border-"]),
+  html[data-theme="cream"] .border-\[\#2A2442\]\/50:not([class*="cream:border-"]),
+  html[data-theme="cream"] .border-\[\#1E1A2D\]:not([class*="cream:border-"]) {
+    border-color: #e2d8c8;
+  }
+
+  html[data-theme="cream"] .divide-\[\#2A2442\]\/60 > :not(:last-child) {
+    border-color: #e2d8c8;
+  }
+
+  html[data-theme="cream"] .text-\[\#E2E8F0\]:not([class*="cream:text-"]) {
+    color: #241e1a;
+  }
+  html[data-theme="cream"] .hover\:text-\[\#E2E8F0\]:not([class*="cream:hover:text-"]):hover {
+    color: #1a1512;
+  }
+  html[data-theme="cream"] .text-\[\#CBD5E1\]:not([class*="cream:text-"]) {
+    color: #463c34;
+  }
+  html[data-theme="cream"] .text-\[\#94A3B8\]:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-\[\#94A3B8\]\/85:not([class*="cream:text-"]) {
+    color: #6b6056;
+  }
+  html[data-theme="cream"] .text-\[\#64748B\]:not([class*="cream:text-"]) {
+    color: #8c7f73;
+  }
+  html[data-theme="cream"] .text-\[\#C4B5FD\]:not([class*="cream:text-"]) {
+    color: #6d28d9;
+  }
+  html[data-theme="cream"] .text-\[\#F3E8FF\]:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-\[\#E9D5FF\]:not([class*="cream:text-"]) {
+    color: #5b21b6;
+  }
+  html[data-theme="cream"] .text-\[\#A855F7\]:not([class*="cream:text-"]) {
+    color: #7c3aed;
+  }
+  html[data-theme="cream"] .text-emerald-300:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-emerald-200:not([class*="cream:text-"]) {
+    color: #047857;
+  }
+  html[data-theme="cream"] .text-emerald-400:not([class*="cream:text-"]) {
+    color: #059669;
+  }
+  html[data-theme="cream"] .text-amber-300:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-amber-200:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-amber-100:not([class*="cream:text-"]) {
+    color: #b45309;
+  }
+  html[data-theme="cream"] .text-red-300:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-red-200:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-rose-300:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-rose-200:not([class*="cream:text-"]) {
+    color: #b91c1c;
+  }
+  html[data-theme="cream"] .text-red-400:not([class*="cream:text-"]) {
+    color: #dc2626;
+  }
+  html[data-theme="cream"] .bg-\[\#2A2442\]:not([class*="cream:bg-"]) {
+    background-color: #d6cab8;
+  }
+
+  /* Neon Green Theme Harmonization (#070C0A carbon-anthracite + #0E1713/#13201A emerald-carbon
+     + #00E676 neon green + #2DD4BF turquoise-mint + #E8F3EC ice-white + #8AA696 sage) */
+  html[data-theme="neon-green"] .bg-\[\#09080E\]:not([class*="neon-green:bg-"]) {
+    background-color: #070c0a;
+  }
+  html[data-theme="neon-green"] .bg-\[\#09080E\]\/95:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#09080E\]\/92:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#09080E\]\/90:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#09080E\]\/88:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#09080E\]\/80:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#09080E\]\/75:not([class*="neon-green:bg-"]) {
+    background-color: rgba(7, 12, 10, 0.92);
+  }
+
+  html[data-theme="neon-green"] .bg-\[\#0B0A12\]:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#0D0B16\]:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#0D0B16\]\/90:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#0D0B16\]\/85:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#0D0B16\]\/80:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#0D0B16\]\/75:not([class*="neon-green:bg-"]) {
+    background-color: #0a110e;
+  }
+
+  html[data-theme="neon-green"] .bg-\[\#12101E\]:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#12101E\]\/98:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#12101E\]\/96:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#12101E\]\/95:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#12101E\]\/92:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#12101E\]\/90:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#12101E\]\/88:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#12101E\]\/85:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#12101E\]\/80:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#12101E\]\/65:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#12101E\]\/60:not([class*="neon-green:bg-"]) {
+    background-color: #0e1713;
+  }
+
+  html[data-theme="neon-green"] .bg-\[\#1A172B\]:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#1A172B\]\/80:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#1A172B\]\/70:not([class*="neon-green:bg-"]) {
+    background-color: #13201a;
+  }
+
+  html[data-theme="neon-green"] .bg-\[\#2A2442\]:not([class*="neon-green:bg-"]) {
+    background-color: #182b22;
+  }
+
+  html[data-theme="neon-green"] .hover\:bg-\[\#1A172B\]:not([class*="neon-green:hover:bg-"]):hover,
+  html[data-theme="neon-green"] .hover\:bg-\[\#1A172B\]\/90:not([class*="neon-green:hover:bg-"]):hover,
+  html[data-theme="neon-green"] .hover\:bg-\[\#1A172B\]\/70:not([class*="neon-green:hover:bg-"]):hover,
+  html[data-theme="neon-green"] .hover\:bg-\[\#1A172B\]\/55:not([class*="neon-green:hover:bg-"]):hover {
+    background-color: #13201a;
+  }
+
+  html[data-theme="neon-green"] .hover\:bg-\[\#231F3A\]:not([class*="neon-green:hover:bg-"]):hover,
+  html[data-theme="neon-green"] .hover\:bg-\[\#241F3A\]:not([class*="neon-green:hover:bg-"]):hover {
+    background-color: #192b23;
+  }
+
+  html[data-theme="neon-green"] input.bg-\[\#09080E\]:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] textarea.bg-\[\#09080E\]:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] select.bg-\[\#09080E\]:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] input.bg-\[\#0D0B16\]\/85:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] textarea.bg-\[\#0D0B16\]\/85:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] select.bg-\[\#0D0B16\]\/85:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] input.bg-\[\#12101E\]:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] input.bg-\[\#12101E\]\/85:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] textarea.bg-\[\#12101E\]\/85:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] select.bg-\[\#12101E\]\/85:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] select.bg-\[\#12101E\]:not([class*="neon-green:bg-"]) {
+    background-color: #0a110e;
+  }
+
+  html[data-theme="neon-green"] .border-\[\#2A2442\]:not([class*="neon-green:border-"]),
+  html[data-theme="neon-green"] .border-\[\#2A2442\]\/80:not([class*="neon-green:border-"]),
+  html[data-theme="neon-green"] .border-\[\#2A2442\]\/70:not([class*="neon-green:border-"]),
+  html[data-theme="neon-green"] .border-\[\#2A2442\]\/60:not([class*="neon-green:border-"]),
+  html[data-theme="neon-green"] .border-\[\#2A2442\]\/50:not([class*="neon-green:border-"]),
+  html[data-theme="neon-green"] .border-\[\#1E1A2D\]:not([class*="neon-green:border-"]) {
+    border-color: rgba(0, 230, 118, 0.2);
+  }
+
+  html[data-theme="neon-green"] .divide-\[\#2A2442\]\/60 > :not(:last-child) {
+    border-color: rgba(0, 230, 118, 0.16);
+  }
+
+  html[data-theme="neon-green"] .text-\[\#E2E8F0\]:not([class*="neon-green:text-"]) {
+    color: #e8f3ec;
+  }
+  html[data-theme="neon-green"] .hover\:text-\[\#E2E8F0\]:not([class*="neon-green:hover:text-"]):hover {
+    color: #f4fbf6;
+  }
+  html[data-theme="neon-green"] .text-\[\#CBD5E1\]:not([class*="neon-green:text-"]) {
+    color: #cce0d4;
+  }
+  html[data-theme="neon-green"] .text-\[\#94A3B8\]:not([class*="neon-green:text-"]),
+  html[data-theme="neon-green"] .text-\[\#94A3B8\]\/85:not([class*="neon-green:text-"]),
+  html[data-theme="neon-green"] .text-\[\#64748B\]:not([class*="neon-green:text-"]) {
+    color: #8aa696;
+  }
+
+  /* Accent remapping: Neon Green (#00E676) + Cool Turquoise-Mint (#2DD4BF) */
+  html[data-theme="neon-green"] .text-\[\#A855F7\]:not([class*="neon-green:text-"]),
+  html[data-theme="neon-green"] .text-\[\#8B5CF6\]:not([class*="neon-green:text-"]),
+  html[data-theme="neon-green"] .text-\[\#8B5CF6\]\/60:not([class*="neon-green:text-"]) {
+    color: #00e676;
+  }
+  html[data-theme="neon-green"] .text-\[\#C4B5FD\]:not([class*="neon-green:text-"]) {
+    color: #2dd4bf;
+  }
+  html[data-theme="neon-green"] .text-\[\#F3E8FF\]:not([class*="neon-green:text-"]),
+  html[data-theme="neon-green"] .text-\[\#E9D5FF\]:not([class*="neon-green:text-"]) {
+    color: #e8f3ec;
+  }
+
+  /* Translucent accent pills / active tabs / subtle highlight states */
+  html[data-theme="neon-green"] .bg-\[\#8B5CF6\]\/15:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#8B5CF6\]\/18:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#8B5CF6\]\/20:not([class*="neon-green:bg-"]) {
+    background-color: rgba(0, 230, 118, 0.14);
+  }
+  html[data-theme="neon-green"] .bg-\[\#8B5CF6\]\/25:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#8B5CF6\]\/30:not([class*="neon-green:bg-"]) {
+    background-color: rgba(0, 230, 118, 0.2);
+  }
+  html[data-theme="neon-green"] .hover\:bg-\[\#8B5CF6\]\/20:not([class*="neon-green:hover:bg-"]):hover,
+  html[data-theme="neon-green"] .hover\:bg-\[\#8B5CF6\]\/25:not([class*="neon-green:hover:bg-"]):hover {
+    background-color: rgba(45, 212, 191, 0.2);
+  }
+  html[data-theme="neon-green"] .bg-gradient-to-r.from-\[\#8B5CF6\]\/25,
+  html[data-theme="neon-green"] .bg-gradient-to-r.from-\[\#8B5CF6\]\/30 {
+    background-image: linear-gradient(to right, rgba(0, 230, 118, 0.22), rgba(45, 212, 191, 0.16));
+  }
+
+  /* Solid primary CTA buttons & progress bars: Neon Green -> Turquoise-Mint with dark carbon (#04130B) text */
+  html[data-theme="neon-green"] .bg-gradient-to-r.from-\[\#8B5CF6\].to-\[\#A855F7\] {
+    background-image: linear-gradient(to right, #00e676, #2dd4bf);
+  }
+  html[data-theme="neon-green"] .bg-gradient-to-r.from-\[\#8B5CF6\].to-\[\#A855F7\]:hover {
+    background-image: linear-gradient(to right, #2dd4bf, #00e676);
+  }
+  html[data-theme="neon-green"] .bg-\[\#8B5CF6\]:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#A855F7\]:not([class*="neon-green:bg-"]) {
+    background-color: #00e676;
+  }
+  html[data-theme="neon-green"] .bg-gradient-to-r.from-\[\#8B5CF6\].to-\[\#A855F7\].text-white,
+  html[data-theme="neon-green"] .bg-\[\#8B5CF6\].text-white,
+  html[data-theme="neon-green"] .bg-\[\#A855F7\].text-white {
+    color: #04130b;
+  }
+
+  /* Accent borders, focus borders, left markers, and checkboxes */
+  html[data-theme="neon-green"] .border-\[\#8B5CF6\]:not([class*="neon-green:border-"]),
+  html[data-theme="neon-green"] .border-\[\#8B5CF6\]\/40:not([class*="neon-green:border-"]),
+  html[data-theme="neon-green"] .border-\[\#8B5CF6\]\/45:not([class*="neon-green:border-"]),
+  html[data-theme="neon-green"] .border-\[\#8B5CF6\]\/50:not([class*="neon-green:border-"]),
+  html[data-theme="neon-green"] .border-\[\#8B5CF6\]\/55:not([class*="neon-green:border-"]),
+  html[data-theme="neon-green"] .border-\[\#8B5CF6\]\/60:not([class*="neon-green:border-"]),
+  html[data-theme="neon-green"] .border-\[\#A855F7\]\/60:not([class*="neon-green:border-"]),
+  html[data-theme="neon-green"] .border-\[\#A855F7\]\/50:not([class*="neon-green:border-"]) {
+    border-color: rgba(0, 230, 118, 0.48);
+  }
+  html[data-theme="neon-green"] .hover\:border-\[\#8B5CF6\]\/45:hover,
+  html[data-theme="neon-green"] .hover\:border-\[\#8B5CF6\]\/55:hover,
+  html[data-theme="neon-green"] .hover\:border-\[\#8B5CF6\]\/70:hover,
+  html[data-theme="neon-green"] .focus\:border-\[\#8B5CF6\]:focus,
+  html[data-theme="neon-green"] .focus-within\:border-\[\#8B5CF6\]:focus-within {
+    border-color: #00e676;
+  }
+  html[data-theme="neon-green"] .border-l-\[\#A855F7\],
+  html[data-theme="neon-green"] .border-l-\[\#8B5CF6\] {
+    border-left-color: #00e676;
+  }
+  html[data-theme="neon-green"] .border-t-\[\#A855F7\] {
+    border-top-color: #00e676;
+  }
+  html[data-theme="neon-green"] .accent-\[\#8B5CF6\] {
+    accent-color: #00e676;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

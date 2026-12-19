@@ -77,6 +77,7 @@ import { PronunciationRulesModal } from './components/PronunciationRulesModal';
 import { resolveAccessPinPrompt, subscribeAccessPinPrompt } from './utils/apiAuth';
 import { useBackHistory } from './utils/backHistory';
 import { consumeShareTargetFromLocation } from './utils/shareTarget';
+import { useAppTheme } from './utils/theme';
 
 const FONT_SIZE_KEY = 'fenrir_reader_font_size';
 const MIN_FONT_SIZE = 14;
@@ -124,6 +125,7 @@ export default function App() {
   const [pronunciationModalOpen, setPronunciationModalOpen] = useState(false);
   const [readerBarsHidden, setReaderBarsHidden] = useState(false);
   const [readerIsOled, setReaderIsOled] = useState(false);
+  const [appTheme] = useAppTheme();
   const [sharedTarget, setSharedTarget] = useState<{ url: string; nonce: number } | null>(null);
   const [recapServerAvailable, setRecapServerAvailable] = useState(false);
   const [recapSettingEnabled, setRecapSettingEnabled] = useState<boolean>(() =>
@@ -1071,6 +1073,18 @@ export default function App() {
     await loadLibrary();
   }, [loadLibrary]);
 
+  const handleOpenBookDetailFromReader = useCallback(async () => {
+    const targetBookId = readerData?.book.id;
+    setReaderData(null);
+    if (targetBookId) {
+      await handleSelectBook(targetBookId);
+      void loadLibrary();
+      return;
+    }
+    setScreen('library');
+    await loadLibrary();
+  }, [handleSelectBook, loadLibrary, readerData?.book.id]);
+
   const handleBackFromDetail = useCallback(async () => {
     setDetailBook(null);
     setScreen('library');
@@ -1185,7 +1199,7 @@ export default function App() {
       : 'bottom-[calc(64px+var(--safe-bottom))] md:bottom-[calc(16px+var(--safe-bottom))]';
 
   return (
-    <div className="min-h-dvh w-full max-w-full overflow-x-clip oblivion-backdrop text-[#E2E8F0]">
+    <div className="min-h-dvh w-full max-w-full overflow-x-clip oblivion-backdrop text-[#E2E8F0] cream:text-[#241E1A] transition-colors duration-200">
       {screen === 'library' && mainTab === 'library' && (
         <LibraryScreen
           activeTab={mainTab}
@@ -1222,6 +1236,17 @@ export default function App() {
           onChangeShelfStatus={(id, status) => void handleChangeShelfStatus(id, status)}
           onOpenBackup={() => setBackupModalOpen(true)}
           onOpenSettings={() => setSettingsModalOpen(true)}
+          swipeDisabled={Boolean(
+            deleteTarget ||
+              backupModalOpen ||
+              settingsModalOpen ||
+              accessPinModalOpen ||
+              pronunciationModalOpen ||
+              appendPrompt ||
+              updateCheckPrompt ||
+              loadingMessage ||
+              ttsSnapshot.playerExpanded
+          )}
         />
       )}
 
@@ -1378,6 +1403,7 @@ export default function App() {
           fontSize={fontSize}
           onChangeFontSize={handleChangeFontSize}
           onBackToLibrary={() => void handleBackFromReader()}
+          onOpenBookDetail={() => void handleOpenBookDetailFromReader()}
           onOpenEditor={() => void handleOpenEditorFromReader()}
           onBookReadChaptersChange={(nextRead) => {
             setReaderData((prev) =>
@@ -1527,15 +1553,15 @@ export default function App() {
       {/* Loading Overlay */}
       {loadingMessage && (
         <div
-          className="fixed inset-0 z-50 bg-[#09080E]/88 backdrop-blur-md flex flex-col items-center justify-center gap-4"
+          className="fixed inset-0 z-50 bg-[#09080E]/88 cream:bg-[#FBF7F0]/90 backdrop-blur-md flex flex-col items-center justify-center gap-4"
           role="status"
           aria-live="polite"
         >
           <div
-            className="w-11 h-11 rounded-full border-3 border-[#2A2442] border-t-[#A855F7] shadow-[0_0_16px_rgba(139,92,246,0.45)] animate-spin"
+            className="w-11 h-11 rounded-full border-3 border-[#2A2442] cream:border-[#E2D8C8] border-t-[#A855F7] cream:border-t-[#7C3AED] shadow-[0_0_16px_rgba(139,92,246,0.45)] animate-spin"
             aria-hidden="true"
           />
-          <p className="text-sm font-medium text-[#E2E8F0]">{loadingMessage}</p>
+          <p className="text-sm font-medium text-[#E2E8F0] cream:text-[#241E1A]">{loadingMessage}</p>
         </div>
       )}
 
@@ -1551,7 +1577,7 @@ export default function App() {
           expanded={ttsSnapshot.playerExpanded}
           barsHidden={screen === 'reader' ? readerBarsHidden : false}
           bottomOffsetClass={ttsBottomOffsetClass}
-          isOled={screen === 'reader' ? readerIsOled : false}
+          isOled={screen === 'reader' ? readerIsOled : appTheme === 'oled'}
           bookTitle={activeTtsSession.bookTitle}
           chapterTitle={activeTtsSession.chapterTitle}
           ttsStatus={activeTtsSession.status}
@@ -1671,8 +1697,8 @@ export default function App() {
               : 'bottom-[calc(24px+var(--safe-bottom))]'
           } ${
             toast.isError
-              ? 'bg-[#2c121b]/95 border-red-500/70 text-red-100'
-              : 'bg-[#12101E]/95 border-[#2A2442] text-[#E2E8F0] shadow-[0_0_24px_rgba(139,92,246,0.22)]'
+              ? 'bg-[#2c121b]/95 cream:bg-[#FEF2F2]/96 border-red-500/70 cream:border-red-300 text-red-100 cream:text-red-800'
+              : 'bg-[#12101E]/95 cream:bg-[#F3EDE2]/96 border-[#2A2442] cream:border-[#E2D8C8] text-[#E2E8F0] cream:text-[#241E1A] shadow-[0_0_24px_rgba(139,92,246,0.22)] cream:shadow-lg'
           }`}
         >
           {toast.message}

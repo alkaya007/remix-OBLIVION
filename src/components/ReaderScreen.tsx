@@ -63,11 +63,13 @@ import type {
 } from '../types';
 import { useBackHistory } from '../utils/backHistory';
 import { sanitizeChapterHtml } from '../utils/htmlSanitizer';
+import { useAppTheme, type AppTheme } from '../utils/theme';
 import { useBookCoverUrl } from '../utils/useBookCoverUrl';
 import { BookSearchModal } from './BookSearchModal';
 import { ChaptersDrawer } from './ChaptersDrawer';
 import { HighlightPickerModal } from './HighlightPickerModal';
 import { ProgressHistoryModal } from './ProgressHistoryModal';
+import { ReaderBookInfoDrawer } from './ReaderBookInfoDrawer';
 
 export interface ReaderJumpTarget {
   chapterIndex: number;
@@ -83,6 +85,7 @@ interface ReaderScreenProps {
   fontSize: number;
   onChangeFontSize: (delta: number) => void;
   onBackToLibrary: () => void;
+  onOpenBookDetail?: () => void;
   onOpenEditor: () => void;
   onBookReadChaptersChange: (readChapters: number[]) => void;
   onBookHighlightsChange?: (highlights: BookHighlight[]) => void;
@@ -93,9 +96,6 @@ interface ReaderScreenProps {
 }
 
 const FONT_FAMILY_KEY = 'fenrir_reader_font_family';
-const READER_THEME_KEY = 'oblivion_reader_theme';
-
-type ReaderTheme = 'oblivion' | 'oled';
 
 function formatEstimatedTime(minutesExact: number, remainingWords: number): string {
   if (remainingWords <= 0) return 'Bölüm sonu';
@@ -105,16 +105,6 @@ function formatEstimatedTime(minutesExact: number, remainingWords: number): stri
   const hours = Math.floor(rounded / 60);
   const mins = rounded % 60;
   return mins > 0 ? `~${hours} sa ${mins} dk` : `~${hours} sa`;
-}
-
-function loadSavedReaderTheme(): ReaderTheme {
-  try {
-    const saved = localStorage.getItem(READER_THEME_KEY);
-    if (saved === 'oled' || saved === 'oblivion') return saved;
-  } catch {
-    // Ignore storage errors
-  }
-  return 'oblivion';
 }
 
 async function resolveHtmlWithInternalImages(
@@ -164,6 +154,7 @@ export function ReaderScreen({
   fontSize,
   onChangeFontSize,
   onBackToLibrary,
+  onOpenBookDetail,
   onOpenEditor,
   onBookReadChaptersChange,
   onBookHighlightsChange,
@@ -224,11 +215,12 @@ export function ReaderScreen({
   const [highlights, setHighlights] = useState<BookHighlight[]>(book.highlights || []);
   const [barsHidden, setBarsHidden] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [bookInfoDrawerOpen, setBookInfoDrawerOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const [translateMenuOpen, setTranslateMenuOpen] = useState(false);
   const [historyModalOpen, setHistoryModalOpen] = useState(false);
-  const [readerTheme, setReaderTheme] = useState<ReaderTheme>(() => loadSavedReaderTheme());
+  const [readerTheme, setAppTheme] = useAppTheme();
   const [useSerif, setUseSerif] = useState<boolean>(() => {
     try {
       return localStorage.getItem(FONT_FAMILY_KEY) !== 'sans';
@@ -275,6 +267,8 @@ export function ReaderScreen({
   const [recapIntroData, setRecapIntroData] = useState<RecapIntroResult | null>(null);
   const [recapIntroError, setRecapIntroError] = useState<string | null>(null);
 
+  const readerSectionRef = useRef<HTMLElement>(null);
+  const swipeStateRef = useRef<{ startX: number; startY: number; active: boolean } | null>(null);
   const contentRef = useRef<HTMLElement>(null);
   const headerRef = useRef<HTMLElement>(null);
   const paragraphElementsRef = useRef<HTMLElement[]>([]);
@@ -1287,6 +1281,23 @@ export function ReaderScreen({
     onBackToLibrary();
   }, [clearParagraphHighlight, onBackToLibrary, saveCurrentProgress]);
 
+  const handleOpenBookDetail = useCallback(async () => {
+    setBookInfoDrawerOpen(false);
+    if (scrollSaveTimerRef.current) {
+      window.clearTimeout(scrollSaveTimerRef.current);
+      scrollSaveTimerRef.current = null;
+    }
+    FenrirTTS.cancelPreview();
+    setRecapIntroPlaying(false);
+    clearParagraphHighlight();
+    await saveCurrentProgress();
+    if (onOpenBookDetail) {
+      onOpenBookDetail();
+    } else {
+      onBackToLibrary();
+    }
+  }, [clearParagraphHighlight, onBackToLibrary, onOpenBookDetail, saveCurrentProgress]);
+
   // History API Back Navigation layers for reader screen and its menus/modals
   useBackHistory('reader-screen', true, () => {
     void handleBack();
@@ -1294,11 +1305,25 @@ export function ReaderScreen({
   useBackHistory('reader-theme-menu', themeMenuOpen, () => setThemeMenuOpen(false));
   useBackHistory('reader-translate-menu', translateMenuOpen, () => setTranslateMenuOpen(false));
   useBackHistory('reader-history', historyModalOpen, () => setHistoryModalOpen(false));
+  useBackHistory('reader-book-info-drawer', bookInfoDrawerOpen, () => setBookInfoDrawerOpen(false));
   useBackHistory('reader-drawer', drawerOpen, () => setDrawerOpen(false));
   useBackHistory('reader-search', searchOpen, () => setSearchOpen(false));
   useBackHistory('reader-highlight-picker', Boolean(highlightPickerTarget), () =>
     setHighlightPickerTarget(null)
   );
+
+  // Close popovers with Escape key
+  useEffect(() => {
+    if (!themeMenuOpen && !translateMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setThemeMenuOpen(false);
+        setTranslateMenuOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [themeMenuOpen, translateMenuOpen]);
 
   const handleNextChapter = useCallback(async () => {
     if (currentChapterIndex >= chaptersList.length - 1) return;
@@ -1515,24 +1540,17 @@ export function ReaderScreen({
     }
   };
 
-  const toggleFontFamily = () => {
-    const next = !useSerif;
-    setUseSerif(next);
+  const handleSelectFontFamily = (serif: boolean) => {
+    setUseSerif(serif);
     try {
-      localStorage.setItem(FONT_FAMILY_KEY, next ? 'serif' : 'sans');
+      localStorage.setItem(FONT_FAMILY_KEY, serif ? 'serif' : 'sans');
     } catch {
       // Ignore
     }
   };
 
-  const handleSelectReaderTheme = (nextTheme: ReaderTheme) => {
-    setReaderTheme(nextTheme);
-    setThemeMenuOpen(false);
-    try {
-      localStorage.setItem(READER_THEME_KEY, nextTheme);
-    } catch {
-      // Ignore
-    }
+  const handleSelectReaderTheme = (nextTheme: AppTheme) => {
+    setAppTheme(nextTheme);
   };
 
   const handleCancelRetranslateCurrentChapter = () => {
@@ -1631,6 +1649,8 @@ export function ReaderScreen({
   };
 
   const isOled = readerTheme === 'oled';
+  const isCream = readerTheme === 'cream';
+  const isNeonGreen = readerTheme === 'neon-green';
   const ttsRate = ttsSnapshot.rate;
   const ttsVoiceURI = ttsSnapshot.voiceURI;
   const ttsStatus = ttsSnapshot.session?.status ?? 'stopped';
@@ -1703,6 +1723,122 @@ export function ReaderScreen({
     }
     longPressStartRef.current = null;
   }, []);
+
+  // Conflict-safe passive horizontal swipe gestures for left Book Info drawer & right Chapters drawer
+  useEffect(() => {
+    const container = readerSectionRef.current;
+    if (!container) return;
+
+    const hasActiveTextSelection = () => {
+      const sel = window.getSelection();
+      return Boolean(sel && sel.toString().trim().length > 0);
+    };
+
+    const isOverlayOpen = () =>
+      drawerOpen ||
+      bookInfoDrawerOpen ||
+      searchOpen ||
+      themeMenuOpen ||
+      translateMenuOpen ||
+      historyModalOpen ||
+      Boolean(highlightPickerTarget) ||
+      ttsSnapshot.playerExpanded;
+
+    const onTouchStart = (e: TouchEvent) => {
+      swipeStateRef.current = null;
+      if (e.touches.length !== 1) return;
+      if (isOverlayOpen()) return;
+      if (hasActiveTextSelection()) return;
+
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest(
+          'input, textarea, select, button, a, [role="slider"], [role="menu"], header, footer, [data-swipe-ignore="true"]'
+        )
+      ) {
+        return;
+      }
+
+      const touch = e.touches[0];
+      const viewportWidth = window.innerWidth || document.documentElement.clientWidth || 0;
+      // Edge guard: keep Android system back-edge gesture free
+      if (touch.clientX < 20 || (viewportWidth > 0 && touch.clientX > viewportWidth - 20)) {
+        return;
+      }
+
+      swipeStateRef.current = {
+        startX: touch.clientX,
+        startY: touch.clientY,
+        active: true
+      };
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      const state = swipeStateRef.current;
+      if (!state || !state.active) return;
+      if (e.touches.length !== 1) {
+        state.active = false;
+        return;
+      }
+      const touch = e.touches[0];
+      const dx = touch.clientX - state.startX;
+      const dy = touch.clientY - state.startY;
+      if (Math.abs(dx) > 12) {
+        cancelLongPress();
+      }
+      if (Math.abs(dy) > 28 && Math.abs(dy) > Math.abs(dx)) {
+        state.active = false;
+      }
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      const state = swipeStateRef.current;
+      swipeStateRef.current = null;
+      if (!state || !state.active) return;
+      if (isOverlayOpen() || hasActiveTextSelection()) return;
+      const touch = e.changedTouches[0];
+      if (!touch) return;
+
+      const dx = touch.clientX - state.startX;
+      const dy = touch.clientY - state.startY;
+      if (Math.abs(dx) >= 65 && Math.abs(dx) > Math.abs(dy) * 1.6) {
+        cancelLongPress();
+        setThemeMenuOpen(false);
+        setTranslateMenuOpen(false);
+        if (dx > 0) {
+          setBookInfoDrawerOpen(true);
+        } else {
+          setDrawerOpen(true);
+        }
+      }
+    };
+
+    const onTouchCancel = () => {
+      swipeStateRef.current = null;
+    };
+
+    container.addEventListener('touchstart', onTouchStart, { passive: true });
+    container.addEventListener('touchmove', onTouchMove, { passive: true });
+    container.addEventListener('touchend', onTouchEnd, { passive: true });
+    container.addEventListener('touchcancel', onTouchCancel, { passive: true });
+
+    return () => {
+      container.removeEventListener('touchstart', onTouchStart);
+      container.removeEventListener('touchmove', onTouchMove);
+      container.removeEventListener('touchend', onTouchEnd);
+      container.removeEventListener('touchcancel', onTouchCancel);
+    };
+  }, [
+    bookInfoDrawerOpen,
+    cancelLongPress,
+    drawerOpen,
+    highlightPickerTarget,
+    historyModalOpen,
+    searchOpen,
+    themeMenuOpen,
+    translateMenuOpen,
+    ttsSnapshot.playerExpanded
+  ]);
 
   const handleArticlePointerDown = (e: React.PointerEvent<HTMLElement>) => {
     if (e.button !== 0) return;
@@ -1814,8 +1950,9 @@ export function ReaderScreen({
 
   return (
     <section
+      ref={readerSectionRef}
       className={`min-h-dvh flex flex-col select-text transition-colors duration-200 ${
-        isOled ? 'bg-black' : 'oblivion-backdrop'
+        isOled ? 'bg-black' : isCream ? 'bg-[#FBF7F0] text-[#241E1A]' : 'oblivion-backdrop'
       }`}
       aria-label="Okuma Ekranı"
     >
@@ -1825,6 +1962,8 @@ export function ReaderScreen({
         className={`fixed top-0 left-0 right-0 z-30 h-[calc(56px+var(--safe-top))] pt-[var(--safe-top)] backdrop-blur-xl border-b px-2 sm:px-4 flex items-center gap-2 transition-transform duration-250 ${
           isOled
             ? 'bg-black/95 border-[#1E1A2D]'
+            : isCream
+            ? 'bg-[#FBF7F0]/95 border-[#E2D8C8]'
             : 'bg-[#09080E]/90 border-[#2A2442]'
         } ${
           barsHidden ? '-translate-y-full pointer-events-none' : 'translate-y-0'
@@ -1878,37 +2017,11 @@ export function ReaderScreen({
 
           <button
             type="button"
-            onClick={toggleFontFamily}
-            aria-label="Yazı tipini değiştir"
-            title={useSerif ? 'Düz yazı tipine geç' : 'Kitap yazı tipine geç'}
-            className="min-h-[40px] min-w-[40px] rounded-full flex items-center justify-center text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#1A172B] transition-colors"
-          >
-            <Type className="w-4 h-4" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onChangeFontSize(-1)}
-            aria-label="Yazıyı küçült"
-            title="Yazıyı küçült"
-            className="min-h-[40px] min-w-[36px] rounded-full text-xs font-bold text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#1A172B] transition-colors"
-          >
-            A-
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onChangeFontSize(1)}
-            aria-label="Yazıyı büyüt"
-            title="Yazıyı büyüt"
-            className="min-h-[40px] min-w-[36px] rounded-full text-xs font-bold text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#1A172B] transition-colors"
-          >
-            A+
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setSearchOpen(true)}
+            onClick={() => {
+              setThemeMenuOpen(false);
+              setTranslateMenuOpen(false);
+              setSearchOpen(true);
+            }}
             aria-label="Kitap içinde ara"
             title="Kitap İçi Arama"
             className="min-h-[40px] min-w-[40px] rounded-full flex items-center justify-center text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#1A172B] transition-colors"
@@ -1923,20 +2036,31 @@ export function ReaderScreen({
               setThemeMenuOpen((prev) => !prev);
             }}
             aria-expanded={themeMenuOpen}
-            aria-label="Tema menüsü"
-            title={isOled ? 'Tema Menüsü · Tam Siyah (OLED)' : 'Tema Menüsü · Oblivion Mor'}
+            aria-haspopup="menu"
+            aria-label="Görünüm ve tema menüsü"
+            title={
+              isCream
+                ? 'Görünüm & Tema · Krem / Kağıt'
+                : isOled
+                ? 'Görünüm & Tema · Tam Siyah (OLED)'
+                : isNeonGreen
+                ? 'Görünüm & Tema · Neon Yeşil'
+                : 'Görünüm & Tema · Oblivion Mor'
+            }
             className={`relative min-h-[40px] min-w-[40px] rounded-full flex items-center justify-center transition-colors ${
-              themeMenuOpen || isOled
-                ? 'text-[#A855F7] bg-[#8B5CF6]/15'
+              themeMenuOpen || isOled || isCream || isNeonGreen
+                ? 'text-[#A855F7] cream:text-[#7C3AED] bg-[#8B5CF6]/15 cream:bg-[#7C3AED]/12'
                 : 'text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#1A172B]'
             }`}
           >
-            {isOled ? <Moon className="w-4 h-4" /> : <Sparkles className="w-4 h-4" />}
+            <Sparkles className="w-4 h-4" />
           </button>
 
           <button
             type="button"
             onClick={() => {
+              setThemeMenuOpen(false);
+              setTranslateMenuOpen(false);
               const activeSession = ttsSnapshot.session;
               if (activeSession && activeSession.bookId === book.id) {
                 if (!ttsSnapshot.playerVisible) {
@@ -1976,7 +2100,11 @@ export function ReaderScreen({
 
           <button
             type="button"
-            onClick={() => setDrawerOpen(true)}
+            onClick={() => {
+              setThemeMenuOpen(false);
+              setTranslateMenuOpen(false);
+              setDrawerOpen(true);
+            }}
             aria-label="Bölümler listesi"
             title="Bölümler"
             className="min-h-[40px] min-w-[40px] rounded-full flex items-center justify-center text-[#E2E8F0] hover:bg-[#1A172B] transition-colors"
@@ -2103,71 +2231,200 @@ export function ReaderScreen({
           {themeMenuOpen && (
             <div
               role="menu"
-              aria-label="Tema Menüsü"
-              className="absolute right-0 top-[calc(100%+8px)] w-60 rounded-2xl bg-[#12101E]/96 backdrop-blur-xl border border-[#2A2442] shadow-[0_12px_36px_rgba(0,0,0,0.65)] p-1.5 z-40 space-y-1"
+              aria-label="Görünüm ve Tema Menüsü"
+              className="fixed right-2 sm:right-4 top-[calc(56px+var(--safe-top)+6px)] w-[min(288px,calc(100vw-16px))] max-h-[calc(100dvh-76px-var(--safe-top))] overflow-y-auto rounded-2xl bg-[#12101E]/96 cream:bg-[#FBF7F0]/98 backdrop-blur-xl border border-[#2A2442] cream:border-[#E2D8C8] shadow-[0_14px_40px_rgba(0,0,0,0.68)] cream:shadow-[0_14px_34px_rgba(36,30,26,0.16)] p-2.5 z-40 space-y-2.5"
             >
-              <div className="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">
-                Okuma Teması
+              {/* 1. Okuma Teması */}
+              <div className="space-y-1">
+                <div className="px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8] cream:text-[#6B5F55]">
+                  Okuma Teması
+                </div>
+
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={readerTheme === 'oblivion'}
+                  onClick={() => handleSelectReaderTheme('oblivion')}
+                  className={`w-full min-h-[38px] px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2 text-left text-xs font-medium transition-colors ${
+                    readerTheme === 'oblivion'
+                      ? 'bg-[#8B5CF6]/20 cream:bg-[#7C3AED]/14 border border-[#8B5CF6]/50 cream:border-[#7C3AED]/55 text-[#E2E8F0] cream:text-[#241E1A]'
+                      : 'border border-transparent text-[#CBD5E1] cream:text-[#473D35] hover:bg-[#1A172B] cream:hover:bg-[#EFE7DA]'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-2.5">
+                    <span
+                      className="w-4 h-4 rounded-full bg-gradient-to-br from-[#8B5CF6] to-[#12101E] border border-[#A855F7]/70 shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span>Oblivion Mor</span>
+                  </span>
+                  {readerTheme === 'oblivion' && (
+                    <Check className="w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED]" />
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={readerTheme === 'oled'}
+                  onClick={() => handleSelectReaderTheme('oled')}
+                  className={`w-full min-h-[38px] px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2 text-left text-xs font-medium transition-colors ${
+                    readerTheme === 'oled'
+                      ? 'bg-[#8B5CF6]/20 cream:bg-[#7C3AED]/14 border border-[#8B5CF6]/50 cream:border-[#7C3AED]/55 text-[#E2E8F0] cream:text-[#241E1A]'
+                      : 'border border-transparent text-[#CBD5E1] cream:text-[#473D35] hover:bg-[#1A172B] cream:hover:bg-[#EFE7DA]'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-2.5">
+                    <span
+                      className="w-4 h-4 rounded-full bg-black border border-[#475569] shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span>Tam Siyah (OLED)</span>
+                  </span>
+                  {readerTheme === 'oled' && (
+                    <Check className="w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED]" />
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={readerTheme === 'cream'}
+                  onClick={() => handleSelectReaderTheme('cream')}
+                  className={`w-full min-h-[38px] px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2 text-left text-xs font-medium transition-colors ${
+                    readerTheme === 'cream'
+                      ? 'bg-[#8B5CF6]/20 cream:bg-[#7C3AED]/14 border border-[#8B5CF6]/50 cream:border-[#7C3AED]/55 text-[#E2E8F0] cream:text-[#241E1A]'
+                      : 'border border-transparent text-[#CBD5E1] cream:text-[#473D35] hover:bg-[#1A172B] cream:hover:bg-[#EFE7DA]'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-2.5">
+                    <span
+                      className="w-4 h-4 rounded-full bg-[#FBF7F0] border border-[#C8B9A3] shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span>Krem / Kağıt</span>
+                  </span>
+                  {readerTheme === 'cream' && (
+                    <Check className="w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED]" />
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={readerTheme === 'neon-green'}
+                  onClick={() => handleSelectReaderTheme('neon-green')}
+                  className={`w-full min-h-[38px] px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2 text-left text-xs font-medium transition-colors ${
+                    readerTheme === 'neon-green'
+                      ? 'bg-[#8B5CF6]/20 cream:bg-[#7C3AED]/14 border border-[#8B5CF6]/50 cream:border-[#7C3AED]/55 text-[#E2E8F0] cream:text-[#241E1A]'
+                      : 'border border-transparent text-[#CBD5E1] cream:text-[#473D35] hover:bg-[#1A172B] cream:hover:bg-[#EFE7DA]'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-2.5">
+                    <span
+                      className="w-4 h-4 rounded-full bg-gradient-to-br from-[#00E676] via-[#2DD4BF] to-[#070C0A] border border-[#00E676]/80 shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span>Neon Yeşil</span>
+                  </span>
+                  {readerTheme === 'neon-green' && (
+                    <Check className="w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED]" />
+                  )}
+                </button>
               </div>
 
-              <button
-                type="button"
-                role="menuitemradio"
-                aria-checked={readerTheme === 'oblivion'}
-                onClick={() => handleSelectReaderTheme('oblivion')}
-                className={`w-full min-h-[42px] px-2.5 py-2 rounded-xl flex items-center justify-between gap-2 text-left text-xs font-medium transition-colors ${
-                  readerTheme === 'oblivion'
-                    ? 'bg-[#8B5CF6]/20 border border-[#8B5CF6]/50 text-[#E2E8F0]'
-                    : 'border border-transparent text-[#CBD5E1] hover:bg-[#1A172B]'
-                }`}
-              >
-                <span className="inline-flex items-center gap-2.5">
-                  <span
-                    className="w-4 h-4 rounded-full bg-gradient-to-br from-[#8B5CF6] to-[#12101E] border border-[#A855F7]/70 shrink-0"
-                    aria-hidden="true"
-                  />
-                  <span>Oblivion Mor</span>
-                </span>
-                {readerTheme === 'oblivion' && <Check className="w-3.5 h-3.5 text-[#A855F7]" />}
-              </button>
+              <div className="border-t border-[#2A2442]/80 cream:border-[#E2D8C8]" />
 
-              <button
-                type="button"
-                role="menuitemradio"
-                aria-checked={readerTheme === 'oled'}
-                onClick={() => handleSelectReaderTheme('oled')}
-                className={`w-full min-h-[42px] px-2.5 py-2 rounded-xl flex items-center justify-between gap-2 text-left text-xs font-medium transition-colors ${
-                  readerTheme === 'oled'
-                    ? 'bg-[#8B5CF6]/20 border border-[#8B5CF6]/50 text-[#E2E8F0]'
-                    : 'border border-transparent text-[#CBD5E1] hover:bg-[#1A172B]'
-                }`}
-              >
-                <span className="inline-flex items-center gap-2.5">
-                  <span
-                    className="w-4 h-4 rounded-full bg-black border border-[#475569] shrink-0"
-                    aria-hidden="true"
-                  />
-                  <span>Tam Siyah (OLED)</span>
-                </span>
-                {readerTheme === 'oled' && <Check className="w-3.5 h-3.5 text-[#A855F7]" />}
-              </button>
-
-              <div className="my-1 border-t border-[#2A2442]/80" />
-              <div className="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">
-                İlerleme & Kurtarma
+              {/* 2. Yazı Boyutu */}
+              <div className="space-y-1.5">
+                <div className="px-2 text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8] cream:text-[#6B5F55]">
+                  Yazı Boyutu
+                </div>
+                <div className="flex items-center gap-1.5 rounded-xl bg-[#0B0A12] cream:bg-[#F3ECE0] border border-[#2A2442] cream:border-[#E2D8C8] p-1">
+                  <button
+                    type="button"
+                    onClick={() => onChangeFontSize(-1)}
+                    disabled={fontSize <= 14}
+                    aria-label="Yazıyı küçült"
+                    title="Yazıyı küçült"
+                    className="flex-1 min-h-[36px] rounded-lg text-xs font-bold text-[#E2E8F0] cream:text-[#241E1A] hover:bg-[#1A172B] cream:hover:bg-[#E7DDD0] disabled:opacity-40 transition-colors"
+                  >
+                    A-
+                  </button>
+                  <span className="px-2.5 text-xs font-semibold tabular-nums text-[#C4B5FD] cream:text-[#6D28D9]">
+                    {fontSize} px
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onChangeFontSize(1)}
+                    disabled={fontSize >= 32}
+                    aria-label="Yazıyı büyüt"
+                    title="Yazıyı büyüt"
+                    className="flex-1 min-h-[36px] rounded-lg text-xs font-bold text-[#E2E8F0] cream:text-[#241E1A] hover:bg-[#1A172B] cream:hover:bg-[#E7DDD0] disabled:opacity-40 transition-colors"
+                  >
+                    A+
+                  </button>
+                </div>
               </div>
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setThemeMenuOpen(false);
-                  setHistoryModalOpen(true);
-                }}
-                className="w-full min-h-[42px] px-2.5 py-2 rounded-xl flex items-center gap-2.5 text-left text-xs font-medium text-[#E2E8F0] hover:bg-[#8B5CF6]/20 border border-transparent hover:border-[#8B5CF6]/45 transition-colors"
-              >
-                <History className="w-4 h-4 text-[#A855F7] shrink-0" aria-hidden="true" />
-                <span>Son Okuma Konumları / Kurtar</span>
-              </button>
+
+              {/* 3. Yazı Tipi */}
+              <div className="space-y-1.5">
+                <div className="px-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8] cream:text-[#6B5F55]">
+                  <Type className="w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED]" aria-hidden="true" />
+                  <span>Yazı Tipi</span>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={useSerif}
+                    onClick={() => handleSelectFontFamily(true)}
+                    className={`min-h-[38px] px-2.5 py-1.5 rounded-xl flex items-center justify-center gap-1.5 text-xs font-medium transition-colors ${
+                      useSerif
+                        ? 'bg-[#8B5CF6]/20 cream:bg-[#7C3AED]/14 border border-[#8B5CF6]/55 cream:border-[#7C3AED]/55 text-[#F3E8FF] cream:text-[#241E1A]'
+                        : 'bg-[#0B0A12] cream:bg-[#F3ECE0] border border-[#2A2442] cream:border-[#E2D8C8] text-[#94A3B8] cream:text-[#6B5F55] hover:text-[#E2E8F0] cream:hover:text-[#241E1A]'
+                    }`}
+                  >
+                    <span className="font-serif text-sm leading-none">Aa</span>
+                    <span>Kitap</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={!useSerif}
+                    onClick={() => handleSelectFontFamily(false)}
+                    className={`min-h-[38px] px-2.5 py-1.5 rounded-xl flex items-center justify-center gap-1.5 text-xs font-medium transition-colors ${
+                      !useSerif
+                        ? 'bg-[#8B5CF6]/20 cream:bg-[#7C3AED]/14 border border-[#8B5CF6]/55 cream:border-[#7C3AED]/55 text-[#F3E8FF] cream:text-[#241E1A]'
+                        : 'bg-[#0B0A12] cream:bg-[#F3ECE0] border border-[#2A2442] cream:border-[#E2D8C8] text-[#94A3B8] cream:text-[#6B5F55] hover:text-[#E2E8F0] cream:hover:text-[#241E1A]'
+                    }`}
+                  >
+                    <span className="font-sans text-sm leading-none">Aa</span>
+                    <span>Düz</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="border-t border-[#2A2442]/80 cream:border-[#E2D8C8]" />
+
+              {/* 4. İlerleme & Kurtarma */}
+              <div className="space-y-1">
+                <div className="px-2 text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8] cream:text-[#6B5F55]">
+                  İlerleme & Kurtarma
+                </div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setThemeMenuOpen(false);
+                    setHistoryModalOpen(true);
+                  }}
+                  className="w-full min-h-[40px] px-2.5 py-2 rounded-xl flex items-center gap-2.5 text-left text-xs font-medium text-[#E2E8F0] cream:text-[#241E1A] hover:bg-[#8B5CF6]/20 cream:hover:bg-[#7C3AED]/12 border border-transparent hover:border-[#8B5CF6]/45 transition-colors"
+                >
+                  <History className="w-4 h-4 text-[#A855F7] cream:text-[#7C3AED] shrink-0" aria-hidden="true" />
+                  <span>Son Okuma Konumları / Kurtar</span>
+                </button>
+              </div>
             </div>
           )}
         </div>
@@ -2191,7 +2448,7 @@ export function ReaderScreen({
       >
         <div
           className={`mb-6 pb-3.5 border-b space-y-2 ${
-            isOled ? 'border-[#1E1A2D]' : 'border-[#2A2442]'
+            isOled ? 'border-[#1E1A2D]' : isCream ? 'border-[#E2D8C8]' : 'border-[#2A2442]'
           }`}
         >
           <h1 className="font-brand-gothic text-xl sm:text-2xl font-bold text-[#E2E8F0] leading-snug">
@@ -2294,6 +2551,8 @@ export function ReaderScreen({
             className={`mb-6 rounded-2xl border p-4 space-y-3 backdrop-blur-md transition-all ${
               isOled
                 ? 'bg-[#09080E]/95 border-[#8B5CF6]/45'
+                : isCream
+                ? 'bg-[#F3EDE2]/95 border-[#E2D8C8] shadow-sm'
                 : 'bg-[#12101E]/88 border-[#8B5CF6]/45 shadow-[0_0_24px_rgba(139,92,246,0.2)]'
             }`}
             role="region"
@@ -2411,6 +2670,8 @@ export function ReaderScreen({
         className={`fixed bottom-0 left-0 right-0 z-30 min-h-[calc(58px+var(--safe-bottom))] px-4 pt-2 pb-[calc(10px+var(--safe-bottom))] backdrop-blur-xl border-t flex flex-col gap-2 transition-transform duration-250 ${
           isOled
             ? 'bg-black/95 border-[#1E1A2D]'
+            : isCream
+            ? 'bg-[#FBF7F0]/95 border-[#E2D8C8]'
             : 'bg-[#09080E]/92 border-[#2A2442]'
         } ${
           barsHidden ? 'translate-y-full pointer-events-none' : 'translate-y-0'
@@ -2485,6 +2746,18 @@ export function ReaderScreen({
           </button>
         </div>
       </footer>
+
+      <ReaderBookInfoDrawer
+        open={bookInfoDrawerOpen}
+        book={book}
+        coverUrl={resolvedCoverUrl}
+        chaptersList={chaptersList}
+        currentChapterIndex={currentChapterIndex}
+        scrollProgress={scrollRatioState}
+        readChapters={readChapters}
+        onClose={() => setBookInfoDrawerOpen(false)}
+        onOpenBookDetail={() => void handleOpenBookDetail()}
+      />
 
       <ChaptersDrawer
         open={drawerOpen}

@@ -4,6 +4,7 @@ import {
   Bookmark,
   BookOpen,
   Check,
+  ChevronDown,
   ChevronLeft,
   Download,
   FilePlus2,
@@ -13,9 +14,9 @@ import {
   Loader2,
   RefreshCw,
   Search,
+  Settings2,
   SlidersHorizontal,
   Sparkles,
-  Star,
   Trash2,
   X
 } from 'lucide-react';
@@ -45,6 +46,7 @@ import { BackgroundDownloadBanner } from './BackgroundDownloadBanner';
 import { BookSearchModal } from './BookSearchModal';
 import { ProgressHistoryModal } from './ProgressHistoryModal';
 import { RecapModal } from './RecapModal';
+import { FullWidthThemeRatingBar } from './SealRating';
 import { TranslationPanel } from './TranslationPanel';
 import type { ReaderJumpTarget } from './ReaderScreen';
 
@@ -206,6 +208,7 @@ export function BookDetailScreen({
   const appendInputRef = useRef<HTMLInputElement>(null);
   const saveTimerRef = useRef<number | null>(null);
   const chaptersContainerRef = useRef<HTMLDivElement>(null);
+  const settingsSectionRef = useRef<HTMLElement>(null);
   const chapterRowRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
 
   useBackHistory('detail-search', searchOpen, () => setSearchOpen(false));
@@ -459,40 +462,73 @@ export function BookDetailScreen({
         </button>
       </header>
 
-      <main className="flex-1 w-full max-w-3xl mx-auto px-4 sm:px-6 py-5 pb-[calc(88px+var(--safe-bottom))] md:pb-8 grid grid-cols-1 md:grid-cols-[200px_1fr] gap-5 md:gap-6 items-start">
-        <div className="flex md:flex-col items-center gap-4 md:gap-3">
-          <div className="w-24 sm:w-32 md:w-full aspect-[2/3] rounded-2xl bg-[#12101E] border border-[#2A2442] overflow-hidden flex items-center justify-center shadow-[0_8px_28px_rgba(0,0,0,0.55)] shrink-0">
-            {coverSrc ? (
-              <img
-                src={coverSrc}
-                alt={book.title}
-                referrerPolicy="no-referrer"
-                onError={() => {
-                  handleImageError();
-                }}
-                className="w-full h-full object-cover"
-              />
-            ) : (
-              <BookOpen className="w-10 h-10 md:w-12 md:h-12 text-[#8B5CF6]/60" aria-hidden="true" />
-            )}
+      <main className="flex-1 w-full max-w-3xl mx-auto px-4 sm:px-6 py-4 sm:py-5 pb-[calc(88px+var(--safe-bottom))] md:pb-10 flex flex-col gap-5">
+        {/* 1. Compact Top Book Header: Cover + Title + Progress + Cover Pick + Full-Width Rating Bar */}
+        <section
+          aria-label="Kitap Özeti"
+          className="rounded-2xl bg-[#12101E]/85 cream:bg-[#F3EDE2] border border-[#2A2442] cream:border-[#E2D8C8] p-3.5 sm:p-4 flex flex-col gap-3.5 shadow-[0_8px_28px_rgba(0,0,0,0.28)] cream:shadow-xs"
+        >
+          <div className="flex items-stretch gap-3.5 sm:gap-5">
+            <div className="w-[92px] sm:w-[116px] aspect-[2/3] rounded-xl sm:rounded-2xl bg-[#0D0B16] cream:bg-[#EFE7D9] border border-[#2A2442] cream:border-[#E2D8C8] overflow-hidden flex items-center justify-center shadow-[0_6px_20px_rgba(0,0,0,0.45)] cream:shadow-sm shrink-0 self-start">
+              {coverSrc ? (
+                <img
+                  src={coverSrc}
+                  alt={book.title}
+                  referrerPolicy="no-referrer"
+                  onError={() => {
+                    handleImageError();
+                  }}
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <BookOpen className="w-9 h-9 sm:w-11 sm:h-11 text-[#8B5CF6]/60" aria-hidden="true" />
+              )}
+            </div>
+
+            <div className="flex-1 min-w-0 flex flex-col justify-between gap-2.5">
+              <div className="space-y-1 min-w-0">
+                <h1 className="font-brand-gothic text-base sm:text-xl font-bold text-[#E2E8F0] cream:text-[#241E1A] leading-snug line-clamp-2">
+                  {title || book.title}
+                </h1>
+                {book.author && (
+                  <p className="text-xs text-[#94A3B8] cream:text-[#6B6056] truncate">
+                    {book.author}
+                  </p>
+                )}
+                <div className="text-xs text-[#C4B5FD] cream:text-[#6D28D9] font-medium tabular-nums">
+                  Bölüm {current}/{total} · {readCount} okundu · %{pct}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => coverInputRef.current?.click()}
+                  className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#0D0B16]/85 cream:bg-[#FFFFFF] hover:bg-[#1A172B] cream:hover:bg-[#EFE7D9] border border-[#2A2442] cream:border-[#E2D8C8] text-xs font-medium text-[#E2E8F0] cream:text-[#241E1A] inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                >
+                  <ImagePlus className="w-4 h-4 text-[#A855F7] cream:text-[#7C3AED]" aria-hidden="true" />
+                  <span>Kapak Seç</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleContinue}
+                  className="hidden md:inline-flex min-h-[40px] ml-auto px-4 py-1.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] active:scale-[0.98] text-white text-xs font-bold items-center gap-1.5 shadow-[0_0_16px_rgba(139,92,246,0.35)] transition-all whitespace-nowrap"
+                >
+                  <BookOpen className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Okumaya Devam Et</span>
+                </button>
+              </div>
+            </div>
           </div>
 
-          <div className="flex-1 md:w-full flex flex-col gap-2">
-            <div className="md:hidden font-brand-gothic text-sm font-semibold text-[#E2E8F0] line-clamp-2">
-              {title || book.title}
-            </div>
-            <div className="md:hidden text-xs text-[#94A3B8] tabular-nums">
-              Bölüm {current}/{total} · {readCount} okundu · %{pct}
-            </div>
-            <button
-              type="button"
-              onClick={() => coverInputRef.current?.click()}
-              className="min-h-[40px] md:min-h-[44px] w-fit md:w-full px-3.5 md:px-4 py-2 rounded-xl bg-[#12101E]/85 hover:bg-[#1A172B] border border-[#2A2442] text-xs sm:text-sm font-medium text-[#E2E8F0] inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
-            >
-              <ImagePlus className="w-4 h-4 text-[#A855F7]" aria-hidden="true" />
-              <span>Kapak Seç</span>
-            </button>
-          </div>
+          <FullWidthThemeRatingBar
+            rating={rating}
+            onCommitRating={(nextVal) => {
+              setRating(nextVal);
+              void onUpdateDetails({ rating: nextVal });
+            }}
+          />
 
           <input
             ref={coverInputRef}
@@ -505,90 +541,255 @@ export function BookDetailScreen({
               e.target.value = '';
             }}
           />
-        </div>
+        </section>
 
-        <div className="flex flex-col gap-4 md:gap-5">
-          <div className="flex flex-col gap-2">
-            <label htmlFor="detail-title-input" className="text-xs font-semibold text-[#94A3B8]">
-              Kitap Adı
-            </label>
-            <input
-              id="detail-title-input"
-              type="text"
-              value={title}
-              onChange={(e) => {
-                setTitle(e.target.value);
-                scheduleSave(e.target.value, notes);
-              }}
-              placeholder="Kitap adını düzenle"
-              className="w-full min-h-[44px] bg-[#12101E]/85 text-[#E2E8F0] border border-[#2A2442] focus:border-[#8B5CF6] rounded-xl px-3.5 py-2.5 text-sm outline-none transition-colors"
-            />
-          </div>
+        {/* 2. Chapters List (Immediately First After Compact Header) */}
+        <section aria-label="Bölümler Listesi" className="space-y-2.5">
+          <div className="rounded-2xl bg-[#12101E]/85 cream:bg-[#F3EDE2] border border-[#2A2442] cream:border-[#E2D8C8] overflow-hidden">
+            <div className="px-3.5 py-3 border-b border-[#2A2442] cream:border-[#E2D8C8] bg-[#0D0B16]/75 cream:bg-[#EFE7D9] space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#E2E8F0] cream:text-[#241E1A]">
+                  <ListOrdered className="w-4 h-4 text-[#A855F7] cream:text-[#7C3AED] shrink-0" aria-hidden="true" />
+                  <span>Bölümler</span>
+                  <span className="text-xs text-[#C4B5FD] cream:text-[#6D28D9] font-medium tabular-nums ml-1">
+                    ({chaptersList.length > 0 ? chaptersList.length : total} · {readCount} okundu)
+                  </span>
+                </div>
 
-          <div className="flex flex-col gap-1.5">
-            <label htmlFor="detail-shelf-select" className="text-xs font-semibold text-[#94A3B8]">
-              Kütüphane Raf Durumu
-            </label>
-            <select
-              id="detail-shelf-select"
-              value={shelfStatus}
-              onChange={(e) =>
-                void onUpdateDetails({ shelfStatus: e.target.value as ReadingShelfStatus })
-              }
-              className="w-full min-h-[42px] bg-[#12101E]/85 text-[#E2E8F0] border border-[#2A2442] focus:border-[#8B5CF6] rounded-xl px-3.5 py-2 text-sm outline-none transition-colors"
-            >
-              <option value="reading">Okunuyor</option>
-              <option value="awaiting_update">Güncel Bekliyor</option>
-              <option value="completed">Bitti</option>
-            </select>
-          </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    settingsSectionRef.current?.scrollIntoView({
+                      behavior: 'smooth',
+                      block: 'start'
+                    })
+                  }
+                  className="min-h-[30px] px-2.5 py-1 rounded-lg bg-[#1A172B]/80 cream:bg-[#FFFFFF] hover:bg-[#241F3A] cream:hover:bg-[#FBF7F0] border border-[#2A2442] cream:border-[#E2D8C8] text-[11px] font-medium text-[#CBD5E1] cream:text-[#463C34] inline-flex items-center gap-1 transition-colors whitespace-nowrap"
+                >
+                  <span>Kitap Ayarları</span>
+                  <ChevronDown className="w-3 h-3 text-[#A855F7] cream:text-[#7C3AED]" aria-hidden="true" />
+                </button>
+              </div>
 
-          <div className="flex flex-col gap-1.5">
-            <span className="text-xs font-semibold text-[#94A3B8]">Puanım</span>
-            <div className="flex items-center gap-1" role="radiogroup" aria-label="Kitap puanı">
-              {[1, 2, 3, 4, 5].map((val) => {
-                const active = val <= rating;
-                return (
+              <div className="relative">
+                <Search
+                  className="w-3.5 h-3.5 text-[#64748B] cream:text-[#8C7F73] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  value={chapterSearchQuery}
+                  onChange={(e) => setChapterSearchQuery(e.target.value)}
+                  placeholder="Bölüm no veya başlık ara..."
+                  aria-label="Bölüm listesinde ara"
+                  className="w-full min-h-[38px] bg-[#09080E] cream:bg-[#FFFFFF] text-[#E2E8F0] cream:text-[#241E1A] placeholder:text-[#64748B] cream:placeholder:text-[#8C7F73] border border-[#2A2442] cream:border-[#E2D8C8] focus:border-[#8B5CF6] rounded-lg pl-8 pr-8 py-1.5 text-xs outline-none transition-colors"
+                />
+                {chapterSearchQuery && (
                   <button
-                    key={val}
                     type="button"
-                    aria-label={`${val} yıldız`}
-                    aria-checked={val === rating}
-                    onClick={() => {
-                      setRating(val);
-                      void onUpdateDetails({ rating: val });
-                    }}
-                    className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center hover:bg-[#1A172B] active:scale-110 transition-all"
+                    onClick={() => setChapterSearchQuery('')}
+                    aria-label="Bölüm aramasını temizle"
+                    className="w-7 h-7 rounded-md flex items-center justify-center text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#1A172B] absolute right-1 top-1/2 -translate-y-1/2 transition-colors"
                   >
-                    <Star
-                      className={`w-6 h-6 ${
-                        active ? 'fill-amber-400 text-amber-400' : 'text-[#475569]'
-                      }`}
-                    />
+                    <X className="w-3.5 h-3.5" aria-hidden="true" />
                   </button>
-                );
-              })}
+                )}
+              </div>
+
+              {chaptersList.length > 0 && (
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => scrollChapterRowIntoContainer(activeChapterPos)}
+                    className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-[#8B5CF6]/15 cream:bg-[#7C3AED]/12 hover:bg-[#8B5CF6]/25 cream:hover:bg-[#7C3AED]/18 border border-[#8B5CF6]/40 cream:border-[#7C3AED]/35 text-[11px] font-semibold text-[#C4B5FD] cream:text-[#6D28D9] truncate transition-colors"
+                  >
+                    Kaldığım Yere Git (Bölüm {activeChapterPos + 1})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => scrollChapterRowIntoContainer(chaptersList.length - 1)}
+                    className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-[#1A172B]/80 cream:bg-[#FFFFFF] hover:bg-[#241F3A] cream:hover:bg-[#FBF7F0] border border-[#2A2442] cream:border-[#E2D8C8] text-[11px] font-semibold text-[#CBD5E1] cream:text-[#463C34] truncate transition-colors"
+                  >
+                    En Sona Git (Bölüm {chaptersList.length})
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div
+              ref={chaptersContainerRef}
+              className="max-h-[420px] sm:max-h-[460px] overflow-y-auto divide-y divide-[#2A2442]/60"
+            >
+              {chaptersLoading && chaptersList.length === 0 ? (
+                <div className="px-4 py-8 flex items-center justify-center gap-2 text-xs text-[#94A3B8]">
+                  <Loader2 className="w-4 h-4 animate-spin text-[#A855F7]" aria-hidden="true" />
+                  <span>Bölüm listesi yükleniyor...</span>
+                </div>
+              ) : filteredChapters.length === 0 ? (
+                <div className="px-4 py-6 text-center text-xs text-[#94A3B8]">
+                  {chapterSearchQuery.trim()
+                    ? `"${chapterSearchQuery.trim()}" ile eşleşen bölüm bulunamadı.`
+                    : 'Bu kitapta henüz bölüm bulunmuyor.'}
+                </div>
+              ) : (
+                filteredChapters.map(({ ch, listIndex }) => {
+                  const isActive = listIndex === activeChapterPos;
+                  const isRead = readChapterSet.has(listIndex) || readChapterSet.has(ch.index);
+                  const status = ch.status || ch.translationStatus;
+                  const isTranslated = status === 'translated' || ch.isTranslated;
+                  const isFaulty = status === 'faulty';
+
+                  return (
+                    <button
+                      key={ch.id || `${book.id}_${listIndex}`}
+                      ref={(el) => {
+                        if (el) {
+                          chapterRowRefs.current.set(listIndex, el);
+                        } else {
+                          chapterRowRefs.current.delete(listIndex);
+                        }
+                      }}
+                      type="button"
+                      onClick={() => void handleOpenChapterFromList(listIndex)}
+                      className={`w-full min-h-[48px] px-3.5 py-2.5 text-left flex items-center justify-between gap-2.5 transition-colors ${
+                        isActive
+                          ? 'bg-[#8B5CF6]/18 cream:bg-[#7C3AED]/12 hover:bg-[#8B5CF6]/25 cream:hover:bg-[#7C3AED]/16 border-l-2 border-l-[#A855F7] cream:border-l-[#7C3AED]'
+                          : 'hover:bg-[#1A172B]/70 cream:hover:bg-[#EFE7D9]'
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1 flex items-center gap-2.5">
+                        <span
+                          className={`min-w-[44px] h-7 px-1.5 rounded-lg text-[11px] font-bold tabular-nums inline-flex items-center justify-center shrink-0 border ${
+                            isActive
+                              ? 'bg-[#8B5CF6]/25 cream:bg-[#7C3AED]/16 border-[#A855F7]/60 cream:border-[#7C3AED]/45 text-[#F3E8FF] cream:text-[#5B21B6]'
+                              : isRead
+                              ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300'
+                              : 'bg-[#09080E]/80 cream:bg-[#FFFFFF] border-[#2A2442] cream:border-[#E2D8C8] text-[#94A3B8] cream:text-[#6B6056]'
+                          }`}
+                        >
+                          {listIndex + 1}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div
+                            className={`text-xs sm:text-[13px] font-medium truncate ${
+                              isActive
+                                ? 'text-[#F3E8FF] cream:text-[#5B21B6] font-semibold'
+                                : isRead
+                                ? 'text-[#CBD5E1] cream:text-[#463C34]'
+                                : 'text-[#E2E8F0] cream:text-[#241E1A]'
+                            }`}
+                          >
+                            {ch.title || `Bölüm ${listIndex + 1}`}
+                          </div>
+                          {isActive && (
+                            <div className="text-[10px] font-medium text-[#C4B5FD] cream:text-[#6D28D9]">
+                              Kaldığın bölüm
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {isRead && (
+                          <span
+                            title="Okundu"
+                            aria-label="Okundu"
+                            className="w-5 h-5 rounded-md bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center text-emerald-400"
+                          >
+                            <Check className="w-3 h-3" aria-hidden="true" />
+                          </span>
+                        )}
+                        <span
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border ${
+                            isTranslated
+                              ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300'
+                              : isFaulty
+                              ? 'bg-amber-500/12 border-amber-500/40 text-amber-300'
+                              : 'bg-[#09080E]/80 cream:bg-[#FFFFFF] border-[#2A2442] cream:border-[#E2D8C8] text-[#94A3B8] cream:text-[#6B6056]'
+                          }`}
+                        >
+                          {isTranslated ? 'Çevrildi' : isFaulty ? 'Sorunlu' : 'Bekliyor'}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* 3. Book Settings, Download, Translation & Tools (At The Bottom) */}
+        <section
+          ref={settingsSectionRef}
+          id="book-settings-section"
+          aria-label="Kitap Ayarları ve Araçlar"
+          className="pt-2 space-y-4 scroll-mt-[calc(64px+var(--safe-top))]"
+        >
+          <div className="flex items-center gap-2 pb-1 border-b border-[#2A2442] cream:border-[#E2D8C8]">
+            <Settings2 className="w-4 h-4 text-[#A855F7] cream:text-[#7C3AED] shrink-0" aria-hidden="true" />
+            <h2 className="font-brand-gothic text-sm sm:text-base font-bold text-[#E2E8F0] cream:text-[#241E1A]">
+              Kitap Ayarları ve Araçlar
+            </h2>
+          </div>
+
+          {/* Book Metadata Fields: Title, Shelf Status, Notes */}
+          <div className="rounded-2xl bg-[#12101E]/80 cream:bg-[#F3EDE2] border border-[#2A2442] cream:border-[#E2D8C8] p-3.5 sm:p-4 space-y-3.5">
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="detail-title-input" className="text-xs font-semibold text-[#94A3B8] cream:text-[#6B6056]">
+                Kitap Adı
+              </label>
+              <input
+                id="detail-title-input"
+                type="text"
+                value={title}
+                onChange={(e) => {
+                  setTitle(e.target.value);
+                  scheduleSave(e.target.value, notes);
+                }}
+                placeholder="Kitap adını düzenle"
+                className="w-full min-h-[44px] bg-[#0D0B16]/85 cream:bg-[#FFFFFF] text-[#E2E8F0] cream:text-[#241E1A] border border-[#2A2442] cream:border-[#E2D8C8] focus:border-[#8B5CF6] rounded-xl px-3.5 py-2.5 text-sm outline-none transition-colors"
+              />
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="detail-shelf-select" className="text-xs font-semibold text-[#94A3B8] cream:text-[#6B6056]">
+                Kütüphane Raf Durumu
+              </label>
+              <select
+                id="detail-shelf-select"
+                value={shelfStatus}
+                onChange={(e) =>
+                  void onUpdateDetails({ shelfStatus: e.target.value as ReadingShelfStatus })
+                }
+                className="w-full min-h-[42px] bg-[#0D0B16]/85 cream:bg-[#FFFFFF] text-[#E2E8F0] cream:text-[#241E1A] border border-[#2A2442] cream:border-[#E2D8C8] focus:border-[#8B5CF6] rounded-xl px-3.5 py-2 text-sm outline-none transition-colors"
+              >
+                <option value="reading">Okunuyor</option>
+                <option value="awaiting_update">Askıda</option>
+                <option value="completed">Bitti</option>
+              </select>
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="detail-notes-input" className="text-xs font-semibold text-[#94A3B8] cream:text-[#6B6056]">
+                Kitap Hakkında Notlarım
+              </label>
+              <textarea
+                id="detail-notes-input"
+                rows={3}
+                value={notes}
+                onChange={(e) => {
+                  setNotes(e.target.value);
+                  scheduleSave(title, e.target.value);
+                }}
+                placeholder="Kitapla ilgili notlarını buraya yazabilirsin..."
+                className="w-full bg-[#0D0B16]/85 cream:bg-[#FFFFFF] text-[#E2E8F0] cream:text-[#241E1A] border border-[#2A2442] cream:border-[#E2D8C8] focus:border-[#8B5CF6] rounded-xl px-3.5 py-2.5 text-sm leading-relaxed outline-none transition-colors resize-y min-h-[88px]"
+              />
             </div>
           </div>
 
-          <div className="flex flex-col gap-2">
-            <label htmlFor="detail-notes-input" className="text-xs font-semibold text-[#94A3B8]">
-              Kitap Hakkında Notlarım
-            </label>
-            <textarea
-              id="detail-notes-input"
-              rows={3}
-              value={notes}
-              onChange={(e) => {
-                setNotes(e.target.value);
-                scheduleSave(title, e.target.value);
-              }}
-              placeholder="Kitapla ilgili notlarını buraya yazabilirsin..."
-              className="w-full bg-[#12101E]/85 text-[#E2E8F0] border border-[#2A2442] focus:border-[#8B5CF6] rounded-xl px-3.5 py-2.5 text-sm leading-relaxed outline-none transition-colors resize-y min-h-[92px]"
-            />
-          </div>
-
-          <div className="flex flex-col gap-3 pt-1">
+          {/* Downloads, Updates, AI Translation & Reader Tools */}
+          <div className="flex flex-col gap-3">
             {(() => {
               const allJobs =
                 backgroundJobs && backgroundJobs.length > 0
@@ -791,168 +992,6 @@ export function BookDetailScreen({
             </button>
           </div>
 
-          {/* Direct Chapter List Section */}
-          <div className="pt-1 space-y-2.5">
-            <div className="rounded-xl bg-[#12101E]/85 border border-[#2A2442] overflow-hidden">
-              <div className="px-3.5 py-3 border-b border-[#2A2442] bg-[#0D0B16]/75 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-[#E2E8F0]">
-                    <ListOrdered className="w-4 h-4 text-[#A855F7] shrink-0" aria-hidden="true" />
-                    <span>Bölümler</span>
-                  </div>
-                  <span className="text-xs text-[#C4B5FD] font-medium tabular-nums">
-                    {chaptersList.length > 0 ? chaptersList.length : total} bölüm · {readCount} okundu
-                  </span>
-                </div>
-
-                <div className="relative">
-                  <Search
-                    className="w-3.5 h-3.5 text-[#64748B] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-                    aria-hidden="true"
-                  />
-                  <input
-                    type="text"
-                    value={chapterSearchQuery}
-                    onChange={(e) => setChapterSearchQuery(e.target.value)}
-                    placeholder="Bölüm no veya başlık ara..."
-                    aria-label="Bölüm listesinde ara"
-                    className="w-full min-h-[38px] bg-[#09080E] text-[#E2E8F0] placeholder:text-[#64748B] border border-[#2A2442] focus:border-[#8B5CF6] rounded-lg pl-8 pr-8 py-1.5 text-xs outline-none transition-colors"
-                  />
-                  {chapterSearchQuery && (
-                    <button
-                      type="button"
-                      onClick={() => setChapterSearchQuery('')}
-                      aria-label="Bölüm aramasını temizle"
-                      className="w-7 h-7 rounded-md flex items-center justify-center text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#1A172B] absolute right-1 top-1/2 -translate-y-1/2 transition-colors"
-                    >
-                      <X className="w-3.5 h-3.5" aria-hidden="true" />
-                    </button>
-                  )}
-                </div>
-
-                {chaptersList.length > 0 && (
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => scrollChapterRowIntoContainer(activeChapterPos)}
-                      className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-[#8B5CF6]/15 hover:bg-[#8B5CF6]/25 border border-[#8B5CF6]/40 text-[11px] font-semibold text-[#C4B5FD] truncate transition-colors"
-                    >
-                      Kaldığım Yere Git (Bölüm {activeChapterPos + 1})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => scrollChapterRowIntoContainer(chaptersList.length - 1)}
-                      className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-[#1A172B]/80 hover:bg-[#241F3A] border border-[#2A2442] text-[11px] font-semibold text-[#CBD5E1] truncate transition-colors"
-                    >
-                      En Sona Git (Bölüm {chaptersList.length})
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              <div
-                ref={chaptersContainerRef}
-                className="max-h-[380px] overflow-y-auto divide-y divide-[#2A2442]/60"
-              >
-                {chaptersLoading && chaptersList.length === 0 ? (
-                  <div className="px-4 py-8 flex items-center justify-center gap-2 text-xs text-[#94A3B8]">
-                    <Loader2 className="w-4 h-4 animate-spin text-[#A855F7]" aria-hidden="true" />
-                    <span>Bölüm listesi yükleniyor...</span>
-                  </div>
-                ) : filteredChapters.length === 0 ? (
-                  <div className="px-4 py-6 text-center text-xs text-[#94A3B8]">
-                    {chapterSearchQuery.trim()
-                      ? `"${chapterSearchQuery.trim()}" ile eşleşen bölüm bulunamadı.`
-                      : 'Bu kitapta henüz bölüm bulunmuyor.'}
-                  </div>
-                ) : (
-                  filteredChapters.map(({ ch, listIndex }) => {
-                    const isActive = listIndex === activeChapterPos;
-                    const isRead = readChapterSet.has(listIndex) || readChapterSet.has(ch.index);
-                    const status = ch.status || ch.translationStatus;
-                    const isTranslated = status === 'translated' || ch.isTranslated;
-                    const isFaulty = status === 'faulty';
-
-                    return (
-                      <button
-                        key={ch.id || `${book.id}_${listIndex}`}
-                        ref={(el) => {
-                          if (el) {
-                            chapterRowRefs.current.set(listIndex, el);
-                          } else {
-                            chapterRowRefs.current.delete(listIndex);
-                          }
-                        }}
-                        type="button"
-                        onClick={() => void handleOpenChapterFromList(listIndex)}
-                        className={`w-full min-h-[48px] px-3.5 py-2.5 text-left flex items-center justify-between gap-2.5 transition-colors ${
-                          isActive
-                            ? 'bg-[#8B5CF6]/18 hover:bg-[#8B5CF6]/25 border-l-2 border-l-[#A855F7]'
-                            : 'hover:bg-[#1A172B]/70'
-                        }`}
-                      >
-                        <div className="min-w-0 flex-1 flex items-center gap-2.5">
-                          <span
-                            className={`min-w-[44px] h-7 px-1.5 rounded-lg text-[11px] font-bold tabular-nums inline-flex items-center justify-center shrink-0 border ${
-                              isActive
-                                ? 'bg-[#8B5CF6]/25 border-[#A855F7]/60 text-[#F3E8FF]'
-                                : isRead
-                                ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300'
-                                : 'bg-[#09080E]/80 border-[#2A2442] text-[#94A3B8]'
-                            }`}
-                          >
-                            {listIndex + 1}
-                          </span>
-                          <div className="min-w-0 flex-1">
-                            <div
-                              className={`text-xs sm:text-[13px] font-medium truncate ${
-                                isActive
-                                  ? 'text-[#F3E8FF] font-semibold'
-                                  : isRead
-                                  ? 'text-[#CBD5E1]'
-                                  : 'text-[#E2E8F0]'
-                              }`}
-                            >
-                              {ch.title || `Bölüm ${listIndex + 1}`}
-                            </div>
-                            {isActive && (
-                              <div className="text-[10px] font-medium text-[#C4B5FD]">
-                                Kaldığın bölüm
-                              </div>
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          {isRead && (
-                            <span
-                              title="Okundu"
-                              aria-label="Okundu"
-                              className="w-5 h-5 rounded-md bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center text-emerald-400"
-                            >
-                              <Check className="w-3 h-3" aria-hidden="true" />
-                            </span>
-                          )}
-                          <span
-                            className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border ${
-                              isTranslated
-                                ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300'
-                                : isFaulty
-                                ? 'bg-amber-500/12 border-amber-500/40 text-amber-300'
-                                : 'bg-[#09080E]/80 border-[#2A2442] text-[#94A3B8]'
-                            }`}
-                          >
-                            {isTranslated ? 'Çevrildi' : isFaulty ? 'Sorunlu' : 'Bekliyor'}
-                          </span>
-                        </div>
-                      </button>
-                    );
-                  })
-                )}
-              </div>
-            </div>
-          </div>
-
           {/* Paragraph Highlights Section */}
           <div className="pt-2 space-y-2.5">
             <div className="flex items-center justify-between">
@@ -1025,11 +1064,11 @@ export function BookDetailScreen({
               </ul>
             )}
           </div>
-        </div>
+        </section>
       </main>
 
       {/* Mobile Fixed Bottom CTA */}
-      <div className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-[#09080E]/92 backdrop-blur-xl border-t border-[#2A2442] px-4 py-2 pb-[calc(8px+var(--safe-bottom))]">
+      <div className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-[#09080E]/92 cream:bg-[#FBF7F0]/95 backdrop-blur-xl border-t border-[#2A2442] cream:border-[#E2D8C8] px-4 py-2 pb-[calc(8px+var(--safe-bottom))]">
         <button
           type="button"
           onClick={handleContinue}

@@ -15,6 +15,7 @@ import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { requestPersistentStorage } from './services/db';
+import './utils/theme';
 import './index.css';
 
 const PRELOAD_RELOAD_GUARD_KEY = 'oblivion_vite_preload_reload_at';
