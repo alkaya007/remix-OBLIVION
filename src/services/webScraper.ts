@@ -11,6 +11,7 @@ export interface DiscoveredLink {
   isLikelyChapter: boolean;
   chapterNumber: number | null;
   isGeneratedPlaceholder?: boolean;
+  sourceOrder?: number;
 }
 
 export interface InspectResult {
@@ -165,129 +166,311 @@ export async function fetchRawHtmlSource(
   };
 }
 
-function normalizeUrlForCompare(url: string): string {
+export function normalizeChapterUrlForCompare(url: string): string {
+  const cleaned = url.trim().replace(/\s+/g, '');
+  if (!cleaned) return '';
   try {
-    const u = new URL(url.trim());
-    return `${u.hostname.replace(/^www\./, '').toLowerCase()}${u.pathname.replace(/\/+$/, '')}${u.search}`;
+    const withScheme = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
+    const u = new URL(withScheme);
+    const host = u.hostname.replace(/^www\./i, '').toLowerCase();
+    const pathname = u.pathname.replace(/\/+$/, '').toLowerCase();
+    const search = u.search ? u.search.toLowerCase() : '';
+    return `${host}${pathname}${search}`;
   } catch {
-    return url.trim().replace(/\/+$/, '').toLowerCase();
+    return cleaned
+      .replace(/^https?:\/\//i, '')
+      .replace(/^www\./i, '')
+      .replace(/#.*$/, '')
+      .replace(/\/+$/, '')
+      .toLowerCase();
   }
 }
 
-function normalizeTitleForCompare(title: string): string {
+export function normalizeChapterTitleForCompare(title: string): string {
   return title
     .toLowerCase()
+    .replace(/[\u2018\u2019'`"]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
-export function detectNewChaptersAfterExisting(
-  inspectData: InspectResult,
-  book: Book,
-  existingChapters: ChapterMeta[]
-): {
+export function extractChapterNumberFromUrlOrTitle(
+  url?: string | null,
+  title?: string | null
+): number | null {
+  if (title) {
+    const fromTitle = extractChapterNumberFromTitle(title);
+    if (fromTitle !== null && Number.isFinite(fromTitle)) {
+      return fromTitle;
+    }
+  }
+  if (url) {
+    const cleaned = url.trim();
+    const explicitMatch = cleaned.match(
+      /(?:chapter|bolum|bölüm|ch|ep|episode|part|bol)[-_/.=](\d{1,6})(?:[/?#.\-_]|$)/i
+    );
+    if (explicitMatch) {
+      return Number(explicitMatch[1]);
+    }
+    try {
+      const parsed = new URL(/^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`);
+      const segments = parsed.pathname.split('/').filter(Boolean);
+      const lastSeg = (segments[segments.length - 1] || '').replace(/\.(html?|php|aspx?)$/i, '');
+      const trailingNum = lastSeg.match(/(?:^|[-_])c?(\d{1,6})$/i);
+      if (trailingNum) {
+        return Number(trailingNum[1]);
+      }
+    } catch {
+      // Ignore invalid URL fallback
+    }
+  }
+  return null;
+}
+
+export interface MissingChapterDetectionResult {
   candidateLinks: DiscoveredLink[];
   newLinks: DiscoveredLink[];
-  matchedBy: 'url' | 'number' | 'title' | 'count' | 'none';
-} {
+  missingMiddleCount: number;
+  newTailCount: number;
+  emptyCount: number;
+  matchedBy: 'toc_diff' | 'count' | 'none';
+}
+
+const GENERIC_CHAPTER_TITLES = new Set([
+  'bölüm',
+  'bolum',
+  'chapter',
+  'part',
+  'kısım',
+  'kisim',
+  'episode'
+]);
+
+export function detectMissingChaptersAgainstToc(
+  inspectData: InspectResult,
+  existingChapters: ChapterMeta[],
+  options?: {
+    emptyChapterIndices?: Set<number>;
+  }
+): MissingChapterDetectionResult {
   const ordered = inspectData.suggestedReverse
     ? [...inspectData.links].reverse()
     : inspectData.links;
   const likely = ordered.filter((l) => l.isLikelyChapter);
-  const candidateLinks = likely.length > 0 ? likely : ordered;
+  const rawCandidates = likely.length > 0 ? likely : ordered;
+
+  // Deduplicate identical normalized URLs while preserving exact TOC order
+  const seenRemoteUrls = new Set<string>();
+  const candidateLinks: DiscoveredLink[] = [];
+  for (const link of rawCandidates) {
+    const normUrl = normalizeChapterUrlForCompare(link.url);
+    if (normUrl && seenRemoteUrls.has(normUrl)) continue;
+    if (normUrl) seenRemoteUrls.add(normUrl);
+    candidateLinks.push({
+      ...link,
+      chapterNumber:
+        link.chapterNumber ?? extractChapterNumberFromUrlOrTitle(link.url, link.title),
+      sourceOrder: candidateLinks.length
+    });
+  }
 
   if (candidateLinks.length === 0) {
-    return { candidateLinks, newLinks: [], matchedBy: 'none' };
+    return {
+      candidateLinks: [],
+      newLinks: [],
+      missingMiddleCount: 0,
+      newTailCount: 0,
+      emptyCount: 0,
+      matchedBy: 'none'
+    };
   }
 
-  // Extract trailing existing chapter number before evaluating URL match
-  let lastExistingNum: number | null = null;
-  for (let i = existingChapters.length - 1; i >= Math.max(0, existingChapters.length - 5); i--) {
-    const num = extractChapterNumberFromTitle(existingChapters[i].title || '');
-    if (num !== null) {
-      lastExistingNum = num;
-      break;
+  const emptySet = options?.emptyChapterIndices ?? new Set<number>();
+
+  // Count how many remote TOC entries share each chapter number so we know when number matching is unambiguous
+  const remoteNumberCounts = new Map<number, number>();
+  for (const link of candidateLinks) {
+    if (link.chapterNumber !== null) {
+      remoteNumberCounts.set(link.chapterNumber, (remoteNumberCounts.get(link.chapterNumber) || 0) + 1);
     }
   }
 
-  // 1. Exact/normalized URL match against book.lastScrapedChapterUrl (only if tail isn't truncated/missing)
-  if (book.lastScrapedChapterUrl) {
-    const targetNorm = normalizeUrlForCompare(book.lastScrapedChapterUrl);
-    const matchIdx = candidateLinks.findIndex(
-      (l) => normalizeUrlForCompare(l.url) === targetNorm
-    );
-    if (matchIdx >= 0) {
-      const matchedCandidateNum = candidateLinks[matchIdx]?.chapterNumber ?? null;
-      const urlMatchIsStale =
-        existingChapters.length < matchIdx + 1 ||
-        (lastExistingNum !== null &&
-          matchedCandidateNum !== null &&
-          lastExistingNum < matchedCandidateNum);
-      if (!urlMatchIsStale) {
-        return {
-          candidateLinks,
-          newLinks: candidateLinks.slice(matchIdx + 1),
-          matchedBy: 'url'
-        };
+  const healthyUrls = new Set<string>();
+  const emptyUrls = new Set<string>();
+  const healthySourceOrders = new Set<number>();
+  const emptySourceOrders = new Set<number>();
+  const healthyByNumber = new Map<number, ChapterMeta[]>();
+  const emptyNumbers = new Set<number>();
+  const healthyTitles = new Set<string>();
+  const emptyTitles = new Set<string>();
+
+  for (const ch of existingChapters) {
+    const isEmpty = emptySet.has(ch.index) || (typeof ch.wordCount === 'number' && ch.wordCount === 0);
+    const normUrl = ch.sourceUrl ? normalizeChapterUrlForCompare(ch.sourceUrl) : '';
+    const normTitle = normalizeChapterTitleForCompare(ch.title || '');
+    const chNum = extractChapterNumberFromUrlOrTitle(ch.sourceUrl, ch.title);
+
+    if (isEmpty) {
+      if (normUrl) emptyUrls.add(normUrl);
+      if (typeof ch.sourceOrder === 'number') emptySourceOrders.add(ch.sourceOrder);
+      if (chNum !== null) emptyNumbers.add(chNum);
+      if (normTitle.length >= 4 && !GENERIC_CHAPTER_TITLES.has(normTitle)) {
+        emptyTitles.add(normTitle);
+      }
+      continue;
+    }
+
+    if (normUrl) healthyUrls.add(normUrl);
+    if (typeof ch.sourceOrder === 'number') healthySourceOrders.add(ch.sourceOrder);
+    if (chNum !== null) {
+      const bucket = healthyByNumber.get(chNum) || [];
+      bucket.push(ch);
+      healthyByNumber.set(chNum, bucket);
+    }
+    if (normTitle.length >= 4 && !GENERIC_CHAPTER_TITLES.has(normTitle)) {
+      healthyTitles.add(normTitle);
+    }
+  }
+
+  const matchedHealthyFlags = new Array<boolean>(candidateLinks.length).fill(false);
+  const matchedEmptyFlags = new Array<boolean>(candidateLinks.length).fill(false);
+  let totalHealthyMatches = 0;
+
+  for (let tocIdx = 0; tocIdx < candidateLinks.length; tocIdx++) {
+    const link = candidateLinks[tocIdx];
+    const normUrl = normalizeChapterUrlForCompare(link.url);
+    const normTitle = normalizeChapterTitleForCompare(link.title || '');
+    const remoteNum = link.chapterNumber;
+
+    // 1. Primary: exact normalized sourceUrl match
+    if (normUrl && healthyUrls.has(normUrl)) {
+      matchedHealthyFlags[tocIdx] = true;
+      totalHealthyMatches++;
+      continue;
+    }
+    if (normUrl && emptyUrls.has(normUrl)) {
+      matchedEmptyFlags[tocIdx] = true;
+      continue;
+    }
+
+    // 2. Stored sourceOrder match (for previously synced chapters)
+    if (healthySourceOrders.has(tocIdx)) {
+      matchedHealthyFlags[tocIdx] = true;
+      totalHealthyMatches++;
+      continue;
+    }
+    if (emptySourceOrders.has(tocIdx)) {
+      matchedEmptyFlags[tocIdx] = true;
+      continue;
+    }
+
+    // 3. Fallback: normalized chapter number match (works even when titles were translated)
+    if (remoteNum !== null) {
+      const matchingHealthy = healthyByNumber.get(remoteNum);
+      if (matchingHealthy && matchingHealthy.length > 0) {
+        const isUniqueInToc = (remoteNumberCounts.get(remoteNum) || 0) === 1;
+        const hasTitleMatch =
+          normTitle.length >= 4 &&
+          matchingHealthy.some((m) => normalizeChapterTitleForCompare(m.title || '') === normTitle);
+        if (isUniqueInToc || hasTitleMatch) {
+          matchedHealthyFlags[tocIdx] = true;
+          totalHealthyMatches++;
+          continue;
+        }
+      }
+      if (emptyNumbers.has(remoteNum) && (remoteNumberCounts.get(remoteNum) || 0) === 1) {
+        matchedEmptyFlags[tocIdx] = true;
+        continue;
+      }
+    }
+
+    // 4. Fallback: normalized title match
+    if (normTitle.length >= 4 && !GENERIC_CHAPTER_TITLES.has(normTitle)) {
+      if (healthyTitles.has(normTitle)) {
+        matchedHealthyFlags[tocIdx] = true;
+        totalHealthyMatches++;
+        continue;
+      }
+      if (emptyTitles.has(normTitle)) {
+        matchedEmptyFlags[tocIdx] = true;
+        continue;
       }
     }
   }
 
-  // 2. Chapter number detection from the tail of existingChapters
-
-  if (lastExistingNum !== null) {
-    let lastMatchIdx = -1;
-    for (let i = 0; i < candidateLinks.length; i++) {
-      if (candidateLinks[i].chapterNumber === lastExistingNum) {
-        lastMatchIdx = i;
+  // Legacy safeguard: if existingChapters has healthy chapters but ZERO could be matched by URL/order/number/title
+  // (e.g. completely unnumbered translated titles), match positionally up to existingChapters.length
+  if (existingChapters.length > 0 && totalHealthyMatches === 0 && !matchedEmptyFlags.some(Boolean)) {
+    const newLinks: DiscoveredLink[] = [];
+    let emptyCount = 0;
+    let missingMiddleCount = 0;
+    let newTailCount = 0;
+    for (let tocIdx = 0; tocIdx < candidateLinks.length; tocIdx++) {
+      if (tocIdx < existingChapters.length) {
+        const ch = existingChapters[tocIdx];
+        const isEmpty = emptySet.has(ch.index) || (typeof ch.wordCount === 'number' && ch.wordCount === 0);
+        if (isEmpty) {
+          newLinks.push(candidateLinks[tocIdx]);
+          emptyCount++;
+          missingMiddleCount++;
+        }
+      } else {
+        newLinks.push(candidateLinks[tocIdx]);
+        newTailCount++;
       }
     }
-    if (lastMatchIdx >= 0) {
-      return {
-        candidateLinks,
-        newLinks: candidateLinks.slice(lastMatchIdx + 1),
-        matchedBy: 'number'
-      };
-    }
-
-    const strictlyGreater = candidateLinks.filter(
-      (l) => l.chapterNumber !== null && l.chapterNumber > lastExistingNum!
-    );
-    if (strictlyGreater.length > 0) {
-      return {
-        candidateLinks,
-        newLinks: strictlyGreater,
-        matchedBy: 'number'
-      };
-    }
-  }
-
-  // 3. Normalized title match against the last few existing chapters
-  for (let i = existingChapters.length - 1; i >= Math.max(0, existingChapters.length - 3); i--) {
-    const normExisting = normalizeTitleForCompare(existingChapters[i].title || '');
-    if (!normExisting || normExisting.length < 4) continue;
-    const matchIdx = candidateLinks.findIndex(
-      (l) => normalizeTitleForCompare(l.title) === normExisting
-    );
-    if (matchIdx >= 0) {
-      return {
-        candidateLinks,
-        newLinks: candidateLinks.slice(matchIdx + 1),
-        matchedBy: 'title'
-      };
-    }
-  }
-
-  // 4. Fallback: compare total chapter counts
-  if (candidateLinks.length > existingChapters.length) {
     return {
       candidateLinks,
-      newLinks: candidateLinks.slice(existingChapters.length),
+      newLinks,
+      missingMiddleCount,
+      newTailCount,
+      emptyCount,
       matchedBy: 'count'
     };
   }
 
-  return { candidateLinks, newLinks: [], matchedBy: 'none' };
+  let highestMatchedTocIdx = -1;
+  for (let i = 0; i < matchedHealthyFlags.length; i++) {
+    if (matchedHealthyFlags[i]) highestMatchedTocIdx = i;
+  }
+
+  const missingLinks: DiscoveredLink[] = [];
+  let missingMiddleCount = 0;
+  let newTailCount = 0;
+  let emptyCount = 0;
+
+  for (let tocIdx = 0; tocIdx < candidateLinks.length; tocIdx++) {
+    if (matchedHealthyFlags[tocIdx]) continue;
+    missingLinks.push(candidateLinks[tocIdx]);
+    if (matchedEmptyFlags[tocIdx]) {
+      emptyCount++;
+    }
+    if (highestMatchedTocIdx >= 0 && tocIdx < highestMatchedTocIdx) {
+      missingMiddleCount++;
+    } else {
+      newTailCount++;
+    }
+  }
+
+  return {
+    candidateLinks,
+    newLinks: missingLinks,
+    missingMiddleCount,
+    newTailCount,
+    emptyCount,
+    matchedBy: 'toc_diff'
+  };
+}
+
+export function detectNewChaptersAfterExisting(
+  inspectData: InspectResult,
+  _book: Book,
+  existingChapters: ChapterMeta[],
+  options?: {
+    emptyChapterIndices?: Set<number>;
+  }
+): MissingChapterDetectionResult {
+  return detectMissingChaptersAgainstToc(inspectData, existingChapters, options);
 }
 
 export async function scrapeChaptersWithPacing(

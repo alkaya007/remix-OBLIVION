@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from '
 import * as FenrirDB from './services/db';
 import {
   cancelDownloadIfBookMatches,
+  clearStaleDownloadJobsForBook,
   dismissBackgroundJobBanner,
   dismissBackgroundJobById,
   dismissInterruptedDownloadJob,
@@ -55,7 +56,7 @@ import {
   subscribeRadarSnapshot
 } from './services/updateRadar';
 import {
-  detectNewChaptersAfterExisting,
+  detectMissingChaptersAgainstToc,
   inspectNovelUrl,
   type DiscoveredLink
 } from './services/webScraper';
@@ -169,6 +170,10 @@ export default function App() {
   const [updateCheckPrompt, setUpdateCheckPrompt] = useState<{
     book: Book;
     newLinks: DiscoveredLink[];
+    tocLinks: DiscoveredLink[];
+    missingMiddleCount: number;
+    newTailCount: number;
+    emptyCount: number;
     usedRelay: boolean;
   } | null>(null);
 
@@ -533,7 +538,10 @@ export default function App() {
         void loadLibrary();
       }
 
-      void FenrirDB.getBook(event.bookId).then((freshBook) => {
+      void Promise.all([
+        FenrirDB.getBook(event.bookId),
+        event.reordered ? FenrirDB.getBookChaptersList(event.bookId) : Promise.resolve(null)
+      ]).then(([freshBook, freshChaptersList]) => {
         if (!freshBook) return;
         setBooks((prev) =>
           prev.some((b) => b.id === event.bookId)
@@ -541,26 +549,45 @@ export default function App() {
             : [freshBook, ...prev]
         );
         setDetailBook((prev) => (prev && prev.id === event.bookId ? freshBook : prev));
+
+        if (event.reordered && freshChaptersList) {
+          setReaderData((prev) => {
+            if (!prev || prev.book.id !== event.bookId) return prev;
+            return {
+              ...prev,
+              book: freshBook,
+              chaptersList: freshChaptersList
+            };
+          });
+        }
       });
 
-      setReaderData((prev) => {
-        if (!prev || prev.book.id !== event.bookId) return prev;
-        const existingIndices = new Set(prev.chaptersList.map((c) => c.index));
-        const newMetas = event.addedMetas.filter((m) => !existingIndices.has(m.index));
-        if (newMetas.length === 0 && prev.book.totalChapters === event.totalChapters) {
-          return prev;
-        }
-        const mergedList = [...prev.chaptersList, ...newMetas].sort((a, b) => a.index - b.index);
-        return {
-          ...prev,
-          book: { ...prev.book, totalChapters: Math.max(prev.book.totalChapters || 0, event.totalChapters) },
-          chaptersList: mergedList
-        };
-      });
+      if (!event.reordered) {
+        setReaderData((prev) => {
+          if (!prev || prev.book.id !== event.bookId) return prev;
+          const existingIndices = new Set(prev.chaptersList.map((c) => c.index));
+          const newMetas = event.addedMetas.filter((m) => !existingIndices.has(m.index));
+          if (newMetas.length === 0 && prev.book.totalChapters === event.totalChapters) {
+            return prev;
+          }
+          const mergedList = [...prev.chaptersList, ...newMetas].sort((a, b) => a.index - b.index);
+          return {
+            ...prev,
+            book: { ...prev.book, totalChapters: Math.max(prev.book.totalChapters || 0, event.totalChapters) },
+            chaptersList: mergedList
+          };
+        });
+      }
     });
 
     const unsubCompletion = subscribeBackgroundCompletion((job) => {
       void loadLibrary();
+      if (job.bookId) {
+        void FenrirDB.getBook(job.bookId).then((freshBook) => {
+          if (!freshBook) return;
+          setDetailBook((prev) => (prev && prev.id === freshBook.id ? freshBook : prev));
+        });
+      }
       if (job.status === 'error') {
         showToast(job.errorMessage || 'İndirme sırasında hata oluştu.', true);
       } else if (job.status === 'paused') {
@@ -580,13 +607,22 @@ export default function App() {
           showToast('İndirme iptal edildi.');
         }
       } else if (job.status === 'completed') {
-        showToast(
-          job.mode === 'append'
-            ? `"${job.bookTitle}" için ${job.savedCount} yeni bölüm kütüphaneye eklendi.`
-            : job.mode === 'retry'
-            ? `"${job.bookTitle}" için ${job.savedCount} eksik bölüm onarıldı.`
-            : `"${job.bookTitle}" (${job.savedCount} bölüm) indirme tamamlandı.`
-        );
+        if (job.failedCount > 0) {
+          showToast(
+            job.savedCount > 0
+              ? `"${job.bookTitle}" için ${job.savedCount} bölüm indirildi; ${job.failedCount} bölüm indirilemedi, tekrar dene.`
+              : `"${job.bookTitle}" için ${job.failedCount} bölüm indirilemedi, tekrar dene.`,
+            true
+          );
+        } else {
+          showToast(
+            job.mode === 'append'
+              ? `"${job.bookTitle}" için ${job.savedCount} eksik/yeni bölüm sırasıyla eklendi.`
+              : job.mode === 'retry'
+              ? `"${job.bookTitle}" için ${job.savedCount} eksik bölüm onarıldı.`
+              : `"${job.bookTitle}" (${job.savedCount} bölüm) indirme tamamlandı.`
+          );
+        }
         if (job.mode === 'new' && job.autoTranslate && job.bookId && job.savedCount > 0) {
           const outcome = startBookTranslation(job.bookId, job.translationStyle, {
             autoDownloadTranslatedEpub: job.autoDownloadTranslatedEpub
@@ -989,11 +1025,14 @@ export default function App() {
     if (!detailBook?.sourceUrl || checkingUpdates) return;
     setCheckingUpdates(true);
     try {
-      const [inspectData, existingChapters] = await Promise.all([
+      await clearStaleDownloadJobsForBook(detailBook.id).catch(() => {});
+      const [inspectData, audit] = await Promise.all([
         inspectNovelUrl(detailBook.sourceUrl),
-        FenrirDB.getBookChaptersList(detailBook.id)
+        FenrirDB.getBookChapterAuditList(detailBook.id)
       ]);
-      const detection = detectNewChaptersAfterExisting(inspectData, detailBook, existingChapters);
+      const detection = detectMissingChaptersAgainstToc(inspectData, audit.chapters, {
+        emptyChapterIndices: audit.emptyIndices
+      });
 
       await FenrirDB.updateBookPartial(detailBook.id, {
         pendingNewCount: detection.newLinks.length,
@@ -1007,18 +1046,22 @@ export default function App() {
       void loadLibrary();
 
       if (detection.newLinks.length === 0) {
-        showToast('Kitap güncel. Kaynakta yeni bölüm bulunamadı.');
+        showToast('Kitap güncel. Kaynakta eksik veya yeni bölüm bulunamadı.');
         return;
       }
 
       setUpdateCheckPrompt({
         book: detailBook,
         newLinks: detection.newLinks,
+        tocLinks: detection.candidateLinks,
+        missingMiddleCount: detection.missingMiddleCount,
+        newTailCount: detection.newTailCount,
+        emptyCount: detection.emptyCount,
         usedRelay: Boolean(inspectData.usedRelay)
       });
     } catch (err) {
       showToast(
-        err instanceof Error ? err.message : 'Yeni bölümler kontrol edilemedi.',
+        err instanceof Error ? err.message : 'Eksik ve yeni bölümler kontrol edilemedi.',
         true
       );
     } finally {
@@ -1028,20 +1071,21 @@ export default function App() {
 
   const handleConfirmDownloadNewChapters = useCallback(() => {
     if (!updateCheckPrompt) return;
-    const { book, newLinks, usedRelay } = updateCheckPrompt;
+    const { book, newLinks, tocLinks, usedRelay } = updateCheckPrompt;
     setUpdateCheckPrompt(null);
 
     showToast(
-      `${newLinks.length} yeni bölüm arka planda indirilmeye başlandı. İndikçe kitabınıza eklenecek.`
+      `${newLinks.length} eksik/yeni bölüm arka planda sırasıyla indirilmeye başlandı.`
     );
 
     void startBackgroundAppendDownload({
       book,
       newLinks,
+      tocLinks,
       initialUsedRelay: usedRelay
     }).catch((err) => {
       showToast(
-        err instanceof Error ? err.message : 'Yeni bölüm indirmesi başlatılamadı.',
+        err instanceof Error ? err.message : 'Bölüm indirmesi başlatılamadı.',
         true
       );
     });
@@ -1061,7 +1105,7 @@ export default function App() {
       showToast('Web kaynak adresi kayıtlı aktif seri bulunamadı.');
     } else if (summary.totalNewChapters > 0) {
       showToast(
-        `${summary.updatedBooksCount} kitap için toplam ${summary.totalNewChapters} yeni bölüm bulundu!`
+        `${summary.updatedBooksCount} kitap için toplam ${summary.totalNewChapters} eksik/yeni bölüm bulundu!`
       );
     } else if (summary.failedCount > 0 && summary.scannedCount === 0) {
       showToast('Kaynak sitelere şu an erişilemedi.', true);
@@ -1079,34 +1123,36 @@ export default function App() {
 
       setCheckingUpdates(true);
       try {
-        const { newLinks, usedRelay } = await resolveNewChaptersForBook(targetBook);
+        await clearStaleDownloadJobsForBook(targetBook.id).catch(() => {});
+        const { newLinks, tocLinks, usedRelay } = await resolveNewChaptersForBook(targetBook);
         if (newLinks.length === 0) {
           await clearBookPendingUpdates(targetBook.id);
           await loadLibrary();
           setDetailBook((prev) =>
             prev && prev.id === targetBook.id ? { ...prev, pendingNewCount: 0 } : prev
           );
-          showToast('Bu seri zaten güncel, eksik bölüm bulunamadı.');
+          showToast('Bu seri zaten güncel, eksik veya yeni bölüm bulunamadı.');
           return;
         }
 
         showToast(
-          `"${targetBook.title}" için ${newLinks.length} yeni bölüm indiriliyor.`
+          `"${targetBook.title}" için ${newLinks.length} eksik/yeni bölüm sırasıyla indiriliyor.`
         );
 
         void startBackgroundAppendDownload({
           book: targetBook,
           newLinks,
+          tocLinks,
           initialUsedRelay: usedRelay
         }).catch((err) => {
           showToast(
-            err instanceof Error ? err.message : 'Yeni bölüm indirmesi başlatılamadı.',
+            err instanceof Error ? err.message : 'Bölüm indirmesi başlatılamadı.',
             true
           );
         });
       } catch (err) {
         showToast(
-          err instanceof Error ? err.message : 'Yeni bölümler indirilemedi.',
+          err instanceof Error ? err.message : 'Eksik/yeni bölümler indirilemedi.',
           true
         );
       } finally {
@@ -1864,21 +1910,49 @@ export default function App() {
         onDismiss={() => setAppendPrompt(null)}
       />
 
-      {/* New Chapters Update Confirmation Modal */}
+      {/* Missing & New Chapters Update Confirmation Modal */}
       <ConfirmModal
         open={Boolean(updateCheckPrompt)}
-        title="Yeni Bölümler Bulundu"
+        title={
+          updateCheckPrompt
+            ? updateCheckPrompt.missingMiddleCount > 0 && updateCheckPrompt.newTailCount > 0
+              ? 'Eksik ve Yeni Bölümler Bulundu'
+              : updateCheckPrompt.missingMiddleCount > 0 || updateCheckPrompt.emptyCount > 0
+              ? 'Eksik Bölümler Bulundu'
+              : 'Yeni Bölümler Bulundu'
+            : 'Bölümler Bulundu'
+        }
         description={
           updateCheckPrompt
-            ? `"${updateCheckPrompt.book.title}" için ${updateCheckPrompt.newLinks.length} yeni bölüm bulundu.\n\nİlk yeni: ${updateCheckPrompt.newLinks[0]?.title || '-'}\nSon yeni: ${updateCheckPrompt.newLinks[updateCheckPrompt.newLinks.length - 1]?.title || '-'}${
-                updateCheckPrompt.book.termDictionary &&
-                updateCheckPrompt.book.termDictionary.length > 0
-                  ? `\n\nKayıtlı ${updateCheckPrompt.book.termDictionary.length} terim kuralı indirilen bölümlere otomatik uygulanacak ve okuma ilerlemeniz korunacaktır.`
-                  : '\n\nOkuma ilerlemeniz sıfırlanmadan kitabın sonuna eklenecektir.'
-              }`
+            ? (() => {
+                const { book, newLinks, missingMiddleCount, newTailCount, emptyCount } =
+                  updateCheckPrompt;
+                const total = newLinks.length;
+                const summaryLine =
+                  missingMiddleCount > 0 && newTailCount > 0
+                    ? `"${book.title}" için ${missingMiddleCount} eksik ve ${newTailCount} yeni bölüm (toplam ${total}) bulundu.`
+                    : missingMiddleCount > 0 || emptyCount > 0
+                    ? `"${book.title}" için ${total} eksik bölüm bulundu.`
+                    : `"${book.title}" için ${total} yeni bölüm bulundu.`;
+                const emptyNote =
+                  emptyCount > 0
+                    ? `\n(${emptyCount} boş/bozuk bölüm içeriği yeniden indirilerek onarılacak.)`
+                    : '';
+                const termNote =
+                  book.termDictionary && book.termDictionary.length > 0
+                    ? `\n\nKayıtlı ${book.termDictionary.length} terim kuralı otomatik uygulanacak; mevcut bölümleriniz, çevirileriniz ve okuma yeriniz korunarak tam sırasıyla eklenecektir.`
+                    : '\n\nMevcut bölümleriniz, çevirileriniz ve okuma yeriniz korunarak tam sırasıyla eklenecektir.';
+                return `${summaryLine}${emptyNote}\n\nİlk bölüm: ${newLinks[0]?.title || '-'}\nSon bölüm: ${newLinks[newLinks.length - 1]?.title || '-'}${termNote}`;
+              })()
             : ''
         }
-        confirmLabel="Yeni Bölümleri İndir ve Ekle"
+        confirmLabel={
+          updateCheckPrompt
+            ? updateCheckPrompt.missingMiddleCount > 0 && updateCheckPrompt.newTailCount === 0
+              ? `+${updateCheckPrompt.newLinks.length} Eksik Bölümü İndir`
+              : `+${updateCheckPrompt.newLinks.length} Eksik/Yeni Bölümü İndir`
+            : 'Bölümleri İndir'
+        }
         onConfirm={() => void handleConfirmDownloadNewChapters()}
         onCancel={() => setUpdateCheckPrompt(null)}
       />

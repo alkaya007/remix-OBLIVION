@@ -74,6 +74,8 @@ export interface ChapterMeta {
   bookId?: string;
   index: number;
   title: string;
+  sourceUrl?: string | null;
+  sourceOrder?: number;
   status?: ChapterTranslationStatus;
   translationStatus?: ChapterTranslationStatus;
   wordCount?: number;
@@ -187,6 +189,7 @@ export type DownloadJobRecordStatus =
 export interface DownloadJobChapterItem {
   index: number;
   bookChapterIndex: number;
+  sourceOrder?: number;
   url: string;
   title: string;
   isGeneratedPlaceholder?: boolean;
@@ -233,6 +236,7 @@ export interface BookMissingDownloadSummary {
     jobId: string;
     itemIndex: number;
     bookChapterIndex: number;
+    sourceOrder?: number;
     url: string;
     title: string;
     isGeneratedPlaceholder?: boolean;

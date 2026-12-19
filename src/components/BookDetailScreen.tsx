@@ -1084,7 +1084,7 @@ export function BookDetailScreen({
                     className="min-h-[46px] w-full px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-[0_0_20px_rgba(168,85,247,0.45)] transition-all"
                   >
                     <Download className="w-4 h-4" aria-hidden="true" />
-                    <span>Yeni Bölümleri İndir (+{book.pendingNewCount} Yeni)</span>
+                    <span>+{book.pendingNewCount} Eksik/Yeni Bölüm İndir</span>
                   </button>
                 )}
 
@@ -1093,17 +1093,17 @@ export function BookDetailScreen({
                     type="button"
                     disabled={checkingUpdates || isThisBookDownloading}
                     onClick={onCheckNewChapters}
-                    className="min-h-[44px] w-full px-4 py-2.5 rounded-xl bg-[#8B5CF6]/15 hover:bg-[#8B5CF6]/25 disabled:opacity-60 border border-[#8B5CF6]/45 text-sm font-semibold text-[#E2E8F0] inline-flex items-center justify-center gap-2 transition-colors"
+                    className="min-h-[44px] w-full px-4 py-2.5 rounded-xl bg-[#8B5CF6]/15 hover:bg-[#8B5CF6]/25 cream:bg-[#7C3AED]/10 cream:hover:bg-[#7C3AED]/18 disabled:opacity-60 border border-[#8B5CF6]/45 cream:border-[#7C3AED]/40 text-sm font-semibold text-[#E2E8F0] cream:text-[#241E1A] inline-flex items-center justify-center gap-2 transition-colors"
                   >
                     {checkingUpdates ? (
                       <>
-                        <Loader2 className="w-4 h-4 animate-spin text-[#A855F7]" aria-hidden="true" />
-                        <span>Yeni Bölümler Kontrol Ediliyor...</span>
+                        <Loader2 className="w-4 h-4 animate-spin text-[#A855F7] cream:text-[#7C3AED]" aria-hidden="true" />
+                        <span>Eksik / Yeni Bölümler Taranıyor...</span>
                       </>
                     ) : (
                       <>
-                        <RefreshCw className="w-4 h-4 text-[#A855F7]" aria-hidden="true" />
-                        <span>Yeni Bölümleri Kontrol Et</span>
+                        <RefreshCw className="w-4 h-4 text-[#A855F7] cream:text-[#7C3AED]" aria-hidden="true" />
+                        <span>Eksik / Yeni Bölümleri Kontrol Et</span>
                       </>
                     )}
                   </button>

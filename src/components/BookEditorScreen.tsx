@@ -10,6 +10,8 @@ import {
   Upload
 } from 'lucide-react';
 import * as FenrirDB from '../services/db';
+import { clearStaleDownloadJobsForBook } from '../services/backgroundScraper';
+import { clearBookPendingUpdates } from '../services/updateRadar';
 import type { Book, BookTermRule } from '../types';
 import {
   applyTermDictionaryToChapters,
@@ -115,6 +117,8 @@ export function BookEditorScreen({
         }))
       );
       if (updated) {
+        await clearStaleDownloadJobsForBook(book.id).catch(() => {});
+        await clearBookPendingUpdates(book.id).catch(() => {});
         setChapters(
           nextChapters.map((ch, idx) => ({
             ...ch,
@@ -123,7 +127,7 @@ export function BookEditorScreen({
           }))
         );
         setHasUnsavedChapterChanges(false);
-        onBookUpdated(updated);
+        onBookUpdated({ ...updated, pendingNewCount: 0 });
         onShowToast(successMessage);
       }
     } catch (err) {

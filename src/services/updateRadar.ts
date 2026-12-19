@@ -1,6 +1,6 @@
 import * as FenrirDB from './db';
 import {
-  detectNewChaptersAfterExisting,
+  detectMissingChaptersAgainstToc,
   inspectNovelUrl,
   type DiscoveredLink
 } from './webScraper';
@@ -139,18 +139,24 @@ function delayMs(ms: number): Promise<void> {
 
 export async function checkSingleBookUpdates(book: Book): Promise<{
   newLinks: DiscoveredLink[];
+  tocLinks: DiscoveredLink[];
+  missingMiddleCount: number;
+  newTailCount: number;
+  emptyCount: number;
   usedRelay: boolean;
 }> {
   if (!book.sourceUrl || !book.sourceUrl.trim()) {
     throw new Error('Bu kitap için kayıtlı web kaynak adresi yok.');
   }
 
-  const [inspectData, existingChapters] = await Promise.all([
+  const [inspectData, audit] = await Promise.all([
     inspectNovelUrl(book.sourceUrl),
-    FenrirDB.getBookChaptersList(book.id)
+    FenrirDB.getBookChapterAuditList(book.id)
   ]);
 
-  const detection = detectNewChaptersAfterExisting(inspectData, book, existingChapters);
+  const detection = detectMissingChaptersAgainstToc(inspectData, audit.chapters, {
+    emptyChapterIndices: audit.emptyIndices
+  });
   const usedRelay = Boolean(inspectData.usedRelay);
 
   if (detection.newLinks.length > 0) {
@@ -170,18 +176,23 @@ export async function checkSingleBookUpdates(book: Book): Promise<{
 
   return {
     newLinks: detection.newLinks,
+    tocLinks: detection.candidateLinks,
+    missingMiddleCount: detection.missingMiddleCount,
+    newTailCount: detection.newTailCount,
+    emptyCount: detection.emptyCount,
     usedRelay
   };
 }
 
 export async function resolveNewChaptersForBook(book: Book): Promise<{
   newLinks: DiscoveredLink[];
+  tocLinks: DiscoveredLink[];
+  missingMiddleCount: number;
+  newTailCount: number;
+  emptyCount: number;
   usedRelay: boolean;
 }> {
-  const cached = getCachedNewChaptersForBook(book.id);
-  if (cached && cached.newLinks.length > 0) {
-    return { newLinks: cached.newLinks, usedRelay: cached.usedRelay };
-  }
+  // Always diff fresh against live IndexedDB state + remote TOC so deleted or skipped chapters are never masked by stale cache
   return checkSingleBookUpdates(book);
 }
 

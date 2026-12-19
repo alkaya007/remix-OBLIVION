@@ -7,8 +7,9 @@ import {
   type EpubInputChapter
 } from './epubBuilder';
 import { DEFAULT_TRANSLATION_STYLE } from './translationStyles';
-import { clearBookPendingUpdates } from './updateRadar';
+import { clearBookPendingUpdates, setCachedNewChaptersForBook } from './updateRadar';
 import {
+  normalizeChapterUrlForCompare,
   readApiJson,
   type DiscoveredLink,
   type InspectResult
@@ -71,6 +72,8 @@ export interface ChapterSavedEvent {
   addedMetas: ChapterMeta[];
   totalChapters: number;
   created: boolean;
+  reordered?: boolean;
+  remappedCurrentChapterIndex?: number;
 }
 
 export interface ScraperInspectorDraft {
@@ -148,6 +151,13 @@ const pendingStopsByBookId = new Map<string, Set<Promise<void>>>();
 const pendingStopsByHost = new Map<string, Set<Promise<void>>>();
 const dismissedBannerIds = new Set<string>();
 const deletedBookIds = new Set<string>();
+const tocOrderHintsByJobId = new Map<
+  string,
+  {
+    tocOrderByUrl: Record<string, number>;
+    tocOrderByNumber: Record<number, number>;
+  }
+>();
 
 let initPromise: Promise<void> | null = null;
 let cachedAllJobsSnapshot: BackgroundDownloadJob[] = [];
@@ -931,6 +941,7 @@ async function executeServerBackedJob(
   const bufferedChapters: Array<{
     item: DownloadJobChapterItem;
     chapterIndex: number;
+    sourceOrder?: number;
     title: string;
     content: string;
     sourceUrl?: string | null;
@@ -952,6 +963,37 @@ async function executeServerBackedJob(
       return;
     }
 
+    if (record.mode === 'append') {
+      // Never write broken placeholders into IndexedDB for missing-chapter scans; keep failed ones cleanly retryable
+      const realOnly = toSave.filter((c) => !c.isPlaceholder);
+      if (realOnly.length === 0) return;
+
+      const tocHints = tocOrderHintsByJobId.get(record.id);
+      const batchRes = await FenrirDB.upsertOrderedMissingChaptersBatch({
+        bookId: record.bookId,
+        chapters: realOnly.map((entry) => ({
+          title: entry.title,
+          content: entry.content,
+          sourceUrl: entry.sourceUrl,
+          sourceOrder: entry.sourceOrder
+        })),
+        tocOrderByUrl: tocHints?.tocOrderByUrl,
+        tocOrderByNumber: tocHints?.tocOrderByNumber
+      });
+
+      if (batchRes && !deletedBookIds.has(record.bookId)) {
+        emitChaptersSaved({
+          bookId: record.bookId,
+          addedMetas: batchRes.addedMetas,
+          totalChapters: batchRes.totalChapters,
+          created: batchRes.created,
+          reordered: batchRes.reordered,
+          remappedCurrentChapterIndex: batchRes.remappedCurrentChapterIndex
+        });
+      }
+      return;
+    }
+
     const effectiveList = hasAnyRealChapterAlready || hasRealInBatch
       ? toSave
       : toSave.filter((c) => !c.isPlaceholder);
@@ -962,6 +1004,7 @@ async function executeServerBackedJob(
       bookId: record.bookId,
       chapters: effectiveList.map((entry) => ({
         chapterIndex: entry.chapterIndex,
+        sourceOrder: entry.sourceOrder,
         title: entry.title,
         content: entry.content,
         sourceUrl: entry.sourceUrl
@@ -1191,6 +1234,7 @@ async function executeServerBackedJob(
             bufferedChapters.push({
               item,
               chapterIndex: item.bookChapterIndex,
+              sourceOrder: item.sourceOrder,
               title: applied.title,
               content: applied.content,
               sourceUrl: upd.sourceUrl || item.url,
@@ -1215,10 +1259,12 @@ async function executeServerBackedJob(
             item.attempts = (item.attempts || 0) + 1;
             item.updatedAt = Date.now();
 
-            if (!snapshot.blockedByCloudflare && upd.contentHtml) {
+            // In missing/append mode, do NOT write broken placeholder HTML so failed chapters remain genuinely missing & retryable
+            if (record.mode !== 'append' && !snapshot.blockedByCloudflare && upd.contentHtml) {
               bufferedChapters.push({
                 item,
                 chapterIndex: item.bookChapterIndex,
+                sourceOrder: item.sourceOrder,
                 title: upd.title || item.title || `Bölüm ${item.bookChapterIndex + 1}`,
                 content: upd.contentHtml,
                 sourceUrl: upd.sourceUrl || item.url,
@@ -1317,9 +1363,17 @@ async function executeServerBackedJob(
 
     const counts = computeCounts(record);
     if (counts.savedCount === 0 && counts.failedCount > 0) {
+      if (record.mode === 'append') {
+        setCachedNewChaptersForBook(record.bookId, null);
+        await FenrirDB.updateBookPartial(record.bookId, {
+          pendingNewCount: counts.failedCount
+        }).catch(() => {});
+      }
       record.status = 'error';
       record.errorMessage =
-        record.errorMessage || 'Seçilen bağlantılardan okunabilir bölüm içeriği çıkarılamadı.';
+        record.mode === 'append'
+          ? `${counts.failedCount} bölüm indirilemedi, tekrar dene.`
+          : record.errorMessage || 'Seçilen bağlantılardan okunabilir bölüm içeriği çıkarılamadı.';
       record.finishedAt = Date.now();
       record.updatedAt = record.finishedAt;
       await persistRecord(record);
@@ -1328,8 +1382,15 @@ async function executeServerBackedJob(
       return;
     }
 
-    if (record.mode === 'append' && counts.savedCount > 0) {
-      await clearBookPendingUpdates(record.bookId).catch(() => {});
+    if (record.mode === 'append') {
+      if (counts.failedCount > 0) {
+        setCachedNewChaptersForBook(record.bookId, null);
+        await FenrirDB.updateBookPartial(record.bookId, {
+          pendingNewCount: counts.failedCount
+        }).catch(() => {});
+      } else if (counts.savedCount > 0) {
+        await clearBookPendingUpdates(record.bookId).catch(() => {});
+      }
     }
 
     if (record.alsoDownloadEpub && !record.epubDownloaded && counts.savedCount > 0) {
@@ -1342,7 +1403,10 @@ async function executeServerBackedJob(
     }
 
     record.status = 'completed';
-    record.errorMessage = null;
+    record.errorMessage =
+      counts.failedCount > 0
+        ? `${counts.failedCount} bölüm indirilemedi, tekrar dene.`
+        : null;
     record.finishedAt = Date.now();
     record.updatedAt = record.finishedAt;
     await persistRecord(record);
@@ -1399,6 +1463,9 @@ async function executeServerBackedJob(
     }
     currentTitleById.delete(record.id);
     serverQueuedById.delete(record.id);
+    if (record.status === 'completed' || record.status === 'stopped' || record.status === 'error') {
+      tocOrderHintsByJobId.delete(record.id);
+    }
     if (restartingJobIds.delete(record.id)) {
       for (const ch of record.chapters) {
         if (ch.status === 'fetching') ch.status = 'pending';
@@ -1424,6 +1491,70 @@ function hasActiveJobForBook(bookId: string): boolean {
     }
   }
   return false;
+}
+
+export async function clearStaleDownloadJobsForBook(bookId: string): Promise<void> {
+  const staleIds: string[] = [];
+  for (const [id, rec] of recordsById.entries()) {
+    if (rec.bookId === bookId && rec.status !== 'running' && rec.status !== 'queued') {
+      staleIds.push(id);
+    }
+  }
+  for (const id of staleIds) {
+    recordsById.delete(id);
+    dismissedBannerIds.delete(id);
+    currentTitleById.delete(id);
+    serverQueuedById.delete(id);
+    pendingReattachIds.delete(id);
+    replaceSameBookForId.delete(id);
+    tocOrderHintsByJobId.delete(id);
+    await FenrirDB.deleteDownloadJob(id).catch(() => {});
+  }
+
+  // Also sweep any non-active persisted jobs in IndexedDB that weren't loaded into memory
+  const dbJobs = await FenrirDB.getDownloadJobsByBookId(bookId).catch(() => []);
+  for (const job of dbJobs) {
+    if (job.status !== 'running' && job.status !== 'queued') {
+      recordsById.delete(job.id);
+      dismissedBannerIds.delete(job.id);
+      tocOrderHintsByJobId.delete(job.id);
+      await FenrirDB.deleteDownloadJob(job.id).catch(() => {});
+    }
+  }
+
+  emitJobChange();
+}
+
+function buildTocOrderHints(tocLinks?: DiscoveredLink[]): {
+  tocOrderByUrl: Record<string, number>;
+  tocOrderByNumber: Record<number, number>;
+} | null {
+  if (!tocLinks || tocLinks.length === 0) return null;
+  const tocOrderByUrl: Record<string, number> = {};
+  const numberCounts = new Map<number, number>();
+  const numberOrder = new Map<number, number>();
+
+  tocLinks.forEach((link, idx) => {
+    const order = typeof link.sourceOrder === 'number' ? link.sourceOrder : idx;
+    const normUrl = normalizeChapterUrlForCompare(link.url);
+    if (normUrl && tocOrderByUrl[normUrl] === undefined) {
+      tocOrderByUrl[normUrl] = order;
+    }
+    if (typeof link.chapterNumber === 'number' && Number.isFinite(link.chapterNumber)) {
+      numberCounts.set(link.chapterNumber, (numberCounts.get(link.chapterNumber) || 0) + 1);
+      numberOrder.set(link.chapterNumber, order);
+    }
+  });
+
+  const tocOrderByNumber: Record<number, number> = {};
+  for (const [num, count] of numberCounts.entries()) {
+    if (count === 1) {
+      const order = numberOrder.get(num);
+      if (order !== undefined) tocOrderByNumber[num] = order;
+    }
+  }
+
+  return { tocOrderByUrl, tocOrderByNumber };
 }
 
 export async function startBackgroundNovelDownload(params: {
@@ -1455,6 +1586,7 @@ export async function startBackgroundNovelDownload(params: {
   const chapters: DownloadJobChapterItem[] = params.targets.map((target, idx) => ({
     index: idx,
     bookChapterIndex: idx,
+    sourceOrder: typeof target.sourceOrder === 'number' ? target.sourceOrder : idx,
     url: target.url,
     title: target.title || `Bölüm ${idx + 1}`,
     isGeneratedPlaceholder: Boolean(target.isGeneratedPlaceholder),
@@ -1498,14 +1630,24 @@ export async function startBackgroundNovelDownload(params: {
 export async function startBackgroundAppendDownload(params: {
   book: Book;
   newLinks: DiscoveredLink[];
+  tocLinks?: DiscoveredLink[];
   initialUsedRelay: boolean;
 }): Promise<void> {
   if (!params.newLinks.length) {
-    throw new Error('Eklenecek yeni bölüm bulunamadı.');
+    throw new Error('Eklenecek eksik veya yeni bölüm bulunamadı.');
   }
   if (hasActiveJobForBook(params.book.id)) {
     throw new Error('Bu kitap için zaten devam eden veya sırada bekleyen bir indirme var.');
   }
+
+  // Clear any stale paused/old jobs for this book so an outdated cursor can never override a fresh TOC scan
+  await clearStaleDownloadJobsForBook(params.book.id);
+
+  const orderedLinks = [...params.newLinks].sort((a, b) => {
+    const ao = typeof a.sourceOrder === 'number' ? a.sourceOrder : Number.MAX_SAFE_INTEGER;
+    const bo = typeof b.sourceOrder === 'number' ? b.sourceOrder : Number.MAX_SAFE_INTEGER;
+    return ao - bo;
+  });
 
   const existingMetas = await FenrirDB.getBookChaptersList(params.book.id).catch(() => []);
   const maxExistingIndex = existingMetas.reduce((max, m) => Math.max(max, m.index), -1);
@@ -1515,10 +1657,17 @@ export async function startBackgroundAppendDownload(params: {
   const jobId = `job_${now}_${Math.random().toString(36).slice(2, 6)}`;
   deletedBookIds.delete(params.book.id);
 
-  const host = normalizeHost(params.newLinks[0]?.url || params.book.sourceUrl);
-  const chapters: DownloadJobChapterItem[] = params.newLinks.map((link, idx) => ({
+  const tocHints = buildTocOrderHints(params.tocLinks);
+  if (tocHints) {
+    tocOrderHintsByJobId.set(jobId, tocHints);
+  }
+
+  const host = normalizeHost(orderedLinks[0]?.url || params.book.sourceUrl);
+  const chapters: DownloadJobChapterItem[] = orderedLinks.map((link, idx) => ({
     index: idx,
-    bookChapterIndex: startBookIndex + idx,
+    bookChapterIndex:
+      typeof link.sourceOrder === 'number' ? link.sourceOrder : startBookIndex + idx,
+    sourceOrder: typeof link.sourceOrder === 'number' ? link.sourceOrder : undefined,
     url: link.url,
     title: link.title || `Bölüm ${startBookIndex + idx + 1}`,
     isGeneratedPlaceholder: Boolean(link.isGeneratedPlaceholder),
@@ -1645,6 +1794,7 @@ export async function retryBookMissingChapters(bookId: string): Promise<number> 
   const chapters: DownloadJobChapterItem[] = summary.retryableChapters.map((item, idx) => ({
     index: idx,
     bookChapterIndex: item.bookChapterIndex,
+    sourceOrder: item.sourceOrder,
     url: item.url,
     title: item.title || `Bölüm ${item.bookChapterIndex + 1}`,
     isGeneratedPlaceholder: item.isGeneratedPlaceholder,
