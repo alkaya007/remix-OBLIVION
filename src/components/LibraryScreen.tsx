@@ -2,6 +2,8 @@ import { useMemo, useRef, useState } from 'react';
 import {
   DatabaseBackup,
   Languages,
+  LayoutGrid,
+  List,
   Loader2,
   Plus,
   Radar,
@@ -23,8 +25,20 @@ import { useBookCoverState } from '../utils/useBookCoverUrl';
 import { BackgroundDownloadBanner } from './BackgroundDownloadBanner';
 import { DesktopTopTabs, type MainTab } from './MainTabBar';
 import { PWAInstallButton } from './PWAInstallButton';
-import { LibraryThemeRatingBadge } from './SealRating';
+import { LibraryThemeRatingBadge, formatRatingScore } from './SealRating';
 import { TranslationBanner } from './TranslationBanner';
+
+type LibraryViewMode = 'grid' | 'list';
+const LIBRARY_VIEW_MODE_KEY = 'oblivion_library_view_mode';
+
+function loadLibraryViewMode(): LibraryViewMode {
+  try {
+    const saved = localStorage.getItem(LIBRARY_VIEW_MODE_KEY);
+    return saved === 'list' ? 'list' : 'grid';
+  } catch {
+    return 'grid';
+  }
+}
 
 function LibraryBookCover({ book }: { book: Book }) {
   const { coverUrl, isLoading, handleImageError } = useBookCoverState(book);
@@ -70,10 +84,19 @@ const SHELF_SECONDARY_TABS: Array<{ id: ReadingShelfStatus; label: string }> = [
   { id: 'completed', label: 'Bitti' }
 ];
 
+const SHELF_LABELS: Record<ReadingShelfStatus, string> = {
+  reading: 'Okunuyor',
+  awaiting_update: 'Askıda',
+  completed: 'Bitti'
+};
+
 const SHELF_BADGE_STYLES: Record<ReadingShelfStatus, string> = {
-  reading: 'bg-[#8B5CF6]/20 border-[#8B5CF6]/45 text-[#C4B5FD]',
-  awaiting_update: 'bg-amber-500/15 border-amber-500/40 text-amber-300',
-  completed: 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+  reading:
+    'bg-[#8B5CF6]/20 border-[#8B5CF6]/45 text-[#C4B5FD] cream:bg-[#7C3AED]/10 cream:border-[#7C3AED]/35 cream:text-[#6D28D9] neon-green:bg-[#00E676]/14 neon-green:border-[#00E676]/40 neon-green:text-[#00E676]',
+  awaiting_update:
+    'bg-amber-500/15 border-amber-500/40 text-amber-300 cream:bg-[#FEF3C7] cream:border-amber-500/45 cream:text-[#92400E]',
+  completed:
+    'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 cream:bg-[#DCFCE7] cream:border-emerald-500/45 cream:text-[#166534]'
 };
 
 interface LibraryScreenProps {
@@ -152,7 +175,17 @@ export function LibraryScreen({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [shelfFilter, setShelfFilter] = useState<ShelfFilter>('all');
+  const [viewMode, setViewMode] = useState<LibraryViewMode>(() => loadLibraryViewMode());
   const dragDepthRef = useRef(0);
+
+  const handleChangeViewMode = (nextMode: LibraryViewMode) => {
+    setViewMode(nextMode);
+    try {
+      localStorage.setItem(LIBRARY_VIEW_MODE_KEY, nextMode);
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
 
   const shelfCounts = useMemo(() => {
     const counts: Record<ShelfFilter, number> = {
@@ -388,14 +421,51 @@ export function LibraryScreen({
               </span>
             </div>
 
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="min-h-[40px] sm:min-h-[42px] px-3.5 sm:px-4 py-2 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] active:scale-[0.98] text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 shadow-[0_0_18px_rgba(139,92,246,0.38)] transition-all whitespace-nowrap shrink-0"
-            >
-              <Plus className="w-4 h-4" aria-hidden="true" />
-              <span>Kitap Ekle</span>
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <div
+                role="group"
+                aria-label="Kütüphane görünüm modu"
+                className="inline-flex items-center p-0.5 rounded-xl bg-[#12101E]/85 cream:bg-[#F3EDE2] neon-green:bg-[#0E1713] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/25 shrink-0"
+              >
+                <button
+                  type="button"
+                  onClick={() => handleChangeViewMode('grid')}
+                  aria-label="Kapak rafı (ızgara) görünümü"
+                  aria-pressed={viewMode === 'grid'}
+                  title="Kapak Rafı (Izgara)"
+                  className={`min-h-[36px] min-w-[36px] sm:min-h-[38px] sm:min-w-[38px] rounded-[10px] inline-flex items-center justify-center transition-all ${
+                    viewMode === 'grid'
+                      ? 'bg-[#8B5CF6]/25 cream:bg-[#7C3AED] neon-green:bg-[#00E676] text-[#F3E8FF] cream:text-white neon-green:text-[#04130B] shadow-xs'
+                      : 'text-[#94A3B8] hover:text-[#E2E8F0] cream:text-[#6B6056] cream:hover:text-[#241E1A] neon-green:text-[#8AA696] neon-green:hover:text-[#E8F3EC]'
+                  }`}
+                >
+                  <LayoutGrid className="w-4 h-4" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleChangeViewMode('list')}
+                  aria-label="Liste görünümü"
+                  aria-pressed={viewMode === 'list'}
+                  title="Liste Görünümü"
+                  className={`min-h-[36px] min-w-[36px] sm:min-h-[38px] sm:min-w-[38px] rounded-[10px] inline-flex items-center justify-center transition-all ${
+                    viewMode === 'list'
+                      ? 'bg-[#8B5CF6]/25 cream:bg-[#7C3AED] neon-green:bg-[#00E676] text-[#F3E8FF] cream:text-white neon-green:text-[#04130B] shadow-xs'
+                      : 'text-[#94A3B8] hover:text-[#E2E8F0] cream:text-[#6B6056] cream:hover:text-[#241E1A] neon-green:text-[#8AA696] neon-green:hover:text-[#E8F3EC]'
+                  }`}
+                >
+                  <List className="w-4 h-4" aria-hidden="true" />
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="min-h-[40px] sm:min-h-[42px] px-3.5 sm:px-4 py-2 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] active:scale-[0.98] text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 shadow-[0_0_18px_rgba(139,92,246,0.38)] transition-all whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-4 h-4" aria-hidden="true" />
+                <span>Kitap Ekle</span>
+              </button>
+            </div>
           </div>
 
           <div className="flex flex-col gap-2.5 w-full max-w-full">
@@ -536,7 +606,7 @@ export function LibraryScreen({
               Kitap kartlarının üzerindeki durum menüsünden kitapları bu rafa taşıyabilirsin.
             </p>
           </div>
-        ) : (
+        ) : viewMode === 'grid' ? (
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3 sm:gap-5 w-full">
             {filteredBooks.map((book) => {
               const shelfStatus: ReadingShelfStatus = book.shelfStatus || 'reading';
@@ -554,6 +624,10 @@ export function LibraryScreen({
                   )
                 )
               );
+              const barPct = Math.min(
+                100,
+                Math.max(readCount > 0 ? Math.round((readCount / totalChapters) * 100) : pct, 0)
+              );
 
               return (
                 <article
@@ -568,9 +642,9 @@ export function LibraryScreen({
                       onSelectBook(book.id);
                     }
                   }}
-                  className="group min-w-0 w-full bg-[#12101E]/80 backdrop-blur-md border border-[#2A2442] hover:border-[#8B5CF6]/70 hover:shadow-[0_0_22px_rgba(139,92,246,0.22)] rounded-2xl overflow-hidden flex flex-col cursor-pointer transition-all active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8B5CF6]"
+                  className="group min-w-0 w-full bg-[#12101E]/80 cream:bg-[#FFFFFF] neon-green:bg-[#0E1713] backdrop-blur-md border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 hover:border-[#8B5CF6]/70 cream:hover:border-[#7C3AED]/55 neon-green:hover:border-[#00E676]/60 hover:shadow-[0_0_22px_rgba(139,92,246,0.22)] cream:hover:shadow-[0_8px_22px_rgba(36,30,26,0.08)] neon-green:hover:shadow-[0_0_22px_rgba(0,230,118,0.16)] rounded-2xl overflow-hidden flex flex-col cursor-pointer transition-all active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8B5CF6] neon-green:focus-visible:ring-[#00E676]"
                 >
-                  <div className="relative w-full aspect-[2/3] bg-[#0D0B16] overflow-hidden">
+                  <div className="relative w-full aspect-[2/3] bg-[#0D0B16] cream:bg-[#EAE0D0] neon-green:bg-[#0A110E] overflow-hidden">
                     <LibraryBookCover book={book} />
 
                     <button
@@ -602,22 +676,35 @@ export function LibraryScreen({
                     )}
 
                     {backgroundJob?.status === 'running' && backgroundJob.bookId === book.id && (
-                      <div className="absolute bottom-1.5 left-1.5 right-1.5 px-2 py-1 rounded-lg bg-[#12101E]/92 border border-[#8B5CF6]/50 text-[10px] font-medium text-[#E2E8F0] tabular-nums truncate shadow-[0_0_12px_rgba(139,92,246,0.35)]">
+                      <div className="absolute bottom-2 left-1.5 right-1.5 px-2 py-1 rounded-lg bg-[#12101E]/92 cream:bg-[#FBF7F0]/95 neon-green:bg-[#0E1713]/95 border border-[#8B5CF6]/50 cream:border-[#7C3AED]/40 neon-green:border-[#00E676]/45 text-[10px] font-medium text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] tabular-nums truncate shadow-[0_0_12px_rgba(139,92,246,0.35)]">
                         İndiriliyor {backgroundJob.done}/{backgroundJob.total}
                       </div>
                     )}
 
                     {translationJob?.status === 'translating' &&
                       translationJob.bookId === book.id && (
-                        <div className="absolute bottom-1.5 left-1.5 right-1.5 px-2 py-0.5 rounded-lg bg-[#12101E]/92 border border-[#8B5CF6]/60 text-[10px] font-semibold text-[#E2E8F0] tabular-nums truncate shadow-[0_0_12px_rgba(139,92,246,0.4)]">
+                        <div className="absolute bottom-2 left-1.5 right-1.5 px-2 py-0.5 rounded-lg bg-[#12101E]/92 cream:bg-[#FBF7F0]/95 neon-green:bg-[#0E1713]/95 border border-[#8B5CF6]/60 cream:border-[#7C3AED]/45 neon-green:border-[#00E676]/50 text-[10px] font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] tabular-nums truncate shadow-[0_0_12px_rgba(139,92,246,0.4)]">
                           Çevriliyor {translationJob.done}/{translationJob.total}
                         </div>
                       )}
+
+                    {/* Cover bottom-edge subtle theme-colored reading progress strip */}
+                    <div
+                      aria-hidden="true"
+                      className="absolute bottom-0 left-0 right-0 h-[3px] bg-black/45 cream:bg-black/20"
+                    >
+                      <div
+                        className="h-full bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] neon-green:from-[#00E676] neon-green:to-[#2DD4BF] transition-all"
+                        style={{ width: `${Math.max(barPct, barPct > 0 ? 4 : 0)}%` }}
+                      />
+                    </div>
                   </div>
 
-                  <div className="p-2.5 sm:p-3 flex flex-col gap-1.5 flex-1 min-w-0 border-t border-[#2A2442]/60">
-                    <h2 className="text-sm font-semibold text-[#E2E8F0] truncate">{book.title}</h2>
-                    <p className="text-xs text-[#94A3B8] truncate">
+                  <div className="p-2.5 sm:p-3 flex flex-col gap-1.5 flex-1 min-w-0 border-t border-[#2A2442]/60 cream:border-[#E2D8C8] neon-green:border-[#00E676]/15">
+                    <h2 className="text-sm font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] truncate">
+                      {book.title}
+                    </h2>
+                    <p className="text-xs text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] truncate">
                       {(book.format || 'txt').toUpperCase()} · {book.author || 'Bilinmeyen Yazar'}
                     </p>
 
@@ -647,7 +734,7 @@ export function LibraryScreen({
                     </div>
 
                     <div className="mt-auto pt-1 space-y-1.5">
-                      <div className="flex items-center justify-between gap-1.5 text-[11px] text-[#94A3B8] tabular-nums min-w-0">
+                      <div className="flex items-center justify-between gap-1.5 text-[11px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] tabular-nums min-w-0">
                         <span className="truncate">
                           Bölüm {currentChapter}/{totalChapters}
                         </span>
@@ -661,17 +748,180 @@ export function LibraryScreen({
                           <span>{readCount > 0 ? `${readCount} okundu` : `%${pct}`}</span>
                         </span>
                       </div>
-                      <div className="w-full h-1.5 rounded-full bg-[#09080E] border border-[#2A2442]/50 overflow-hidden">
+                      <div className="w-full h-1.5 rounded-full bg-[#09080E] cream:bg-[#EAE0D0] neon-green:bg-[#0A110E] border border-[#2A2442]/50 cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 overflow-hidden">
                         <div
-                          className="h-full bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] rounded-full shadow-[0_0_8px_rgba(168,85,247,0.6)] transition-all"
+                          className="h-full bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] rounded-full shadow-[0_0_8px_rgba(168,85,247,0.6)] cream:shadow-none neon-green:shadow-[0_0_8px_rgba(0,230,118,0.45)] transition-all"
                           style={{
-                            width: `${Math.max(
-                              readCount > 0
-                                ? Math.round((readCount / totalChapters) * 100)
-                                : pct,
-                              2
-                            )}%`
+                            width: `${Math.max(barPct, 2)}%`
                           }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="flex flex-col gap-2.5 w-full">
+            {filteredBooks.map((book) => {
+              const shelfStatus: ReadingShelfStatus = book.shelfStatus || 'reading';
+              const totalChapters = Math.max(1, book.totalChapters || 1);
+              const currentChapter = Math.min(totalChapters, (book.currentChapterIndex || 0) + 1);
+              const readCount = book.readChapters?.length ?? 0;
+              const pct = Math.min(
+                100,
+                Math.max(
+                  0,
+                  Math.round(
+                    ((book.currentChapterIndex || 0) + (book.scrollProgress || 0)) /
+                      totalChapters *
+                      100
+                  )
+                )
+              );
+              const effectivePct =
+                readCount > 0 ? Math.min(100, Math.round((readCount / totalChapters) * 100)) : pct;
+              const isDownloadingThis =
+                backgroundJob?.status === 'running' && backgroundJob.bookId === book.id;
+              const isTranslatingThis =
+                translationJob?.status === 'translating' && translationJob.bookId === book.id;
+
+              return (
+                <article
+                  key={book.id}
+                  tabIndex={0}
+                  role="button"
+                  aria-label={`${book.title} kitabını aç`}
+                  onClick={() => onSelectBook(book.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onSelectBook(book.id);
+                    }
+                  }}
+                  className="group w-full min-w-0 p-2.5 sm:p-3 rounded-2xl bg-[#12101E]/82 cream:bg-[#FFFFFF] neon-green:bg-[#0E1713] backdrop-blur-md border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 hover:border-[#8B5CF6]/70 cream:hover:border-[#7C3AED]/50 neon-green:hover:border-[#00E676]/55 hover:shadow-[0_0_20px_rgba(139,92,246,0.18)] cream:hover:shadow-[0_6px_18px_rgba(36,30,26,0.08)] neon-green:hover:shadow-[0_0_20px_rgba(0,230,118,0.14)] flex items-stretch gap-3 sm:gap-4 cursor-pointer transition-all active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8B5CF6] neon-green:focus-visible:ring-[#00E676]"
+                >
+                  {/* Left: Compact Cover Thumbnail */}
+                  <div className="relative w-[62px] sm:w-[72px] aspect-[2/3] rounded-xl overflow-hidden bg-[#0D0B16] cream:bg-[#EAE0D0] neon-green:bg-[#0A110E] border border-[#2A2442]/70 cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 shrink-0 self-center">
+                    <LibraryBookCover book={book} />
+                    <div
+                      aria-hidden="true"
+                      className="absolute bottom-0 left-0 right-0 h-[3px] bg-black/45 cream:bg-black/20"
+                    >
+                      <div
+                        className="h-full bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] neon-green:from-[#00E676] neon-green:to-[#2DD4BF]"
+                        style={{ width: `${Math.max(effectivePct, effectivePct > 0 ? 4 : 0)}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Right: Details, Status, Score & Progress */}
+                  <div className="flex-1 min-w-0 flex flex-col justify-between gap-2 py-0.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <h2 className="text-sm sm:text-[15px] font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] leading-snug line-clamp-1">
+                          {book.title}
+                        </h2>
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] sm:text-xs text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] min-w-0">
+                          <span className="truncate max-w-[160px] sm:max-w-[240px]">
+                            {book.author || 'Bilinmeyen Yazar'}
+                          </span>
+                          <span aria-hidden="true" className="opacity-50">·</span>
+                          <span className="font-medium text-[#CBD5E1] cream:text-[#463C34] neon-green:text-[#B8D2C3]">
+                            {SHELF_LABELS[shelfStatus]}
+                          </span>
+                          {book.rating > 0 && (
+                            <>
+                              <span aria-hidden="true" className="opacity-50">·</span>
+                              <span className="font-semibold tabular-nums text-[var(--rating-accent-text)]">
+                                {formatRatingScore(book.rating)} /10
+                              </span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+
+                      <div
+                        className="flex items-center gap-1.5 shrink-0"
+                        onClick={(e) => e.stopPropagation()}
+                        onKeyDown={(e) => e.stopPropagation()}
+                      >
+                        {(book.pendingNewCount || 0) > 0 && (
+                          <button
+                            type="button"
+                            title={`${book.pendingNewCount} yeni bölümü indir`}
+                            aria-label={`${book.title} için ${book.pendingNewCount} yeni bölümü indir`}
+                            onClick={() => onDownloadBookUpdates(book)}
+                            className="min-h-[30px] px-2.5 py-1 rounded-lg bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] border border-[#DDD6FE]/50 text-white text-[11px] font-bold tabular-nums shadow-[0_0_12px_rgba(168,85,247,0.55)] cream:shadow-xs transition-all active:scale-95 whitespace-nowrap"
+                          >
+                            +{book.pendingNewCount} Yeni
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          title="Kitabı sil"
+                          aria-label={`${book.title} kitabını sil`}
+                          onClick={() => onDeleteBook(book)}
+                          className="w-8 h-8 rounded-lg bg-[#09080E]/60 hover:bg-red-600/85 cream:bg-[#F3EDE2] cream:hover:bg-red-600 neon-green:bg-[#0A110E] neon-green:hover:bg-red-600/85 border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 hover:border-red-400/50 text-red-400 cream:text-red-700 hover:text-white cream:hover:text-white flex items-center justify-center transition-colors shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {(isDownloadingThis || isTranslatingThis) && (
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] font-medium tabular-nums text-[#C4B5FD] cream:text-[#6D28D9] neon-green:text-[#00E676]">
+                        {isDownloadingThis && backgroundJob && (
+                          <span>İndiriliyor {backgroundJob.done}/{backgroundJob.total}</span>
+                        )}
+                        {isTranslatingThis && translationJob && (
+                          <span>Çevriliyor {translationJob.done}/{translationJob.total}</span>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Bottom Row: Shelf Select + Chapter/Percent + Progress Bar */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] tabular-nums">
+                        <div
+                          className="flex items-center gap-2 min-w-0"
+                          onClick={(e) => e.stopPropagation()}
+                          onKeyDown={(e) => e.stopPropagation()}
+                        >
+                          <select
+                            value={shelfStatus}
+                            aria-label={`${book.title} raf durumu`}
+                            onChange={(e) =>
+                              onChangeShelfStatus(book.id, e.target.value as ReadingShelfStatus)
+                            }
+                            className={`min-h-[26px] px-2 py-0.5 rounded-lg border text-[11px] font-medium outline-none cursor-pointer transition-colors ${SHELF_BADGE_STYLES[shelfStatus]}`}
+                          >
+                            <option value="reading" className="bg-[#12101E] cream:bg-[#FFFFFF] text-[#E2E8F0] cream:text-[#241E1A]">
+                              Okunuyor
+                            </option>
+                            <option value="awaiting_update" className="bg-[#12101E] cream:bg-[#FFFFFF] text-[#E2E8F0] cream:text-[#241E1A]">
+                              Askıda
+                            </option>
+                            <option value="completed" className="bg-[#12101E] cream:bg-[#FFFFFF] text-[#E2E8F0] cream:text-[#241E1A]">
+                              Bitti
+                            </option>
+                          </select>
+                          <span className="truncate">
+                            Bölüm {currentChapter}/{totalChapters}
+                          </span>
+                        </div>
+
+                        <span className="font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] shrink-0">
+                          %{effectivePct}
+                        </span>
+                      </div>
+
+                      <div className="w-full h-1.5 rounded-full bg-[#09080E] cream:bg-[#EAE0D0] neon-green:bg-[#0A110E] border border-[#2A2442]/50 cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 overflow-hidden">
+                        <div
+                          className="h-full bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] rounded-full shadow-[0_0_8px_rgba(168,85,247,0.55)] cream:shadow-none neon-green:shadow-[0_0_8px_rgba(0,230,118,0.45)] transition-all"
+                          style={{ width: `${Math.max(effectivePct, 2)}%` }}
                         />
                       </div>
                     </div>

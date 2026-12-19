@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
+  ArrowRight,
   Bookmark,
+  BookOpen,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -2958,6 +2960,154 @@ export function ReaderScreen({
             __html: renderedChapterHtml
           }}
         />
+
+        {/* Bölüm Sonu "Sıradaki Bölüm" / Kitap Sonu Kartı */}
+        {chaptersList.length > 0 && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="mt-10 sm:mt-12 pt-6 border-t border-[#2A2442]/60 cream:border-[#E2D8C8] neon-green:border-[#00E676]/20"
+          >
+            {currentChapterIndex < chaptersList.length - 1 ? (
+              <button
+                type="button"
+                onClick={() => void handleNextChapter()}
+                aria-label={`Sıradaki bölüme geç: ${
+                  chaptersList[currentChapterIndex + 1]?.title ||
+                  `Bölüm ${currentChapterIndex + 2}`
+                }`}
+                className={`group w-full min-h-[92px] text-left rounded-2xl border p-5 sm:p-6 flex items-center justify-between gap-4 transition-all active:scale-[0.985] cursor-pointer ${
+                  isOled
+                    ? 'bg-[#0B0A12] hover:bg-[#131120] border-[#2A2442] hover:border-[#8B5CF6]/70 shadow-[0_8px_28px_rgba(0,0,0,0.65)]'
+                    : isCream
+                    ? 'bg-[#F5F0FF] hover:bg-[#EDE4FF] border-[#7C3AED]/28 hover:border-[#7C3AED]/55 shadow-[0_8px_24px_rgba(124,58,237,0.08)]'
+                    : isNeonGreen
+                    ? 'bg-[#0E1713] hover:bg-[#13201A] border-[#00E676]/32 hover:border-[#00E676]/70 shadow-[0_8px_28px_rgba(0,0,0,0.55),0_0_22px_rgba(0,230,118,0.1)]'
+                    : 'bg-[#12101E]/92 hover:bg-[#1A172B] border-[#8B5CF6]/40 hover:border-[#A855F7]/75 shadow-[0_8px_28px_rgba(0,0,0,0.45),0_0_22px_rgba(139,92,246,0.16)]'
+                }`}
+              >
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div
+                    className={`text-[11px] font-bold tracking-[0.08em] uppercase tabular-nums ${
+                      isCream
+                        ? 'text-[#6D28D9]'
+                        : isNeonGreen
+                        ? 'text-[#00E676]'
+                        : 'text-[#C4B5FD]'
+                    }`}
+                  >
+                    Sıradaki Bölüm · Bölüm {currentChapterIndex + 2}
+                  </div>
+                  <div
+                    className={`font-brand-gothic text-base sm:text-lg font-bold leading-snug line-clamp-2 ${
+                      isCream
+                        ? 'text-[#1A1512]'
+                        : isNeonGreen
+                        ? 'text-[#E8F3EC]'
+                        : 'text-[#F1F5F9]'
+                    }`}
+                  >
+                    {chaptersList[currentChapterIndex + 1]?.title ||
+                      `Bölüm ${currentChapterIndex + 2}`}
+                  </div>
+                </div>
+
+                <span
+                  aria-hidden="true"
+                  className={`w-11 h-11 rounded-full shrink-0 inline-flex items-center justify-center border transition-transform duration-200 group-hover:translate-x-0.5 ${
+                    isCream
+                      ? 'bg-[#7C3AED] border-[#6D28D9] text-white shadow-[0_4px_14px_rgba(124,58,237,0.28)]'
+                      : isNeonGreen
+                      ? 'bg-[#00E676] border-[#2DD4BF]/60 text-[#04130B] shadow-[0_0_16px_rgba(0,230,118,0.38)]'
+                      : 'bg-gradient-to-br from-[#8B5CF6] to-[#A855F7] border-[#C4B5FD]/40 text-white shadow-[0_0_16px_rgba(139,92,246,0.45)]'
+                  }`}
+                >
+                  <ArrowRight className="w-5 h-5" />
+                </span>
+              </button>
+            ) : (
+              <div
+                className={`w-full rounded-2xl border p-5 sm:p-6 space-y-4 ${
+                  isOled
+                    ? 'bg-[#0B0A12] border-[#2A2442]'
+                    : isCream
+                    ? 'bg-[#F3EDE2] border-[#E2D8C8] shadow-[0_6px_20px_rgba(36,30,26,0.06)]'
+                    : isNeonGreen
+                    ? 'bg-[#0E1713] border-[#00E676]/28 shadow-[0_8px_24px_rgba(0,0,0,0.45)]'
+                    : 'bg-[#12101E]/90 border-[#2A2442] shadow-[0_8px_24px_rgba(0,0,0,0.38)]'
+                }`}
+              >
+                <div className="space-y-1">
+                  <div
+                    className={`text-[11px] font-bold tracking-[0.08em] uppercase tabular-nums ${
+                      isCream
+                        ? 'text-[#6D28D9]'
+                        : isNeonGreen
+                        ? 'text-[#00E676]'
+                        : 'text-[#C4B5FD]'
+                    }`}
+                  >
+                    Kitabın Son Bölümü · {chaptersList.length}/{chaptersList.length}
+                  </div>
+                  <h2
+                    className={`font-brand-gothic text-base sm:text-lg font-bold leading-snug ${
+                      isCream
+                        ? 'text-[#1A1512]'
+                        : isNeonGreen
+                        ? 'text-[#E8F3EC]'
+                        : 'text-[#F1F5F9]'
+                    }`}
+                  >
+                    Mevcut son bölümü tamamladınız
+                  </h2>
+                  <p
+                    className={`text-xs leading-relaxed ${
+                      isCream
+                        ? 'text-[#6B6056]'
+                        : isNeonGreen
+                        ? 'text-[#8AA696]'
+                        : 'text-[#94A3B8]'
+                    }`}
+                  >
+                    {book.title} için yeni bölümleri kontrol etmek veya kitap detaylarına dönmek için
+                    aşağıdan devam edebilirsiniz.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => triggerSlideToBookDetail(false)}
+                    className={`min-h-[42px] px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold inline-flex items-center gap-2 transition-all active:scale-[0.98] whitespace-nowrap ${
+                      isNeonGreen
+                        ? 'bg-gradient-to-r from-[#00E676] to-[#2DD4BF] text-[#04130B] shadow-[0_0_16px_rgba(0,230,118,0.35)]'
+                        : 'bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] text-white shadow-[0_0_16px_rgba(139,92,246,0.32)]'
+                    }`}
+                  >
+                    <BookOpen className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>Kitap Detaylarına Dön</span>
+                  </button>
+
+                  {book.sourceUrl && (
+                    <button
+                      type="button"
+                      onClick={() => triggerSlideToBookDetail(false)}
+                      className={`min-h-[42px] px-4 py-2 rounded-xl border text-xs sm:text-sm font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap ${
+                        isCream
+                          ? 'bg-[#FFFFFF] hover:bg-[#EAE0D0] border-[#D8CCB8] text-[#241E1A]'
+                          : isNeonGreen
+                          ? 'bg-[#0A110E] hover:bg-[#13201A] border-[#00E676]/30 text-[#E8F3EC]'
+                          : 'bg-[#09080E]/85 hover:bg-[#1A172B] border-[#2A2442] text-[#E2E8F0]'
+                      }`}
+                    >
+                      <RefreshCw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>Yeni Bölümleri Kontrol Et</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </main>
       </div>
 

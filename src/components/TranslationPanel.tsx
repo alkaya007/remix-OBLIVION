@@ -267,22 +267,24 @@ export function TranslationPanel({
         <div
           className={`rounded-lg px-3 py-2.5 border text-xs space-y-1.5 ${
             isThisTranslating && (translationJob?.cooldownRemainingSec || 0) > 0
-              ? 'bg-amber-500/10 border-amber-500/35 text-amber-100'
+              ? 'bg-amber-500/12 cream:bg-[#FEF3C7] border-amber-500/35 cream:border-amber-500/45 text-[#FDE68A] cream:text-[#78350F]'
               : isThisTranslating
-              ? 'bg-[#0D0B16]/95 border-[#8B5CF6]/40 text-[#E2E8F0]'
+              ? 'bg-[#0D0B16]/95 cream:bg-[#F5F0FF] neon-green:bg-[#0A1410] border-[#8B5CF6]/40 cream:border-[#7C3AED]/35 neon-green:border-[#00E676]/35 text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]'
               : pauseErrorMsg
-              ? 'bg-red-500/10 border-red-500/35 text-red-100'
-              : 'bg-amber-500/10 border-amber-500/35 text-amber-100'
+              ? 'bg-red-500/12 cream:bg-[#FEE2E2] border-red-500/35 cream:border-red-400/55 text-[#FCA5A5] cream:text-[#991B1B]'
+              : 'bg-amber-500/12 cream:bg-[#FEF3C7] border-amber-500/35 cream:border-amber-500/45 text-[#FDE68A] cream:text-[#78350F]'
           }`}
         >
           <div className="flex items-start justify-between gap-2">
             <div className="flex items-center gap-1.5 min-w-0 font-medium">
               {isThisTranslating && (translationJob?.cooldownRemainingSec || 0) > 0 ? (
-                <Clock className="w-3.5 h-3.5 text-amber-300 shrink-0" aria-hidden="true" />
+                <Clock className="w-3.5 h-3.5 text-amber-300 cream:text-[#B45309] shrink-0" aria-hidden="true" />
               ) : isThisTranslating ? (
-                <Loader2 className="w-3.5 h-3.5 text-[#A855F7] animate-spin shrink-0" aria-hidden="true" />
+                <Loader2 className="w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] animate-spin shrink-0" aria-hidden="true" />
+              ) : pauseErrorMsg ? (
+                <AlertTriangle className="w-3.5 h-3.5 text-red-400 cream:text-[#B91C1C] shrink-0" aria-hidden="true" />
               ) : (
-                <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0" aria-hidden="true" />
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-300 cream:text-[#B45309] shrink-0" aria-hidden="true" />
               )}
               <span className="truncate">
                 {isThisTranslating
@@ -294,16 +296,18 @@ export function TranslationPanel({
             </div>
 
             {isThisTranslating && (translationJob?.sessionTotal || 0) > 0 && (
-              <span className="text-[11px] text-[#C4B5FD] tabular-nums shrink-0">
+              <span className="text-[11px] font-semibold text-[#C4B5FD] cream:text-[#6D28D9] neon-green:text-[#00E676] tabular-nums shrink-0">
                 Oturum: {translationJob?.sessionDone}/{translationJob?.sessionTotal}
               </span>
             )}
           </div>
 
           {isThisTranslating && (translationJob?.usedModel || translationJob?.activeKeyLabel) && (
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[#94A3B8]">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[#94A3B8] cream:text-[#5C5147] neon-green:text-[#8AA696]">
               {translationJob?.usedModel && (
-                <span className="font-mono text-[#C4B5FD]">{translationJob.usedModel}</span>
+                <span className="font-mono font-medium text-[#C4B5FD] cream:text-[#6D28D9] neon-green:text-[#2DD4BF]">
+                  {translationJob.usedModel}
+                </span>
               )}
               {translationJob?.usedModel && translationJob?.activeKeyLabel && <span>·</span>}
               {translationJob?.activeKeyLabel && <span>{translationJob.activeKeyLabel}</span>}
@@ -311,7 +315,7 @@ export function TranslationPanel({
           )}
 
           {!isThisTranslating && (pauseErrorCode || pauseErrorDetail) && (
-            <div className="text-[11px] text-red-200/80 font-mono break-words leading-snug">
+            <div className="text-[11px] text-red-200/85 cream:text-[#991B1B] font-mono break-words leading-snug">
               {pauseErrorCode ? `[${pauseErrorCode}] ` : ''}
               {pauseErrorDetail || ''}
             </div>
@@ -321,8 +325,8 @@ export function TranslationPanel({
 
       {/* Faulty chapters banner from DB */}
       {translationProgress.faulty > 0 && !scanResult && (
-        <div className="rounded-lg bg-amber-500/12 border border-amber-500/35 px-2.5 py-2 text-[11px] text-amber-200 flex items-center gap-1.5 leading-snug">
-          <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" aria-hidden="true" />
+        <div className="rounded-lg bg-amber-500/12 cream:bg-[#FEF3C7] border border-amber-500/35 cream:border-amber-500/45 px-2.5 py-2 text-[11px] text-[#FDE68A] cream:text-[#78350F] flex items-center gap-1.5 leading-snug">
+          <AlertTriangle className="w-3.5 h-3.5 text-amber-400 cream:text-[#B45309] shrink-0" aria-hidden="true" />
           <span>
             {translationProgress.faulty} bölüm eksik veya hatalı olarak işaretli — onarıma hazır.
           </span>
@@ -458,19 +462,19 @@ export function TranslationPanel({
           <button
             type="button"
             onClick={onStopTranslation}
-            className="min-h-[42px] flex-1 px-4 py-2 rounded-xl bg-red-500/18 hover:bg-red-500/28 border border-red-500/50 text-xs sm:text-sm font-semibold text-red-200 inline-flex items-center justify-center gap-2 transition-colors"
+            className="min-h-[42px] flex-1 px-4 py-2 rounded-xl bg-red-500/18 hover:bg-red-500/28 cream:bg-[#FEE2E2] cream:hover:bg-[#FECACA] border border-red-500/50 cream:border-red-400/55 text-xs sm:text-sm font-semibold text-red-200 cream:text-[#991B1B] inline-flex items-center justify-center gap-2 transition-colors"
           >
             <Square className="w-3.5 h-3.5 fill-current" />
             <span>Durdur</span>
           </button>
         ) : isThisQueued ? (
-          <div className="min-h-[42px] flex-1 px-4 py-2 rounded-xl bg-[#8B5CF6]/15 border border-[#8B5CF6]/35 text-xs font-medium text-[#C4B5FD] inline-flex items-center justify-center gap-2">
+          <div className="min-h-[42px] flex-1 px-4 py-2 rounded-xl bg-[#8B5CF6]/15 cream:bg-[#F5F0FF] neon-green:bg-[#00E676]/14 border border-[#8B5CF6]/35 cream:border-[#7C3AED]/35 neon-green:border-[#00E676]/35 text-xs font-medium text-[#C4B5FD] cream:text-[#6D28D9] neon-green:text-[#00E676] inline-flex items-center justify-center gap-2">
             <Loader2 className="w-4 h-4 animate-spin" />
             <span>Çeviri Sırasında Bekliyor...</span>
           </div>
         ) : isComplete ? (
           <div className="w-full space-y-2">
-            <div className="min-h-[38px] w-full px-3 py-1.5 rounded-xl bg-emerald-500/12 border border-emerald-500/35 text-xs font-semibold text-emerald-300 text-center flex items-center justify-center gap-1.5">
+            <div className="min-h-[38px] w-full px-3 py-1.5 rounded-xl bg-emerald-500/12 cream:bg-[#DCFCE7] border border-emerald-500/35 cream:border-emerald-500/45 text-xs font-semibold text-emerald-300 cream:text-[#166534] text-center flex items-center justify-center gap-1.5">
               <CheckCircle2 className="w-4 h-4 shrink-0" />
               <span>Tüm bölümler Türkçeye çevrildi</span>
             </div>
@@ -478,7 +482,7 @@ export function TranslationPanel({
               type="button"
               disabled={exportingTurkishEpub}
               onClick={() => void handleDownloadVerifiedTurkishEpub()}
-              className="min-h-[40px] w-full px-4 py-2 rounded-xl bg-emerald-600/25 hover:bg-emerald-600/35 disabled:opacity-55 border border-emerald-500/50 text-xs sm:text-sm font-semibold text-emerald-200 inline-flex items-center justify-center gap-2 transition-colors"
+              className="min-h-[40px] w-full px-4 py-2 rounded-xl bg-emerald-600/25 hover:bg-emerald-600/35 cream:bg-[#DCFCE7] cream:hover:bg-[#BBF7D0] disabled:opacity-55 border border-emerald-500/50 cream:border-emerald-500/50 text-xs sm:text-sm font-semibold text-emerald-200 cream:text-[#166534] inline-flex items-center justify-center gap-2 transition-colors"
             >
               {exportingTurkishEpub ? (
                 <>

@@ -377,52 +377,52 @@ export function TtsPlayerSheet({
       <>
         {wakeCheckOverlay}
         <div
-          className={`fixed left-0 right-0 ${bottomOffsetClass} z-35 px-3 sm:px-4 pointer-events-none transition-transform duration-250 ${
+          className={`fixed left-0 right-0 ${bottomOffsetClass} z-35 px-3.5 sm:px-5 pb-1.5 pointer-events-none transition-transform duration-250 ${
             hideForReaderBars ? 'translate-y-[220%]' : 'translate-y-0'
           }`}
         >
-          <div className="pointer-events-auto w-full max-w-[720px] mx-auto space-y-2">
+          <div className="pointer-events-auto w-full max-w-[700px] mx-auto space-y-2">
 
           <div
-            className={`w-full rounded-2xl border overflow-hidden backdrop-blur-xl transition-all ${
+            className={`w-full rounded-2xl border overflow-hidden backdrop-blur-xl backdrop-saturate-150 transition-all ${
               isOled
-                ? 'bg-[#09080E]/96 border-[#2A2442]'
-                : 'bg-[#12101E]/95 border-[#8B5CF6]/40 shadow-[0_8px_28px_rgba(0,0,0,0.6),0_0_20px_rgba(139,92,246,0.22)]'
-            } cream:bg-[#FBF7F0]/96 cream:border-[#E2D8C8] cream:shadow-[0_10px_28px_rgba(36,30,26,0.14)] neon-green:bg-[#0E1713]/96 neon-green:border-[#00E676]/35 neon-green:shadow-[0_10px_28px_rgba(0,0,0,0.68),0_0_18px_rgba(0,230,118,0.12)]`}
+                ? 'bg-[#08080C]/86 border-white/14 shadow-[0_12px_32px_rgba(0,0,0,0.85),inset_0_1px_0_rgba(255,255,255,0.08)]'
+                : 'bg-[#140E22]/82 border-[#8B5CF6]/35 shadow-[0_12px_34px_rgba(0,0,0,0.58),0_0_22px_rgba(139,92,246,0.18),inset_0_1px_0_rgba(196,181,253,0.14)]'
+            } cream:bg-[#FBF7F0]/86 cream:border-[#DDD0BC]/95 cream:shadow-[0_12px_32px_rgba(36,30,26,0.14),inset_0_1px_0_rgba(255,255,255,0.8)] neon-green:bg-[#0A1410]/84 neon-green:border-[#00E676]/28 neon-green:shadow-[0_12px_34px_rgba(0,0,0,0.72),0_0_22px_rgba(0,230,118,0.14),inset_0_1px_0_rgba(0,230,118,0.16)]`}
             role="region"
             aria-label="Sesli Okuma Mini Oynatıcı"
           >
             {/* Top thin progress bar */}
-            <div className="w-full h-[2.5px] bg-[#1E1933] cream:bg-[#E2D8C8] neon-green:bg-[#13201A]">
+            <div className="w-full h-[2.5px] bg-white/10 cream:bg-[#DFD4C2]/80 neon-green:bg-[#00E676]/14">
               <div
                 className="h-full bg-gradient-to-r from-[#7C3AED] to-[#A855F7] neon-green:from-[#00E676] neon-green:to-[#2DD4BF] transition-all duration-200"
                 style={{ width: `${progressPct}%` }}
               />
             </div>
 
-            <div className="px-2.5 py-1.5 flex items-center gap-1.5 sm:gap-2">
+            <div className="px-2.5 sm:px-3 py-2 flex items-center gap-1.5 sm:gap-2">
               <button
                 type="button"
                 onClick={onExpand}
                 aria-label="Ses oynatıcıyı büyüt"
-                className="flex-1 min-w-0 min-h-[40px] flex items-center gap-2.5 text-left rounded-xl px-1.5 hover:bg-[#1A172B]/60 cream:hover:bg-[#F3EDE2] neon-green:hover:bg-[#13201A] transition-colors"
+                className="flex-1 min-w-0 min-h-[40px] flex items-center gap-2.5 text-left rounded-xl px-1.5 hover:bg-white/8 cream:hover:bg-[#241E1A]/6 neon-green:hover:bg-[#00E676]/10 transition-colors"
               >
                 <div
                   className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 border ${
                     ttsStatus === 'playing'
-                      ? 'bg-[#8B5CF6]/25 border-[#A855F7]/70 text-[#DDD6FE] shadow-[0_0_12px_rgba(139,92,246,0.45)] cream:bg-[#7C3AED]/14 cream:border-[#7C3AED]/50 cream:text-[#6D28D9] cream:shadow-none neon-green:bg-[#00E676]/18 neon-green:border-[#00E676]/60 neon-green:text-[#00E676] neon-green:shadow-[0_0_12px_rgba(0,230,118,0.3)]'
-                      : 'bg-[#1A172B] border-[#2A2442] text-[#A855F7] cream:bg-[#F3EDE2] cream:border-[#E2D8C8] cream:text-[#7C3AED] neon-green:bg-[#13201A] neon-green:border-[#00E676]/25 neon-green:text-[#00E676]'
+                      ? 'bg-[#8B5CF6]/25 border-[#A855F7]/70 text-[#DDD6FE] shadow-[0_0_12px_rgba(139,92,246,0.45)] cream:bg-[#7C3AED]/14 cream:border-[#7C3AED]/45 cream:text-[#6D28D9] cream:shadow-none neon-green:bg-[#00E676]/18 neon-green:border-[#00E676]/60 neon-green:text-[#00E676] neon-green:shadow-[0_0_12px_rgba(0,230,118,0.3)]'
+                      : 'bg-white/8 border-white/14 text-[#C4B5FD] cream:bg-[#F3EDE2]/90 cream:border-[#DDD0BC] cream:text-[#7C3AED] neon-green:bg-[#00E676]/10 neon-green:border-[#00E676]/28 neon-green:text-[#00E676]'
                   }`}
                 >
                   <Headphones className="w-4 h-4" aria-hidden="true" />
                 </div>
 
                 <div className="flex-1 min-w-0">
-                  <div className="text-xs font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] truncate">
+                  <div className="text-xs font-semibold text-[#F1F5F9] cream:text-[#241E1A] neon-green:text-[#E8F3EC] truncate">
                     {chapterTitle || bookTitle}
                   </div>
-                  <div className="text-[11px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] tabular-nums flex items-center gap-1.5 truncate">
-                    <span className="truncate max-w-[110px] sm:max-w-[160px] text-[#CBD5E1] cream:text-[#4A3F35] neon-green:text-[#B5CFC0]">
+                  <div className="text-[11px] text-[#94A3B8] cream:text-[#5C5147] neon-green:text-[#8AA696] tabular-nums flex items-center gap-1.5 truncate">
+                    <span className="truncate max-w-[110px] sm:max-w-[160px] text-[#CBD5E1] cream:text-[#3E352D] neon-green:text-[#B8D2C3]">
                       {bookTitle}
                     </span>
                     <span aria-hidden="true">·</span>
@@ -434,7 +434,7 @@ export function TtsPlayerSheet({
                     {sleepTimerMode !== 'off' && (
                       <>
                         <span aria-hidden="true">·</span>
-                        <span className="text-[#C4B5FD] cream:text-[#7C3AED] neon-green:text-[#2DD4BF] shrink-0">
+                        <span className="text-[#C4B5FD] cream:text-[#6D28D9] neon-green:text-[#2DD4BF] shrink-0">
                           {sleepTimerMode === 'chapter' ? 'Bölüm sonu' : formatMmSs(sleepRemainingSec)}
                         </span>
                       </>
@@ -449,7 +449,7 @@ export function TtsPlayerSheet({
                   onClick={() => onSeekByWords(-12)}
                   aria-label="Geri sar (~12 kelime)"
                   title="Geri Sar (~12 kelime / 1 cümlecik)"
-                  className="w-8 h-8 rounded-full bg-[#1A172B] hover:bg-[#24203B] cream:bg-[#F3EDE2] cream:hover:bg-[#EAE0D0] neon-green:bg-[#13201A] neon-green:hover:bg-[#1A2B23] border border-[#2A2442] cream:border-[#D8CCB8] neon-green:border-[#00E676]/25 text-[#CBD5E1] cream:text-[#241E1A] neon-green:text-[#E8F3EC] flex items-center justify-center transition-colors"
+                  className="w-8 h-8 rounded-full bg-white/8 hover:bg-white/14 cream:bg-[#241E1A]/6 cream:hover:bg-[#241E1A]/12 neon-green:bg-[#00E676]/10 neon-green:hover:bg-[#00E676]/20 border border-white/12 cream:border-[#D8CCB8] neon-green:border-[#00E676]/28 text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] flex items-center justify-center transition-colors"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
                 </button>
@@ -458,7 +458,7 @@ export function TtsPlayerSheet({
                   type="button"
                   onClick={onTogglePlay}
                   aria-label={ttsStatus === 'playing' ? 'Duraklat' : 'Oynat'}
-                  className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-gradient-to-br from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] neon-green:from-[#00E676] neon-green:to-[#2DD4BF] neon-green:hover:from-[#2DD4BF] neon-green:hover:to-[#00E676] text-white neon-green:text-[#04130B] flex items-center justify-center shadow-[0_0_14px_rgba(139,92,246,0.45)] cream:shadow-[0_4px_14px_rgba(124,58,237,0.3)] neon-green:shadow-[0_0_14px_rgba(0,230,118,0.45)] active:scale-95 transition-all"
+                  className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-gradient-to-br from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] neon-green:from-[#00E676] neon-green:to-[#2DD4BF] neon-green:hover:from-[#2DD4BF] neon-green:hover:to-[#00E676] text-white neon-green:text-[#04130B] flex items-center justify-center shadow-[0_0_16px_rgba(139,92,246,0.48)] cream:shadow-[0_4px_14px_rgba(124,58,237,0.32)] neon-green:shadow-[0_0_16px_rgba(0,230,118,0.48)] active:scale-95 transition-all"
                 >
                   {ttsStatus === 'playing' ? (
                     <Pause className="w-4 h-4 fill-current" />
@@ -472,7 +472,7 @@ export function TtsPlayerSheet({
                   onClick={() => onSeekByWords(12)}
                   aria-label="İleri sar (~12 kelime)"
                   title="İleri Sar (~12 kelime / 1 cümlecik)"
-                  className="w-8 h-8 rounded-full bg-[#1A172B] hover:bg-[#24203B] cream:bg-[#F3EDE2] cream:hover:bg-[#EAE0D0] neon-green:bg-[#13201A] neon-green:hover:bg-[#1A2B23] border border-[#2A2442] cream:border-[#D8CCB8] neon-green:border-[#00E676]/25 text-[#CBD5E1] cream:text-[#241E1A] neon-green:text-[#E8F3EC] flex items-center justify-center transition-colors"
+                  className="w-8 h-8 rounded-full bg-white/8 hover:bg-white/14 cream:bg-[#241E1A]/6 cream:hover:bg-[#241E1A]/12 neon-green:bg-[#00E676]/10 neon-green:hover:bg-[#00E676]/20 border border-white/12 cream:border-[#D8CCB8] neon-green:border-[#00E676]/28 text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] flex items-center justify-center transition-colors"
                 >
                   <RotateCw className="w-3.5 h-3.5" />
                 </button>
@@ -482,7 +482,7 @@ export function TtsPlayerSheet({
                   onClick={onExpand}
                   aria-label="Tam oynatıcıyı aç"
                   title="Tam Oynatıcıyı Aç"
-                  className="w-7 h-8 rounded-lg text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#1A172B] cream:text-[#6B6056] cream:hover:text-[#241E1A] cream:hover:bg-[#F3EDE2] neon-green:text-[#8AA696] neon-green:hover:text-[#E8F3EC] neon-green:hover:bg-[#13201A] flex items-center justify-center transition-colors"
+                  className="w-7 h-8 rounded-lg text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-white/10 cream:text-[#5C5147] cream:hover:text-[#241E1A] cream:hover:bg-[#241E1A]/8 neon-green:text-[#8AA696] neon-green:hover:text-[#E8F3EC] neon-green:hover:bg-[#00E676]/14 flex items-center justify-center transition-colors"
                 >
                   <ChevronUp className="w-4 h-4" />
                 </button>
@@ -493,7 +493,7 @@ export function TtsPlayerSheet({
                     onClick={onCloseMini}
                     aria-label="Oynatıcıyı gizle"
                     title="Oynatıcıyı Gizle"
-                    className="w-7 h-8 rounded-lg text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#1A172B] cream:text-[#6B6056] cream:hover:text-[#241E1A] cream:hover:bg-[#F3EDE2] neon-green:text-[#8AA696] neon-green:hover:text-[#E8F3EC] neon-green:hover:bg-[#13201A] flex items-center justify-center transition-colors"
+                    className="w-7 h-8 rounded-lg text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-white/10 cream:text-[#5C5147] cream:hover:text-[#241E1A] cream:hover:bg-[#241E1A]/8 neon-green:text-[#8AA696] neon-green:hover:text-[#E8F3EC] neon-green:hover:bg-[#00E676]/14 flex items-center justify-center transition-colors"
                   >
                     <X className="w-4 h-4" />
                   </button>

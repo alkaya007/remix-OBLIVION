@@ -325,26 +325,47 @@ html[data-theme="neon-green"] .reader-content figcaption {
 }
 
 .reader-content .tts-active-paragraph {
-  background-color: rgba(139, 92, 246, 0.16);
-  outline: 1px solid rgba(168, 85, 247, 0.45);
-  box-shadow: 0 0 18px rgba(139, 92, 246, 0.14);
+  position: relative;
+  background-color: rgba(139, 92, 246, 0.11);
   border-radius: 10px;
-  padding: 8px 12px;
-  margin-left: -12px;
+  padding: 8px 12px 8px 14px;
+  margin-left: -14px;
   margin-right: -12px;
-  transition: background-color 0.2s ease, outline-color 0.2s ease;
+  box-shadow: 0 0 18px rgba(139, 92, 246, 0.1);
+  transition: background-color 0.22s ease, box-shadow 0.22s ease;
+}
+
+.reader-content .tts-active-paragraph::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 3px;
+  border-radius: 9999px;
+  background: linear-gradient(180deg, #a855f7 0%, #8b5cf6 100%);
+  box-shadow: 0 0 12px rgba(168, 85, 247, 0.75), 0 0 4px rgba(168, 85, 247, 0.9);
+  pointer-events: none;
 }
 
 html[data-theme="cream"] .reader-content .tts-active-paragraph {
-  background-color: rgba(124, 58, 237, 0.11);
-  outline-color: rgba(124, 58, 237, 0.42);
-  box-shadow: 0 0 14px rgba(124, 58, 237, 0.08);
+  background-color: rgba(124, 58, 237, 0.075);
+  box-shadow: 0 0 14px rgba(124, 58, 237, 0.06);
+}
+
+html[data-theme="cream"] .reader-content .tts-active-paragraph::before {
+  background: linear-gradient(180deg, #7c3aed 0%, #9333ea 100%);
+  box-shadow: 0 0 10px rgba(124, 58, 237, 0.38);
 }
 
 html[data-theme="neon-green"] .reader-content .tts-active-paragraph {
-  background-color: rgba(0, 230, 118, 0.12);
-  outline-color: rgba(45, 212, 191, 0.45);
-  box-shadow: 0 0 18px rgba(0, 230, 118, 0.12);
+  background-color: rgba(0, 230, 118, 0.09);
+  box-shadow: 0 0 18px rgba(0, 230, 118, 0.1);
+}
+
+html[data-theme="neon-green"] .reader-content .tts-active-paragraph::before {
+  background: linear-gradient(180deg, #00e676 0%, #2dd4bf 100%);
+  box-shadow: 0 0 12px rgba(0, 230, 118, 0.7), 0 0 4px rgba(45, 212, 191, 0.85);
 }
 
 .reader-content .oblivion-hl-purple,
@@ -420,12 +441,15 @@ html[data-theme="cream"] .reader-content .oblivion-hl-emerald {
   html[data-theme="cream"] .bg-\[\#09080E\]\/92:not([class*="cream:bg-"]),
   html[data-theme="cream"] .bg-\[\#09080E\]\/90:not([class*="cream:bg-"]),
   html[data-theme="cream"] .bg-\[\#09080E\]\/88:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-\[\#09080E\]\/85:not([class*="cream:bg-"]),
   html[data-theme="cream"] .bg-\[\#09080E\]\/80:not([class*="cream:bg-"]),
-  html[data-theme="cream"] .bg-\[\#09080E\]\/75:not([class*="cream:bg-"]) {
+  html[data-theme="cream"] .bg-\[\#09080E\]\/75:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-\[\#09080E\]\/70:not([class*="cream:bg-"]) {
     background-color: rgba(251, 247, 240, 0.94);
   }
 
   html[data-theme="cream"] .bg-\[\#0D0B16\]:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-\[\#0D0B16\]\/95:not([class*="cream:bg-"]),
   html[data-theme="cream"] .bg-\[\#0D0B16\]\/90:not([class*="cream:bg-"]),
   html[data-theme="cream"] .bg-\[\#0D0B16\]\/85:not([class*="cream:bg-"]),
   html[data-theme="cream"] .bg-\[\#0D0B16\]\/80:not([class*="cream:bg-"]),
@@ -575,6 +599,7 @@ html[data-theme="cream"] .reader-content .oblivion-hl-emerald {
   html[data-theme="cream"] .bg-red-500\/18:not([class*="cream:bg-"]),
   html[data-theme="cream"] .bg-red-600\/20:not([class*="cream:bg-"]),
   html[data-theme="cream"] .bg-red-600\/25:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-red-950\/30:not([class*="cream:bg-"]),
   html[data-theme="cream"] .bg-rose-500\/15:not([class*="cream:bg-"]),
   html[data-theme="cream"] .bg-rose-500\/20:not([class*="cream:bg-"]),
   html[data-theme="cream"] .bg-\[\#26121A\]\/90:not([class*="cream:bg-"]),
@@ -601,13 +626,16 @@ html[data-theme="cream"] .reader-content .oblivion-hl-emerald {
   html[data-theme="neon-green"] .bg-\[\#09080E\]\/92:not([class*="neon-green:bg-"]),
   html[data-theme="neon-green"] .bg-\[\#09080E\]\/90:not([class*="neon-green:bg-"]),
   html[data-theme="neon-green"] .bg-\[\#09080E\]\/88:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#09080E\]\/85:not([class*="neon-green:bg-"]),
   html[data-theme="neon-green"] .bg-\[\#09080E\]\/80:not([class*="neon-green:bg-"]),
-  html[data-theme="neon-green"] .bg-\[\#09080E\]\/75:not([class*="neon-green:bg-"]) {
+  html[data-theme="neon-green"] .bg-\[\#09080E\]\/75:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#09080E\]\/70:not([class*="neon-green:bg-"]) {
     background-color: rgba(7, 12, 10, 0.92);
   }
 
   html[data-theme="neon-green"] .bg-\[\#0B0A12\]:not([class*="neon-green:bg-"]),
   html[data-theme="neon-green"] .bg-\[\#0D0B16\]:not([class*="neon-green:bg-"]),
+  html[data-theme="neon-green"] .bg-\[\#0D0B16\]\/95:not([class*="neon-green:bg-"]),
   html[data-theme="neon-green"] .bg-\[\#0D0B16\]\/90:not([class*="neon-green:bg-"]),
   html[data-theme="neon-green"] .bg-\[\#0D0B16\]\/85:not([class*="neon-green:bg-"]),
   html[data-theme="neon-green"] .bg-\[\#0D0B16\]\/80:not([class*="neon-green:bg-"]),
