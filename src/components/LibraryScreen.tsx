@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   DatabaseBackup,
   Languages,
@@ -111,7 +111,6 @@ interface LibraryScreenProps {
   onChangeShelfStatus: (bookId: string, status: ReadingShelfStatus) => void;
   onOpenBackup: () => void;
   onOpenSettings: () => void;
-  swipeDisabled?: boolean;
 }
 
 export function LibraryScreen({
@@ -148,100 +147,12 @@ export function LibraryScreen({
   onDeleteBook,
   onChangeShelfStatus,
   onOpenBackup,
-  onOpenSettings,
-  swipeDisabled = false
+  onOpenSettings
 }: LibraryScreenProps) {
-  const sectionRef = useRef<HTMLElement>(null);
-  const swipeStateRef = useRef<{ startX: number; startY: number; active: boolean } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [shelfFilter, setShelfFilter] = useState<ShelfFilter>('all');
   const dragDepthRef = useRef(0);
-
-  // Passive swipe-left gesture on Library screen to open "Web'den Ekle" tab
-  useEffect(() => {
-    const el = sectionRef.current;
-    if (!el) return;
-
-    const hasOpenModal = () =>
-      Boolean(document.querySelector('[role="dialog"][aria-modal="true"]:not([aria-hidden="true"])'));
-
-    const onTouchStart = (e: TouchEvent) => {
-      swipeStateRef.current = null;
-      if (swipeDisabled || activeTab !== 'library') return;
-      if (e.touches.length !== 1) return;
-      if (hasOpenModal()) return;
-      const sel = window.getSelection();
-      if (sel && sel.toString().trim().length > 0) return;
-
-      const target = e.target as HTMLElement | null;
-      if (
-        target?.closest(
-          'input, textarea, select, button, a, [role="dialog"], [role="menu"], [data-swipe-ignore="true"]'
-        )
-      ) {
-        return;
-      }
-
-      const touch = e.touches[0];
-      const viewportW = window.innerWidth || document.documentElement.clientWidth || 0;
-      if (touch.clientX < 18 || (viewportW > 0 && touch.clientX > viewportW - 18)) {
-        return;
-      }
-
-      swipeStateRef.current = {
-        startX: touch.clientX,
-        startY: touch.clientY,
-        active: true
-      };
-    };
-
-    const onTouchMove = (e: TouchEvent) => {
-      const state = swipeStateRef.current;
-      if (!state || !state.active) return;
-      if (e.touches.length !== 1) {
-        state.active = false;
-        return;
-      }
-      const touch = e.touches[0];
-      const dx = touch.clientX - state.startX;
-      const dy = touch.clientY - state.startY;
-      if (Math.abs(dy) > 28 && Math.abs(dy) > Math.abs(dx)) {
-        state.active = false;
-      }
-    };
-
-    const onTouchEnd = (e: TouchEvent) => {
-      const state = swipeStateRef.current;
-      swipeStateRef.current = null;
-      if (!state || !state.active || swipeDisabled || activeTab !== 'library') return;
-      if (hasOpenModal()) return;
-      const touch = e.changedTouches[0];
-      if (!touch) return;
-
-      const dx = touch.clientX - state.startX;
-      const dy = touch.clientY - state.startY;
-      if (dx < -75 && Math.abs(dx) > Math.abs(dy) * 1.7) {
-        onChangeTab('scraper');
-      }
-    };
-
-    const onTouchCancel = () => {
-      swipeStateRef.current = null;
-    };
-
-    el.addEventListener('touchstart', onTouchStart, { passive: true });
-    el.addEventListener('touchmove', onTouchMove, { passive: true });
-    el.addEventListener('touchend', onTouchEnd, { passive: true });
-    el.addEventListener('touchcancel', onTouchCancel, { passive: true });
-
-    return () => {
-      el.removeEventListener('touchstart', onTouchStart);
-      el.removeEventListener('touchmove', onTouchMove);
-      el.removeEventListener('touchend', onTouchEnd);
-      el.removeEventListener('touchcancel', onTouchCancel);
-    };
-  }, [activeTab, onChangeTab, swipeDisabled]);
 
   const shelfCounts = useMemo(() => {
     const counts: Record<ShelfFilter, number> = {
@@ -306,7 +217,6 @@ export function LibraryScreen({
 
   return (
     <section
-      ref={sectionRef}
       className="min-h-dvh w-full max-w-full overflow-x-clip flex flex-col oblivion-backdrop pb-[calc(82px+var(--safe-bottom))] md:pb-8"
       aria-label="Kütüphane"
       onDragEnter={handleDragEnter}

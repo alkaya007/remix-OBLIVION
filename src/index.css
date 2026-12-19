@@ -420,11 +420,13 @@ html[data-theme="cream"] .reader-content .oblivion-hl-emerald {
   html[data-theme="cream"] .bg-\[\#09080E\]\/92:not([class*="cream:bg-"]),
   html[data-theme="cream"] .bg-\[\#09080E\]\/90:not([class*="cream:bg-"]),
   html[data-theme="cream"] .bg-\[\#09080E\]\/88:not([class*="cream:bg-"]),
-  html[data-theme="cream"] .bg-\[\#09080E\]\/80:not([class*="cream:bg-"]) {
+  html[data-theme="cream"] .bg-\[\#09080E\]\/80:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-\[\#09080E\]\/75:not([class*="cream:bg-"]) {
     background-color: rgba(251, 247, 240, 0.94);
   }
 
   html[data-theme="cream"] .bg-\[\#0D0B16\]:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-\[\#0D0B16\]\/90:not([class*="cream:bg-"]),
   html[data-theme="cream"] .bg-\[\#0D0B16\]\/85:not([class*="cream:bg-"]),
   html[data-theme="cream"] .bg-\[\#0D0B16\]\/80:not([class*="cream:bg-"]),
   html[data-theme="cream"] .bg-\[\#0D0B16\]\/75:not([class*="cream:bg-"]) {

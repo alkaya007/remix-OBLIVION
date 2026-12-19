@@ -61,6 +61,7 @@ import {
 } from './services/webScraper';
 import type { Book, ChapterMeta, ParsedBookResult, ReadingShelfStatus, TranslationStyleId } from './types';
 import { LibraryScreen } from './components/LibraryScreen';
+import { MainTabPager } from './components/MainTabPager';
 import { BookDetailScreen } from './components/BookDetailScreen';
 import { ReaderScreen, type ReaderJumpTarget } from './components/ReaderScreen';
 import { ConfirmModal } from './components/ConfirmModal';
@@ -1200,43 +1201,12 @@ export default function App() {
 
   return (
     <div className="min-h-dvh w-full max-w-full overflow-x-clip oblivion-backdrop text-[#E2E8F0] cream:text-[#241E1A] transition-colors duration-200">
-      {screen === 'library' && mainTab === 'library' && (
-        <LibraryScreen
+      {screen === 'library' && (
+        <MainTabPager
           activeTab={mainTab}
           onChangeTab={setMainTab}
-          books={books}
-          backgroundJob={backgroundJob}
-          backgroundJobs={backgroundJobs}
-          interruptedJobs={interruptedJobs}
-          translationJob={translationJob}
-          radarSnapshot={radarSnapshot}
-          autoTranslateOnImport={autoTranslateOnImport}
-          onChangeAutoTranslateOnImport={setAutoTranslateOnImport}
-          autoDownloadTranslatedEpubOnImport={autoDownloadTranslatedEpubOnImport}
-          onChangeAutoDownloadTranslatedEpubOnImport={setAutoDownloadTranslatedEpubOnImport}
-          importTranslationStyle={importTranslationStyle}
-          onChangeImportTranslationStyle={setImportTranslationStyle}
-          onCheckAllUpdates={() => void handleCheckAllUpdates()}
-          onDownloadBookUpdates={(book) => void handleDownloadBookUpdates(book)}
-          onOpenBookInReader={(id) => void handleOpenReader(id)}
-          onStopBackgroundDownload={stopBackgroundDownload}
-          onDismissBackgroundJob={dismissBackgroundJobBanner}
-          onStopDownloadJob={stopDownloadJobById}
-          onDismissDownloadJob={dismissBackgroundJobById}
-          onResumeInterruptedJob={handleResumeInterruptedJob}
-          onDismissInterruptedJob={handleDismissInterruptedJob}
-          onShowToast={showToast}
-          onPauseTranslation={pauseBookTranslation}
-          onResumeTranslation={handleResumeTranslation}
-          onDismissTranslation={dismissTranslationBanner}
-          onImportFiles={(files) => void handleImportFiles(files)}
-          onLoadSample={() => void handleLoadSample()}
-          onSelectBook={(id) => void handleSelectBook(id)}
-          onDeleteBook={(book) => setDeleteTarget(book)}
-          onChangeShelfStatus={(id, status) => void handleChangeShelfStatus(id, status)}
-          onOpenBackup={() => setBackupModalOpen(true)}
-          onOpenSettings={() => setSettingsModalOpen(true)}
-          swipeDisabled={Boolean(
+          bottomSpacerHeight={ttsMiniVisible ? 78 : 0}
+          disabled={Boolean(
             deleteTarget ||
               backupModalOpen ||
               settingsModalOpen ||
@@ -1247,38 +1217,75 @@ export default function App() {
               loadingMessage ||
               ttsSnapshot.playerExpanded
           )}
-        />
-      )}
-
-      {screen === 'library' && mainTab === 'scraper' && (
-        <WebScraperScreen
-          activeTab={mainTab}
-          onChangeTab={setMainTab}
-          backgroundJob={backgroundJob}
-          backgroundJobs={backgroundJobs}
-          interruptedJobs={interruptedJobs}
-          translationJob={translationJob}
-          onStopBackgroundDownload={stopBackgroundDownload}
-          onDismissBackgroundJob={dismissBackgroundJobBanner}
-          onStopDownloadJob={stopDownloadJobById}
-          onDismissDownloadJob={dismissBackgroundJobById}
-          onResumeInterruptedJob={handleResumeInterruptedJob}
-          onDismissInterruptedJob={handleDismissInterruptedJob}
-          onStartBookTranslation={handleStartTranslation}
-          onPauseTranslation={pauseBookTranslation}
-          onResumeTranslation={handleResumeTranslation}
-          onDismissTranslation={dismissTranslationBanner}
-          onOpenBookInLibrary={(id) => {
-            setMainTab('library');
-            void handleOpenReader(id);
-          }}
-          onOpenBookEditor={(id) => {
-            setMainTab('library');
-            void handleOpenEditorForBookId(id);
-          }}
-          onLibraryRefresh={() => void loadLibrary()}
-          onShowToast={showToast}
-          sharedTarget={sharedTarget}
+          libraryPanel={
+            <LibraryScreen
+              activeTab={mainTab}
+              onChangeTab={setMainTab}
+              books={books}
+              backgroundJob={backgroundJob}
+              backgroundJobs={backgroundJobs}
+              interruptedJobs={interruptedJobs}
+              translationJob={translationJob}
+              radarSnapshot={radarSnapshot}
+              autoTranslateOnImport={autoTranslateOnImport}
+              onChangeAutoTranslateOnImport={setAutoTranslateOnImport}
+              autoDownloadTranslatedEpubOnImport={autoDownloadTranslatedEpubOnImport}
+              onChangeAutoDownloadTranslatedEpubOnImport={setAutoDownloadTranslatedEpubOnImport}
+              importTranslationStyle={importTranslationStyle}
+              onChangeImportTranslationStyle={setImportTranslationStyle}
+              onCheckAllUpdates={() => void handleCheckAllUpdates()}
+              onDownloadBookUpdates={(book) => void handleDownloadBookUpdates(book)}
+              onOpenBookInReader={(id) => void handleOpenReader(id)}
+              onStopBackgroundDownload={stopBackgroundDownload}
+              onDismissBackgroundJob={dismissBackgroundJobBanner}
+              onStopDownloadJob={stopDownloadJobById}
+              onDismissDownloadJob={dismissBackgroundJobById}
+              onResumeInterruptedJob={handleResumeInterruptedJob}
+              onDismissInterruptedJob={handleDismissInterruptedJob}
+              onShowToast={showToast}
+              onPauseTranslation={pauseBookTranslation}
+              onResumeTranslation={handleResumeTranslation}
+              onDismissTranslation={dismissTranslationBanner}
+              onImportFiles={(files) => void handleImportFiles(files)}
+              onLoadSample={() => void handleLoadSample()}
+              onSelectBook={(id) => void handleSelectBook(id)}
+              onDeleteBook={(book) => setDeleteTarget(book)}
+              onChangeShelfStatus={(id, status) => void handleChangeShelfStatus(id, status)}
+              onOpenBackup={() => setBackupModalOpen(true)}
+              onOpenSettings={() => setSettingsModalOpen(true)}
+            />
+          }
+          scraperPanel={
+            <WebScraperScreen
+              activeTab={mainTab}
+              onChangeTab={setMainTab}
+              backgroundJob={backgroundJob}
+              backgroundJobs={backgroundJobs}
+              interruptedJobs={interruptedJobs}
+              translationJob={translationJob}
+              onStopBackgroundDownload={stopBackgroundDownload}
+              onDismissBackgroundJob={dismissBackgroundJobBanner}
+              onStopDownloadJob={stopDownloadJobById}
+              onDismissDownloadJob={dismissBackgroundJobById}
+              onResumeInterruptedJob={handleResumeInterruptedJob}
+              onDismissInterruptedJob={handleDismissInterruptedJob}
+              onStartBookTranslation={handleStartTranslation}
+              onPauseTranslation={pauseBookTranslation}
+              onResumeTranslation={handleResumeTranslation}
+              onDismissTranslation={dismissTranslationBanner}
+              onOpenBookInLibrary={(id) => {
+                setMainTab('library');
+                void handleOpenReader(id);
+              }}
+              onOpenBookEditor={(id) => {
+                setMainTab('library');
+                void handleOpenEditorForBookId(id);
+              }}
+              onLibraryRefresh={() => void loadLibrary()}
+              onShowToast={showToast}
+              sharedTarget={sharedTarget}
+            />
+          }
         />
       )}
 
@@ -1565,8 +1572,8 @@ export default function App() {
         </div>
       )}
 
-      {/* Bottom spacer when Global TTS Mini Player is docked outside ReaderScreen */}
-      {ttsMiniVisible && screen !== 'reader' && (
+      {/* Bottom spacer when Global TTS Mini Player is docked outside ReaderScreen & MainTabPager */}
+      {ttsMiniVisible && screen !== 'reader' && screen !== 'library' && (
         <div className="h-[78px]" aria-hidden="true" />
       )}
 

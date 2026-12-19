@@ -518,16 +518,16 @@ export function TranslationPanel({
             type="button"
             disabled={scanning || isThisTranslating}
             onClick={() => void handleScanBroken()}
-            className="min-h-[38px] flex-1 px-3 py-1.5 rounded-xl bg-[#0D0B16]/90 hover:bg-[#1A172B] disabled:opacity-55 border border-[#2A2442] text-xs font-medium text-[#CBD5E1] inline-flex items-center justify-center gap-1.5 transition-colors"
+            className="min-h-[38px] flex-1 px-3 py-1.5 rounded-xl bg-[#12101E]/85 cream:bg-[#FFFFFF] neon-green:bg-[#0E1713] hover:bg-[#1A172B] cream:hover:bg-[#EFE7D9] neon-green:hover:bg-[#13201A] disabled:opacity-55 border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/25 hover:border-[#8B5CF6]/55 cream:hover:border-[#7C3AED]/45 neon-green:hover:border-[#00E676]/60 text-xs font-medium text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] inline-flex items-center justify-center gap-1.5 transition-colors"
           >
             {scanning ? (
               <>
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#A855F7]" />
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676]" />
                 <span>Taranıyor...</span>
               </>
             ) : (
               <>
-                <Wrench className="w-3.5 h-3.5 text-[#A855F7]" aria-hidden="true" />
+                <Wrench className="w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676]" aria-hidden="true" />
                 <span>Bozuk/Eksik Çevirileri Tara ve Onar</span>
               </>
             )}
@@ -538,16 +538,16 @@ export function TranslationPanel({
           type="button"
           disabled={testingApi}
           onClick={() => void handleTestApi()}
-          className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#0D0B16]/90 hover:bg-[#1A172B] disabled:opacity-55 border border-[#2A2442] text-xs font-medium text-[#CBD5E1] inline-flex items-center justify-center gap-1.5 transition-colors shrink-0"
+          className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#12101E]/85 cream:bg-[#FFFFFF] neon-green:bg-[#0E1713] hover:bg-[#1A172B] cream:hover:bg-[#EFE7D9] neon-green:hover:bg-[#13201A] disabled:opacity-55 border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/25 hover:border-[#8B5CF6]/55 cream:hover:border-[#7C3AED]/45 neon-green:hover:border-[#00E676]/60 text-xs font-medium text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] inline-flex items-center justify-center gap-1.5 transition-colors shrink-0"
         >
           {testingApi ? (
             <>
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#A855F7]" />
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676]" />
               <span>Test Ediliyor...</span>
             </>
           ) : (
             <>
-              <Activity className="w-3.5 h-3.5 text-[#A855F7]" aria-hidden="true" />
+              <Activity className="w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676]" aria-hidden="true" />
               <span>API Bağlantısını Test Et</span>
             </>
           )}

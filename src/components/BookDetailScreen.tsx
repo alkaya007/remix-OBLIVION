@@ -543,7 +543,164 @@ export function BookDetailScreen({
           />
         </section>
 
-        {/* 2. Chapters List (Immediately First After Compact Header) */}
+        {/* 2. Book Info & Updates (Above Chapters List) */}
+        <section aria-label="Kitap Bilgileri ve Güncelleme" className="space-y-3">
+          <div className="rounded-2xl bg-[#12101E]/80 cream:bg-[#F3EDE2] border border-[#2A2442] cream:border-[#E2D8C8] p-3.5 sm:p-4 space-y-3.5">
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="detail-title-input" className="text-xs font-semibold text-[#94A3B8] cream:text-[#6B6056]">
+                Kitap Adı
+              </label>
+              <input
+                id="detail-title-input"
+                type="text"
+                value={title}
+                onChange={(e) => {
+                  setTitle(e.target.value);
+                  scheduleSave(e.target.value, notes);
+                }}
+                placeholder="Kitap adını düzenle"
+                className="w-full min-h-[44px] bg-[#0D0B16]/85 cream:bg-[#FFFFFF] text-[#E2E8F0] cream:text-[#241E1A] border border-[#2A2442] cream:border-[#E2D8C8] focus:border-[#8B5CF6] rounded-xl px-3.5 py-2.5 text-sm outline-none transition-colors"
+              />
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="detail-shelf-select" className="text-xs font-semibold text-[#94A3B8] cream:text-[#6B6056]">
+                Kütüphane Raf Durumu
+              </label>
+              <select
+                id="detail-shelf-select"
+                value={shelfStatus}
+                onChange={(e) =>
+                  void onUpdateDetails({ shelfStatus: e.target.value as ReadingShelfStatus })
+                }
+                className="w-full min-h-[42px] bg-[#0D0B16]/85 cream:bg-[#FFFFFF] text-[#E2E8F0] cream:text-[#241E1A] border border-[#2A2442] cream:border-[#E2D8C8] focus:border-[#8B5CF6] rounded-xl px-3.5 py-2 text-sm outline-none transition-colors"
+              >
+                <option value="reading">Okunuyor</option>
+                <option value="awaiting_update">Askıda</option>
+                <option value="completed">Bitti</option>
+              </select>
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="detail-notes-input" className="text-xs font-semibold text-[#94A3B8] cream:text-[#6B6056]">
+                Kitap Hakkında Notlarım
+              </label>
+              <textarea
+                id="detail-notes-input"
+                rows={3}
+                value={notes}
+                onChange={(e) => {
+                  setNotes(e.target.value);
+                  scheduleSave(title, e.target.value);
+                }}
+                placeholder="Kitapla ilgili notlarını buraya yazabilirsin..."
+                className="w-full bg-[#0D0B16]/85 cream:bg-[#FFFFFF] text-[#E2E8F0] cream:text-[#241E1A] border border-[#2A2442] cream:border-[#E2D8C8] focus:border-[#8B5CF6] rounded-xl px-3.5 py-2.5 text-sm leading-relaxed outline-none transition-colors resize-y min-h-[88px]"
+              />
+            </div>
+          </div>
+
+          {(() => {
+            const allJobs =
+              backgroundJobs && backgroundJobs.length > 0
+                ? backgroundJobs
+                : backgroundJob
+                ? [backgroundJob]
+                : [];
+            const bookJobs = allJobs.filter((j) => j.bookId === book.id);
+            const bookInterrupted = interruptedJobs.filter((j) => j.bookId === book.id);
+            const isThisBookDownloading = bookJobs.some(
+              (j) => j.status === 'running' || j.status === 'queued'
+            );
+            const showRetryMissing = Boolean(
+              missingSummary &&
+                missingSummary.failedCount > 0 &&
+                !missingSummary.hasActiveJob &&
+                !isThisBookDownloading &&
+                onRetryMissingChapters
+            );
+
+            return (
+              <>
+                {(bookJobs.length > 0 || bookInterrupted.length > 0) &&
+                  onStopBackgroundDownload &&
+                  onDismissBackgroundJob && (
+                    <BackgroundDownloadBanner
+                      jobs={bookJobs}
+                      interruptedJobs={bookInterrupted}
+                      onStop={onStopBackgroundDownload}
+                      onDismiss={onDismissBackgroundJob}
+                      onStopJob={onStopDownloadJob}
+                      onDismissJob={onDismissDownloadJob}
+                      onResumeInterrupted={onResumeInterruptedJob}
+                      onDismissInterrupted={onDismissInterruptedJob}
+                      onShowToast={onShowToast}
+                    />
+                  )}
+
+                {showRetryMissing && missingSummary && onRetryMissingChapters && (
+                  <button
+                    type="button"
+                    disabled={retryingMissing}
+                    onClick={() => {
+                      setRetryingMissing(true);
+                      void Promise.resolve(onRetryMissingChapters(book.id)).finally(() => {
+                        setRetryingMissing(false);
+                      });
+                    }}
+                    className="min-h-[44px] w-full px-4 py-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-60 border border-amber-500/45 text-sm font-semibold text-amber-200 inline-flex items-center justify-center gap-2 transition-colors"
+                  >
+                    {retryingMissing ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin text-amber-300" aria-hidden="true" />
+                        <span>Eksik Bölümler Kuyruğa Alınıyor...</span>
+                      </>
+                    ) : (
+                      <>
+                        <RefreshCw className="w-4 h-4 text-amber-300" aria-hidden="true" />
+                        <span>{missingSummary.failedCount} Eksik Bölümü Yeniden Dene</span>
+                      </>
+                    )}
+                  </button>
+                )}
+
+                {book.sourceUrl && (book.pendingNewCount || 0) > 0 && onDownloadPendingUpdates && (
+                  <button
+                    type="button"
+                    disabled={isThisBookDownloading || checkingUpdates}
+                    onClick={onDownloadPendingUpdates}
+                    className="min-h-[46px] w-full px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-[0_0_20px_rgba(168,85,247,0.45)] transition-all"
+                  >
+                    <Download className="w-4 h-4" aria-hidden="true" />
+                    <span>Yeni Bölümleri İndir (+{book.pendingNewCount} Yeni)</span>
+                  </button>
+                )}
+
+                {book.sourceUrl && onCheckNewChapters && (
+                  <button
+                    type="button"
+                    disabled={checkingUpdates || isThisBookDownloading}
+                    onClick={onCheckNewChapters}
+                    className="min-h-[44px] w-full px-4 py-2.5 rounded-xl bg-[#8B5CF6]/15 hover:bg-[#8B5CF6]/25 disabled:opacity-60 border border-[#8B5CF6]/45 text-sm font-semibold text-[#E2E8F0] inline-flex items-center justify-center gap-2 transition-colors"
+                  >
+                    {checkingUpdates ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin text-[#A855F7]" aria-hidden="true" />
+                        <span>Yeni Bölümler Kontrol Ediliyor...</span>
+                      </>
+                    ) : (
+                      <>
+                        <RefreshCw className="w-4 h-4 text-[#A855F7]" aria-hidden="true" />
+                        <span>Yeni Bölümleri Kontrol Et</span>
+                      </>
+                    )}
+                  </button>
+                )}
+              </>
+            );
+          })()}
+        </section>
+
+        {/* 3. Chapters List */}
         <section aria-label="Bölümler Listesi" className="space-y-2.5">
           <div className="rounded-2xl bg-[#12101E]/85 cream:bg-[#F3EDE2] border border-[#2A2442] cream:border-[#E2D8C8] overflow-hidden">
             <div className="px-3.5 py-3 border-b border-[#2A2442] cream:border-[#E2D8C8] bg-[#0D0B16]/75 cream:bg-[#EFE7D9] space-y-2.5">
@@ -566,7 +723,7 @@ export function BookDetailScreen({
                   }
                   className="min-h-[30px] px-2.5 py-1 rounded-lg bg-[#1A172B]/80 cream:bg-[#FFFFFF] hover:bg-[#241F3A] cream:hover:bg-[#FBF7F0] border border-[#2A2442] cream:border-[#E2D8C8] text-[11px] font-medium text-[#CBD5E1] cream:text-[#463C34] inline-flex items-center gap-1 transition-colors whitespace-nowrap"
                 >
-                  <span>Kitap Ayarları</span>
+                  <span>Çeviri ve Araçlar</span>
                   <ChevronDown className="w-3 h-3 text-[#A855F7] cream:text-[#7C3AED]" aria-hidden="true" />
                 </button>
               </div>
@@ -719,177 +876,22 @@ export function BookDetailScreen({
           </div>
         </section>
 
-        {/* 3. Book Settings, Download, Translation & Tools (At The Bottom) */}
+        {/* 4. Translation & Other Tools (Below Chapters List) */}
         <section
           ref={settingsSectionRef}
           id="book-settings-section"
-          aria-label="Kitap Ayarları ve Araçlar"
+          aria-label="Çeviri ve Diğer Araçlar"
           className="pt-2 space-y-4 scroll-mt-[calc(64px+var(--safe-top))]"
         >
           <div className="flex items-center gap-2 pb-1 border-b border-[#2A2442] cream:border-[#E2D8C8]">
             <Settings2 className="w-4 h-4 text-[#A855F7] cream:text-[#7C3AED] shrink-0" aria-hidden="true" />
             <h2 className="font-brand-gothic text-sm sm:text-base font-bold text-[#E2E8F0] cream:text-[#241E1A]">
-              Kitap Ayarları ve Araçlar
+              Çeviri ve Diğer Araçlar
             </h2>
           </div>
 
-          {/* Book Metadata Fields: Title, Shelf Status, Notes */}
-          <div className="rounded-2xl bg-[#12101E]/80 cream:bg-[#F3EDE2] border border-[#2A2442] cream:border-[#E2D8C8] p-3.5 sm:p-4 space-y-3.5">
-            <div className="flex flex-col gap-1.5">
-              <label htmlFor="detail-title-input" className="text-xs font-semibold text-[#94A3B8] cream:text-[#6B6056]">
-                Kitap Adı
-              </label>
-              <input
-                id="detail-title-input"
-                type="text"
-                value={title}
-                onChange={(e) => {
-                  setTitle(e.target.value);
-                  scheduleSave(e.target.value, notes);
-                }}
-                placeholder="Kitap adını düzenle"
-                className="w-full min-h-[44px] bg-[#0D0B16]/85 cream:bg-[#FFFFFF] text-[#E2E8F0] cream:text-[#241E1A] border border-[#2A2442] cream:border-[#E2D8C8] focus:border-[#8B5CF6] rounded-xl px-3.5 py-2.5 text-sm outline-none transition-colors"
-              />
-            </div>
-
-            <div className="flex flex-col gap-1.5">
-              <label htmlFor="detail-shelf-select" className="text-xs font-semibold text-[#94A3B8] cream:text-[#6B6056]">
-                Kütüphane Raf Durumu
-              </label>
-              <select
-                id="detail-shelf-select"
-                value={shelfStatus}
-                onChange={(e) =>
-                  void onUpdateDetails({ shelfStatus: e.target.value as ReadingShelfStatus })
-                }
-                className="w-full min-h-[42px] bg-[#0D0B16]/85 cream:bg-[#FFFFFF] text-[#E2E8F0] cream:text-[#241E1A] border border-[#2A2442] cream:border-[#E2D8C8] focus:border-[#8B5CF6] rounded-xl px-3.5 py-2 text-sm outline-none transition-colors"
-              >
-                <option value="reading">Okunuyor</option>
-                <option value="awaiting_update">Askıda</option>
-                <option value="completed">Bitti</option>
-              </select>
-            </div>
-
-            <div className="flex flex-col gap-1.5">
-              <label htmlFor="detail-notes-input" className="text-xs font-semibold text-[#94A3B8] cream:text-[#6B6056]">
-                Kitap Hakkında Notlarım
-              </label>
-              <textarea
-                id="detail-notes-input"
-                rows={3}
-                value={notes}
-                onChange={(e) => {
-                  setNotes(e.target.value);
-                  scheduleSave(title, e.target.value);
-                }}
-                placeholder="Kitapla ilgili notlarını buraya yazabilirsin..."
-                className="w-full bg-[#0D0B16]/85 cream:bg-[#FFFFFF] text-[#E2E8F0] cream:text-[#241E1A] border border-[#2A2442] cream:border-[#E2D8C8] focus:border-[#8B5CF6] rounded-xl px-3.5 py-2.5 text-sm leading-relaxed outline-none transition-colors resize-y min-h-[88px]"
-              />
-            </div>
-          </div>
-
-          {/* Downloads, Updates, AI Translation & Reader Tools */}
+          {/* AI Translation & Reader Tools */}
           <div className="flex flex-col gap-3">
-            {(() => {
-              const allJobs =
-                backgroundJobs && backgroundJobs.length > 0
-                  ? backgroundJobs
-                  : backgroundJob
-                  ? [backgroundJob]
-                  : [];
-              const bookJobs = allJobs.filter((j) => j.bookId === book.id);
-              const bookInterrupted = interruptedJobs.filter((j) => j.bookId === book.id);
-              const isThisBookDownloading = bookJobs.some(
-                (j) => j.status === 'running' || j.status === 'queued'
-              );
-              const showRetryMissing = Boolean(
-                missingSummary &&
-                  missingSummary.failedCount > 0 &&
-                  !missingSummary.hasActiveJob &&
-                  !isThisBookDownloading &&
-                  onRetryMissingChapters
-              );
-
-              return (
-                <>
-                  {(bookJobs.length > 0 || bookInterrupted.length > 0) &&
-                    onStopBackgroundDownload &&
-                    onDismissBackgroundJob && (
-                      <BackgroundDownloadBanner
-                        jobs={bookJobs}
-                        interruptedJobs={bookInterrupted}
-                        onStop={onStopBackgroundDownload}
-                        onDismiss={onDismissBackgroundJob}
-                        onStopJob={onStopDownloadJob}
-                        onDismissJob={onDismissDownloadJob}
-                        onResumeInterrupted={onResumeInterruptedJob}
-                        onDismissInterrupted={onDismissInterruptedJob}
-                        onShowToast={onShowToast}
-                      />
-                    )}
-
-                  {showRetryMissing && missingSummary && onRetryMissingChapters && (
-                    <button
-                      type="button"
-                      disabled={retryingMissing}
-                      onClick={() => {
-                        setRetryingMissing(true);
-                        void Promise.resolve(onRetryMissingChapters(book.id)).finally(() => {
-                          setRetryingMissing(false);
-                        });
-                      }}
-                      className="min-h-[44px] w-full px-4 py-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-60 border border-amber-500/45 text-sm font-semibold text-amber-200 inline-flex items-center justify-center gap-2 transition-colors"
-                    >
-                      {retryingMissing ? (
-                        <>
-                          <Loader2 className="w-4 h-4 animate-spin text-amber-300" aria-hidden="true" />
-                          <span>Eksik Bölümler Kuyruğa Alınıyor...</span>
-                        </>
-                      ) : (
-                        <>
-                          <RefreshCw className="w-4 h-4 text-amber-300" aria-hidden="true" />
-                          <span>{missingSummary.failedCount} Eksik Bölümü Yeniden Dene</span>
-                        </>
-                      )}
-                    </button>
-                  )}
-
-                  {book.sourceUrl && (book.pendingNewCount || 0) > 0 && onDownloadPendingUpdates && (
-                    <button
-                      type="button"
-                      disabled={isThisBookDownloading || checkingUpdates}
-                      onClick={onDownloadPendingUpdates}
-                      className="min-h-[46px] w-full px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-[0_0_20px_rgba(168,85,247,0.45)] transition-all"
-                    >
-                      <Download className="w-4 h-4" aria-hidden="true" />
-                      <span>Yeni Bölümleri İndir (+{book.pendingNewCount} Yeni)</span>
-                    </button>
-                  )}
-
-                  {book.sourceUrl && onCheckNewChapters && (
-                    <button
-                      type="button"
-                      disabled={checkingUpdates || isThisBookDownloading}
-                      onClick={onCheckNewChapters}
-                      className="min-h-[44px] w-full px-4 py-2.5 rounded-xl bg-[#8B5CF6]/15 hover:bg-[#8B5CF6]/25 disabled:opacity-60 border border-[#8B5CF6]/45 text-sm font-semibold text-[#E2E8F0] inline-flex items-center justify-center gap-2 transition-colors"
-                    >
-                      {checkingUpdates ? (
-                        <>
-                          <Loader2 className="w-4 h-4 animate-spin text-[#A855F7]" aria-hidden="true" />
-                          <span>Yeni Bölümler Kontrol Ediliyor...</span>
-                        </>
-                      ) : (
-                        <>
-                          <RefreshCw className="w-4 h-4 text-[#A855F7]" aria-hidden="true" />
-                          <span>Yeni Bölümleri Kontrol Et</span>
-                        </>
-                      )}
-                    </button>
-                  )}
-                </>
-              );
-            })()}
-
             {/* Smart Turkish Translation Engine v2 Panel */}
             <TranslationPanel
               book={book}
