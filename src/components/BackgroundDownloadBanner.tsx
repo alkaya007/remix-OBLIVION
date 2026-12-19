@@ -183,28 +183,31 @@ export function BackgroundDownloadBanner({
         return (
           <div
             key={`interrupted_${interrupted.id}`}
-            className="rounded-2xl border backdrop-blur-md p-3.5 sm:p-4 bg-amber-500/10 border-amber-500/40 space-y-2.5"
+            className="rounded-2xl border backdrop-blur-md p-3.5 sm:p-4 bg-amber-500/12 border-amber-500/40 cream:bg-[#FEF3C7] cream:border-amber-500/45 neon-green:bg-amber-500/10 neon-green:border-amber-400/40 space-y-3 shadow-sm"
             role="status"
             aria-live="polite"
           >
-            <div className="flex flex-wrap items-center justify-between gap-2.5">
-              <div className="min-w-0 flex-1 space-y-0.5">
-                <div className="text-xs sm:text-sm font-semibold text-amber-100 truncate flex items-center gap-1.5">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="w-full min-w-0 sm:flex-1 space-y-1">
+                <div className="text-xs sm:text-sm font-semibold text-[#FDE68A] cream:text-[#78350F] flex items-start gap-1.5 leading-snug">
                   {isCloudflarePaused && (
-                    <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0" aria-hidden="true" />
+                    <ShieldAlert
+                      className="w-4 h-4 text-amber-400 cream:text-[#B45309] shrink-0 mt-0.5"
+                      aria-hidden="true"
+                    />
                   )}
-                  <span className="truncate">
+                  <span className="break-words">
                     {isCloudflarePaused
                       ? `Cloudflare Engeli (Duraklatıldı): ${interrupted.bookTitle}`
                       : `Yarım Kalan İndirme: ${interrupted.bookTitle}`}
                   </span>
                 </div>
-                <div className="text-[11px] sm:text-xs text-amber-200/80 tabular-nums">
+                <div className="text-[11px] sm:text-xs text-[#FDE68A]/85 cream:text-[#92400E] tabular-nums leading-snug">
                   {counts.saved}/{counts.total} bölüm kaydedildi · {remaining} bölüm bekliyor (
                   {interrupted.host})
                 </div>
                 {interrupted.errorMessage && (
-                  <div className="text-[11px] text-amber-200/80 leading-snug">
+                  <div className="text-[11px] text-[#FDE68A]/80 cream:text-[#92400E] leading-snug break-words">
                     {interrupted.errorMessage}
                   </div>
                 )}
@@ -235,9 +238,9 @@ export function BackgroundDownloadBanner({
                   <button
                     type="button"
                     onClick={() => onResumeInterrupted(interrupted.id)}
-                    className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#09080E] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                    className="min-h-[38px] flex-1 sm:flex-initial px-3.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#09080E] cream:bg-[#D97706] cream:hover:bg-[#B45309] cream:text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
                   >
-                    <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+                    <Play className="w-3.5 h-3.5 fill-current shrink-0" aria-hidden="true" />
                     <span>
                       {isCloudflarePaused ? 'Tekrar Dene' : 'Yarım Kalan İndirmeyi Sürdür'}
                     </span>
@@ -248,7 +251,7 @@ export function BackgroundDownloadBanner({
                     type="button"
                     onClick={() => onDismissInterrupted(interrupted.id)}
                     aria-label="Yarım kalan indirmeyi kaldır"
-                    className="min-h-[38px] min-w-[38px] rounded-xl bg-[#1A172B] hover:bg-[#231F3A] border border-[#2A2442] text-[#94A3B8] hover:text-[#E2E8F0] inline-flex items-center justify-center transition-colors"
+                    className="min-h-[38px] min-w-[38px] rounded-xl bg-[#1A172B] hover:bg-[#231F3A] cream:bg-white/85 cream:hover:bg-white neon-green:bg-[#13201A] neon-green:hover:bg-[#1A2B23] border border-[#2A2442] cream:border-amber-500/40 neon-green:border-amber-400/30 text-[#94A3B8] hover:text-[#E2E8F0] cream:text-[#78350F] cream:hover:text-[#451A03] neon-green:text-[#E8F3EC] inline-flex items-center justify-center transition-colors shrink-0"
                   >
                     <X className="w-4 h-4" aria-hidden="true" />
                   </button>
@@ -262,6 +265,8 @@ export function BackgroundDownloadBanner({
       {effectiveJobs.map((item) => {
         const isRunning = item.status === 'running';
         const isQueued = item.status === 'queued';
+        const isError = item.status === 'error';
+        const isDone = !isRunning && !isQueued && !isError;
         const hasSavedChapters = Boolean(item.bookId && item.savedCount > 0);
         const pct = item.total > 0 ? Math.min(100, Math.round((item.done / item.total) * 100)) : 0;
 
@@ -270,49 +275,70 @@ export function BackgroundDownloadBanner({
             key={item.id}
             className={`rounded-2xl border backdrop-blur-md p-3.5 sm:p-4 space-y-2.5 ${
               isRunning
-                ? 'bg-[#12101E]/85 border-[#8B5CF6]/50 shadow-[0_0_22px_rgba(139,92,246,0.2)]'
+                ? 'bg-[#12101E]/85 border-[#8B5CF6]/50 shadow-[0_0_22px_rgba(139,92,246,0.2)] cream:bg-[#F3EDE2] cream:border-[#7C3AED]/40 cream:shadow-sm neon-green:bg-[#0E1713]/92 neon-green:border-[#00E676]/45'
                 : isQueued
-                ? 'bg-[#12101E]/80 border-[#2A2442]'
-                : item.status === 'error'
-                ? 'bg-[#26121A]/90 border-red-500/40'
-                : 'bg-emerald-500/10 border-emerald-500/30'
+                ? 'bg-[#12101E]/80 border-[#2A2442] cream:bg-[#F3EDE2] cream:border-[#E2D8C8] neon-green:bg-[#0E1713]/88 neon-green:border-[#00E676]/22'
+                : isError
+                ? 'bg-[#26121A]/90 border-red-500/45 cream:bg-[#FEE2E2] cream:border-red-400/55 neon-green:bg-[#231015]/92 neon-green:border-red-500/45'
+                : 'bg-emerald-500/12 border-emerald-500/35 cream:bg-[#DCFCE7] cream:border-emerald-500/45 neon-green:bg-emerald-500/12 neon-green:border-[#00E676]/40'
             }`}
             role="status"
             aria-live="polite"
           >
-            <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div
-                className={`flex items-center gap-2.5 min-w-0 flex-1 ${
+                className={`flex items-start sm:items-center gap-2.5 w-full min-w-0 sm:flex-1 ${
                   onOpenScraper && item.mode === 'new' ? 'cursor-pointer' : ''
                 }`}
                 onClick={item.mode === 'new' ? onOpenScraper : undefined}
               >
                 {isRunning ? (
                   <Loader2
-                    className="w-4 h-4 text-[#A855F7] animate-spin shrink-0"
+                    className="w-4 h-4 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] animate-spin shrink-0 mt-0.5 sm:mt-0"
                     aria-hidden="true"
                   />
                 ) : isQueued ? (
-                  <Clock className="w-4 h-4 text-[#C4B5FD] shrink-0" aria-hidden="true" />
+                  <Clock
+                    className="w-4 h-4 text-[#C4B5FD] cream:text-[#6D28D9] neon-green:text-[#2DD4BF] shrink-0 mt-0.5 sm:mt-0"
+                    aria-hidden="true"
+                  />
                 ) : (
                   <CheckCircle2
-                    className={`w-4 h-4 shrink-0 ${
-                      item.status === 'error' ? 'text-red-400' : 'text-emerald-400'
+                    className={`w-4 h-4 shrink-0 mt-0.5 sm:mt-0 ${
+                      isError
+                        ? 'text-red-400 cream:text-[#B91C1C]'
+                        : 'text-emerald-400 cream:text-[#15803D] neon-green:text-[#00E676]'
                     }`}
                     aria-hidden="true"
                   />
                 )}
 
-                <div className="min-w-0">
-                  <div className="text-xs sm:text-sm font-semibold text-[#E2E8F0] truncate">
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div
+                    className={`text-xs sm:text-sm font-semibold leading-snug break-words ${
+                      isError
+                        ? 'text-[#FCA5A5] cream:text-[#991B1B]'
+                        : isDone
+                        ? 'text-[#86EFAC] cream:text-[#166534]'
+                        : 'text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]'
+                    }`}
+                  >
                     {item.bookTitle}
                     {(isRunning || isQueued) && (
-                      <span className="ml-2 font-normal text-[#C4B5FD] tabular-nums">
+                      <span className="ml-2 font-normal text-[#C4B5FD] cream:text-[#6D28D9] neon-green:text-[#2DD4BF] tabular-nums">
                         ({item.done} / {item.total} · %{pct})
                       </span>
                     )}
                   </div>
-                  <div className="text-[11px] sm:text-xs text-[#94A3B8] truncate">
+                  <div
+                    className={`text-[11px] sm:text-xs leading-snug break-words ${
+                      isError
+                        ? 'text-[#FCA5A5]/90 cream:text-[#991B1B]/90'
+                        : isDone
+                        ? 'text-[#86EFAC]/85 cream:text-[#166534]/90'
+                        : 'text-[#94A3B8] cream:text-[#5C5147] neon-green:text-[#8AA696]'
+                    }`}
+                  >
                     {isRunning ? (
                       <>
                         {item.host !== 'unknown' ? `${item.host} · ` : ''}
@@ -336,7 +362,7 @@ export function BackgroundDownloadBanner({
                           ? `Aynı site (${item.host}) sırası bekleniyor`
                           : 'Paralel indirme sırası bekleniyor (3/3 dolu)'}
                       </>
-                    ) : item.status === 'error' ? (
+                    ) : isError ? (
                       item.errorMessage || 'İndirme sırasında hata oluştu.'
                     ) : (
                       `${item.savedCount} bölüm kütüphaneye eklendi${
@@ -356,7 +382,7 @@ export function BackgroundDownloadBanner({
                       type="button"
                       disabled={resettingJobId === item.id}
                       onClick={() => void handleForceClearAndRestart(item.id)}
-                      className="min-h-[38px] px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 text-amber-200 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap disabled:opacity-60"
+                      className="min-h-[38px] px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 text-[#FDE68A] cream:bg-[#FEF3C7] cream:hover:bg-[#FDE68A] cream:border-amber-500/50 cream:text-[#78350F] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap disabled:opacity-60"
                     >
                       <RotateCcw
                         className={`w-3.5 h-3.5 ${resettingJobId === item.id ? 'animate-spin' : ''}`}
@@ -383,7 +409,7 @@ export function BackgroundDownloadBanner({
                   <button
                     type="button"
                     onClick={() => (onStopJob ? onStopJob(item.id) : onStop())}
-                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-red-600/20 hover:bg-red-600/30 border border-red-500/40 text-red-300 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-red-600/20 hover:bg-red-600/30 border border-red-500/40 text-[#FCA5A5] cream:bg-[#FEE2E2] cream:hover:bg-[#FECACA] cream:border-red-400/60 cream:text-[#991B1B] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
                   >
                     <Square className="w-3 h-3 fill-current" aria-hidden="true" />
                     <span>{isQueued ? 'İptal' : 'Durdur'}</span>
@@ -393,7 +419,7 @@ export function BackgroundDownloadBanner({
                     type="button"
                     onClick={() => (onDismissJob ? onDismissJob(item.id) : onDismiss())}
                     aria-label="Bildirimi kapat"
-                    className="min-h-[38px] min-w-[38px] rounded-xl bg-[#1A172B] hover:bg-[#231F3A] border border-[#2A2442] text-[#94A3B8] hover:text-[#E2E8F0] inline-flex items-center justify-center transition-colors"
+                    className="min-h-[38px] min-w-[38px] rounded-xl bg-[#1A172B] hover:bg-[#231F3A] cream:bg-white/85 cream:hover:bg-white neon-green:bg-[#13201A] neon-green:hover:bg-[#1A2B23] border border-[#2A2442] cream:border-[#D8CCB8] neon-green:border-[#00E676]/25 text-[#94A3B8] hover:text-[#E2E8F0] cream:text-[#463C34] cream:hover:text-[#1A1512] neon-green:text-[#8AA696] neon-green:hover:text-[#E8F3EC] inline-flex items-center justify-center transition-colors"
                   >
                     <X className="w-4 h-4" aria-hidden="true" />
                   </button>
@@ -402,7 +428,7 @@ export function BackgroundDownloadBanner({
             </div>
 
             {isRunning && (
-              <div className="w-full h-1.5 rounded-full bg-[#09080E] border border-[#2A2442]/60 overflow-hidden">
+              <div className="w-full h-1.5 rounded-full bg-[#09080E] cream:bg-[#E2D8C8] neon-green:bg-[#070C0A] border border-[#2A2442]/60 cream:border-[#D6C9B4] neon-green:border-[#00E676]/25 overflow-hidden">
                 <div
                   className="h-full bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] rounded-full shadow-[0_0_10px_rgba(168,85,247,0.6)] transition-all duration-200"
                   style={{ width: `${pct}%` }}
@@ -414,17 +440,17 @@ export function BackgroundDownloadBanner({
       })}
 
       {canShowNotificationOptIn && (
-        <div className="flex items-center justify-between gap-3 rounded-xl bg-[#12101E]/85 border border-[#2A2442] px-3.5 py-2.5">
-          <div className="text-[11px] sm:text-xs text-[#CBD5E1] min-w-0">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-xl bg-[#12101E]/85 cream:bg-[#F3EDE2] neon-green:bg-[#0E1713]/90 border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/22 px-3.5 py-2.5">
+          <div className="text-[11px] sm:text-xs text-[#CBD5E1] cream:text-[#463C34] neon-green:text-[#CCE0D4] min-w-0 leading-snug">
             İndirme yüzdesini ekran kapalıyken bile bildirim çubuğundan canlı takip edebilirsiniz.
           </div>
           <button
             type="button"
             disabled={requestingNotif}
             onClick={() => void handleEnableNotifications()}
-            className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[#8B5CF6]/20 hover:bg-[#8B5CF6]/30 border border-[#8B5CF6]/50 text-[#E2E8F0] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            className="min-h-[36px] self-start sm:self-auto px-3 py-1.5 rounded-xl bg-[#8B5CF6]/20 hover:bg-[#8B5CF6]/30 cream:bg-[#7C3AED]/12 cream:hover:bg-[#7C3AED]/20 neon-green:bg-[#00E676]/15 neon-green:hover:bg-[#00E676]/25 border border-[#8B5CF6]/50 cream:border-[#7C3AED]/40 neon-green:border-[#00E676]/45 text-[#E2E8F0] cream:text-[#5B21B6] neon-green:text-[#E8F3EC] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
           >
-            <Bell className="w-3.5 h-3.5 text-[#A855F7]" aria-hidden="true" />
+            <Bell className="w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676]" aria-hidden="true" />
             <span>{requestingNotif ? 'İsteniyor...' : 'Bildirimde Takip Et'}</span>
           </button>
         </div>

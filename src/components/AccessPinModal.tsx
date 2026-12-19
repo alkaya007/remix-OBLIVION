@@ -75,7 +75,7 @@ export function AccessPinModal({ open, onSuccess, onCancel }: AccessPinModalProp
           />
 
           {error && (
-            <div className="px-3 py-2 rounded-xl bg-red-500/15 border border-red-500/40 text-xs text-red-200">
+            <div className="px-3 py-2 rounded-xl bg-red-500/15 cream:bg-[#FEE2E2] border border-red-500/40 cream:border-red-400/55 text-xs text-[#FCA5A5] cream:text-[#991B1B]">
               {error}
             </div>
           )}

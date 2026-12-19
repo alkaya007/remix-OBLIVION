@@ -89,24 +89,24 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="error-boundary-title"
-        className="relative z-10 w-full max-w-md rounded-2xl bg-[#12101E] border border-red-500/45 shadow-[0_18px_50px_rgba(0,0,0,0.8)] p-5 space-y-4 text-[#E2E8F0] pointer-events-auto"
+        className="relative z-10 w-full max-w-md rounded-2xl bg-[#12101E] cream:bg-[#FBF7F0] neon-green:bg-[#0E1713] border border-red-500/45 cream:border-red-300 shadow-[0_18px_50px_rgba(0,0,0,0.8)] cream:shadow-xl p-5 space-y-4 text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] pointer-events-auto"
       >
         <div className="flex items-start gap-3">
-          <div className="w-10 h-10 rounded-xl bg-red-500/15 border border-red-500/40 flex items-center justify-center shrink-0">
-            <AlertTriangle className="w-5 h-5 text-red-400" aria-hidden="true" />
+          <div className="w-10 h-10 rounded-xl bg-red-500/15 cream:bg-[#FEE2E2] border border-red-500/40 cream:border-red-300 flex items-center justify-center shrink-0">
+            <AlertTriangle className="w-5 h-5 text-red-400 cream:text-[#B91C1C]" aria-hidden="true" />
           </div>
           <div className="space-y-1 min-w-0">
             <h2
               id="error-boundary-title"
-              className="font-brand-gothic text-base font-bold text-[#F8FAFC]"
+              className="font-brand-gothic text-base font-bold text-[#F8FAFC] cream:text-[#1A1512] neon-green:text-[#F4FBF6]"
             >
               {title}
             </h2>
-            <p className="text-xs text-[#94A3B8] leading-relaxed">{description}</p>
+            <p className="text-xs text-[#94A3B8] cream:text-[#5C5147] neon-green:text-[#8AA696] leading-relaxed">{description}</p>
           </div>
         </div>
 
-        <div className="rounded-xl bg-[#09080E] border border-[#2A2442] px-3 py-2.5 text-xs font-mono text-red-300 break-words max-h-36 overflow-y-auto">
+        <div className="rounded-xl bg-[#09080E] cream:bg-[#FEE2E2] neon-green:bg-[#070C0A] border border-[#2A2442] cream:border-red-300 neon-green:border-red-500/35 px-3 py-2.5 text-xs font-mono text-[#FCA5A5] cream:text-[#991B1B] break-words max-h-36 overflow-y-auto">
           {this.state.errorName ? `${this.state.errorName}: ` : ''}
           {this.state.errorMessage || 'Bilinmeyen hata'}
         </div>
@@ -124,9 +124,9 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
           <button
             type="button"
             onClick={this.handleResetSettings}
-            className="min-h-[44px] px-4 py-2 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] border border-[#2A2442] text-[#E2E8F0] text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+            className="min-h-[44px] px-4 py-2 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] cream:bg-[#FFFFFF] cream:hover:bg-[#EFE7D9] border border-[#2A2442] cream:border-[#D8CCB8] text-[#E2E8F0] cream:text-[#241E1A] text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors"
           >
-            <RotateCcw className="w-4 h-4 text-[#A855F7] shrink-0" aria-hidden="true" />
+            <RotateCcw className="w-4 h-4 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0" aria-hidden="true" />
             <span>Ayarları Sıfırla</span>
           </button>
         </div>

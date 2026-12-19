@@ -559,8 +559,8 @@ export function TranslationPanel({
         <div
           className={`rounded-lg px-3 py-2.5 border text-xs space-y-2 ${
             scanResult.faultyCount > 0
-              ? 'bg-amber-500/10 border-amber-500/35 text-amber-100'
-              : 'bg-emerald-500/10 border-emerald-500/35 text-emerald-200'
+              ? 'bg-amber-500/12 cream:bg-[#FEF3C7] border-amber-500/40 cream:border-amber-500/45 text-[#FDE68A] cream:text-[#78350F]'
+              : 'bg-emerald-500/12 cream:bg-[#DCFCE7] border-emerald-500/35 cream:border-emerald-500/45 text-[#86EFAC] cream:text-[#166534]'
           }`}
         >
           <div className="flex items-center justify-between gap-2">
@@ -573,14 +573,14 @@ export function TranslationPanel({
 
           {scanResult.faultyCount > 0 && (
             <>
-              <div className="max-h-24 overflow-y-auto space-y-1 text-[11px] text-amber-200/90">
+              <div className="max-h-24 overflow-y-auto space-y-1 text-[11px] text-[#FDE68A]/90 cream:text-[#92400E]">
                 {scanResult.issues.slice(0, 8).map((item) => (
                   <div key={item.index} className="truncate">
                     · Böl. {item.index + 1}: {item.reason}
                   </div>
                 ))}
                 {scanResult.issues.length > 8 && (
-                  <div className="text-amber-200/70">
+                  <div className="text-[#FDE68A]/75 cream:text-[#92400E]/85">
                     +{scanResult.issues.length - 8} bölüm daha...
                   </div>
                 )}
@@ -590,7 +590,7 @@ export function TranslationPanel({
                 type="button"
                 disabled={isThisTranslating}
                 onClick={handleRepairFaultyNow}
-                className="min-h-[36px] w-full px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 text-xs font-semibold text-amber-100 inline-flex items-center justify-center gap-1.5 transition-colors"
+                className="min-h-[36px] w-full px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 cream:bg-[#D97706] cream:hover:bg-[#B45309] border border-amber-400/50 cream:border-[#B45309] text-xs font-semibold text-[#FDE68A] cream:text-white inline-flex items-center justify-center gap-1.5 transition-colors"
               >
                 <Wrench className="w-3.5 h-3.5" />
                 <span>Sadece {scanResult.faultyCount} Sorunlu Bölümü Yeniden Çevir</span>
@@ -605,21 +605,21 @@ export function TranslationPanel({
         <div
           className={`rounded-lg px-3 py-2.5 border text-xs flex items-start gap-2 ${
             apiTestResult.ok
-              ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-200'
-              : 'bg-red-500/10 border-red-500/35 text-red-200'
+              ? 'bg-emerald-500/12 cream:bg-[#DCFCE7] border-emerald-500/35 cream:border-emerald-500/45 text-[#86EFAC] cream:text-[#166534]'
+              : 'bg-red-500/12 cream:bg-[#FEE2E2] border-red-500/40 cream:border-red-400/55 text-[#FCA5A5] cream:text-[#991B1B]'
           }`}
         >
           {apiTestResult.ok ? (
-            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 cream:text-[#15803D] neon-green:text-[#00E676] shrink-0 mt-0.5" aria-hidden="true" />
           ) : (
-            <XCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" aria-hidden="true" />
+            <XCircle className="w-4 h-4 text-red-400 cream:text-[#B91C1C] shrink-0 mt-0.5" aria-hidden="true" />
           )}
           <div className="min-w-0 flex-1 space-y-1">
             {apiTestResult.ok ? (
               <>
                 <div className="font-medium leading-snug">
                   Bağlantı başarılı · Aktif model:{' '}
-                  <span className="font-mono text-emerald-300">
+                  <span className="font-mono text-emerald-300 cream:text-[#14532D] font-semibold">
                     {apiTestResult.workingModel || apiTestResult.model}
                   </span>
                   {typeof apiTestResult.latencyMs === 'number'
@@ -628,13 +628,15 @@ export function TranslationPanel({
                   {apiTestResult.keyLabel ? ` (${apiTestResult.keyLabel})` : ''}
                 </div>
                 {apiTestResult.diagnostics && apiTestResult.diagnostics.length > 1 && (
-                  <div className="space-y-0.5 pt-1 border-t border-emerald-500/20 text-[11px] font-mono text-emerald-200/80">
+                  <div className="space-y-0.5 pt-1 border-t border-emerald-500/20 cream:border-emerald-600/25 text-[11px] font-mono text-[#86EFAC]/85 cream:text-[#166534]/90">
                     {apiTestResult.diagnostics.map((d, idx) => (
                       <div key={`${d.model}-${idx}`} className="break-words leading-snug">
                         <span>{d.model}</span>
                         <span
                           className={
-                            d.status === 200 ? ' text-emerald-300 font-semibold' : ' text-amber-300'
+                            d.status === 200
+                              ? ' text-emerald-300 cream:text-[#15803D] font-semibold'
+                              : ' text-amber-300 cream:text-[#B45309] font-semibold'
                           }
                         >
                           {' '}
@@ -650,18 +652,18 @@ export function TranslationPanel({
               <>
                 <div className="font-medium leading-snug">{apiTestResult.error}</div>
                 {apiTestResult.diagnostics && apiTestResult.diagnostics.length > 0 ? (
-                  <div className="space-y-1 pt-1 border-t border-red-500/25 text-[11px] font-mono text-red-200/90">
+                  <div className="space-y-1 pt-1 border-t border-red-500/25 cream:border-red-400/35 text-[11px] font-mono text-[#FCA5A5]/90 cream:text-[#991B1B]">
                     {apiTestResult.diagnostics.map((d, idx) => (
                       <div key={`${d.model}-${idx}`} className="break-words leading-snug">
-                        <span className="text-red-100 font-semibold">{d.model}</span>
-                        <span className="text-red-300"> [{d.status}]</span>
-                        {d.message ? <span className="text-red-200/80">: {d.message}</span> : null}
+                        <span className="text-red-100 cream:text-[#7F1D1D] font-semibold">{d.model}</span>
+                        <span className="text-red-300 cream:text-[#B91C1C]"> [{d.status}]</span>
+                        {d.message ? <span className="text-[#FCA5A5]/85 cream:text-[#991B1B]/90">: {d.message}</span> : null}
                       </div>
                     ))}
                   </div>
                 ) : (
                   (apiTestResult.code || apiTestResult.detail) && (
-                    <div className="text-[11px] font-mono text-red-200/80 break-words">
+                    <div className="text-[11px] font-mono text-[#FCA5A5]/85 cream:text-[#991B1B] break-words">
                       {apiTestResult.code ? `[${apiTestResult.code}] ` : ''}
                       {apiTestResult.detail || ''}
                     </div>

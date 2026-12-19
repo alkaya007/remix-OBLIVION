@@ -1136,15 +1136,15 @@ export function WebScraperScreen({
                 </div>
 
                 {htmlFetchBlockedWarning && (
-                  <div className="rounded-xl bg-amber-500/10 border border-amber-500/40 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-                    <div className="flex items-start gap-2 text-xs text-amber-200 leading-relaxed">
-                      <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
+                  <div className="rounded-xl bg-amber-500/12 cream:bg-[#FEF3C7] neon-green:bg-amber-500/10 border border-amber-500/40 cream:border-amber-500/45 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                    <div className="flex items-start gap-2 text-xs text-[#FDE68A] cream:text-[#78350F] leading-relaxed">
+                      <AlertTriangle className="w-4 h-4 text-amber-400 cream:text-[#B45309] shrink-0 mt-0.5" aria-hidden="true" />
                       <span>{htmlFetchBlockedWarning}</span>
                     </div>
                     <button
                       type="button"
                       onClick={openBookmarkletPanel}
-                      className="min-h-[34px] px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#09080E] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 self-start sm:self-center"
+                      className="min-h-[34px] px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#09080E] cream:bg-[#D97706] cream:hover:bg-[#B45309] cream:text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 self-start sm:self-center"
                     >
                       <Terminal className="w-3.5 h-3.5" />
                       <span>Yer İmine Git</span>
@@ -1236,14 +1236,14 @@ export function WebScraperScreen({
 
         {/* CAPTCHA / 403 Blocked Fallback Prompt */}
         {blockedPromptError && (
-          <div className="bg-amber-500/10 backdrop-blur-md border border-amber-500/35 rounded-2xl p-4 space-y-3">
+          <div className="bg-amber-500/12 cream:bg-[#FEF3C7] neon-green:bg-amber-500/10 backdrop-blur-md border border-amber-500/40 cream:border-amber-500/45 rounded-2xl p-4 space-y-3 shadow-sm">
             <div className="flex items-start gap-3">
-              <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
+              <AlertTriangle className="w-5 h-5 text-amber-400 cream:text-[#B45309] shrink-0 mt-0.5" aria-hidden="true" />
               <div className="space-y-1">
-                <h2 className="text-sm font-semibold text-amber-200">
+                <h2 className="text-sm font-semibold text-[#FDE68A] cream:text-[#78350F]">
                   Site CAPTCHA veya Cloudflare Engeli (403/503) Uyguluyor
                 </h2>
-                <p className="text-xs text-amber-100/80 leading-relaxed">
+                <p className="text-xs text-[#FDE68A]/85 cream:text-[#92400E] leading-relaxed">
                   {blockedPromptError} Engeli aşmak için tarayıcınızdan kopyaladığınız sayfa
                   HTML'ini yapıştırabilir veya doğrudan Chrome oturumunuzla çeken Yer İmi
                   (Bookmarklet) kodunu kopyalayabilirsiniz.
@@ -1251,7 +1251,7 @@ export function WebScraperScreen({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2.5 pl-8">
+            <div className="flex flex-wrap items-center gap-2.5 sm:pl-8">
               <button
                 type="button"
                 onClick={() => void handleCopyBookmarklet()}
@@ -1264,7 +1264,7 @@ export function WebScraperScreen({
               <button
                 type="button"
                 onClick={switchToHtmlPasteFallback}
-                className="min-h-[42px] px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#09080E] text-xs sm:text-sm font-semibold inline-flex items-center gap-2 transition-colors whitespace-nowrap"
+                className="min-h-[42px] px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#09080E] cream:bg-[#D97706] cream:hover:bg-[#B45309] cream:text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-2 transition-colors whitespace-nowrap"
               >
                 <Code2 className="w-4 h-4" />
                 <span>Sayfa HTML'ini Yapıştır</span>
@@ -1273,9 +1273,9 @@ export function WebScraperScreen({
               <button
                 type="button"
                 onClick={openBookmarkletPanel}
-                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] border border-[#2A2442] text-[#E2E8F0] text-xs sm:text-sm font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap"
+                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] cream:bg-white cream:hover:bg-[#EFE7D9] border border-[#2A2442] cream:border-amber-500/40 text-[#E2E8F0] cream:text-[#78350F] text-xs sm:text-sm font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap"
               >
-                <Terminal className="w-4 h-4 text-[#A855F7]" />
+                <Terminal className="w-4 h-4 text-[#A855F7] cream:text-[#7C3AED]" />
                 <span>Kullanım Rehberini Aç</span>
               </button>
             </div>
@@ -1558,10 +1558,10 @@ export function WebScraperScreen({
               </div>
 
               {importedPackageResult && (
-                <div className="bg-emerald-500/10 border border-emerald-500/30 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="bg-emerald-500/12 cream:bg-[#DCFCE7] border border-emerald-500/35 cream:border-emerald-500/45 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                    <span className="text-xs sm:text-sm font-medium text-emerald-200 truncate">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 cream:text-[#15803D] neon-green:text-[#00E676] shrink-0" />
+                    <span className="text-xs sm:text-sm font-medium text-[#86EFAC] cream:text-[#166534] break-words">
                       {importedPackageResult.title} ({importedPackageResult.chapterCount} bölüm)
                       kütüphaneye eklendi
                     </span>
@@ -1570,7 +1570,7 @@ export function WebScraperScreen({
                     <button
                       type="button"
                       onClick={() => onOpenBookInLibrary(importedPackageResult.bookId)}
-                      className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                      className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 cream:bg-[#15803D] cream:hover:bg-[#166534] neon-green:bg-[#00E676] neon-green:hover:bg-[#2DD4BF] text-white neon-green:text-[#04130B] text-xs font-semibold inline-flex items-center gap-1.5"
                     >
                       <BookOpen className="w-3.5 h-3.5" />
                       <span>Hemen Oku</span>
@@ -1608,18 +1608,18 @@ export function WebScraperScreen({
         {completedNewJobs.map((finishedJob) => (
           <div
             key={`completed_${finishedJob.id}`}
-            className="bg-emerald-500/10 backdrop-blur-md border border-emerald-500/30 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+            className="bg-emerald-500/12 cream:bg-[#DCFCE7] neon-green:bg-emerald-500/12 backdrop-blur-md border border-emerald-500/35 cream:border-emerald-500/45 neon-green:border-[#00E676]/40 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm"
           >
             <div className="flex items-start gap-3">
-              <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+              <CheckCircle2 className="w-5 h-5 text-emerald-400 cream:text-[#15803D] neon-green:text-[#00E676] shrink-0 mt-0.5" />
               <div className="space-y-0.5">
-                <div className="text-sm font-semibold text-emerald-200">
+                <div className="text-sm font-semibold text-[#86EFAC] cream:text-[#166534]">
                   {finishedJob.bookTitle}{' '}
                   {finishedJob.status === 'stopped'
                     ? 'kısmen kütüphaneye kaydedildi'
                     : 'kütüphaneye eklendi'}
                 </div>
-                <div className="text-xs text-emerald-300/80 tabular-nums">
+                <div className="text-xs text-[#86EFAC]/85 cream:text-[#166534]/90 tabular-nums">
                   {finishedJob.savedCount} bölüm kütüphanede hazır
                   {finishedJob.failedCount > 0
                     ? ` · ${finishedJob.failedCount} eksik bölüm (kitap detayından yeniden denenebilir)`

@@ -515,26 +515,78 @@ html[data-theme="cream"] .reader-content .oblivion-hl-emerald {
   html[data-theme="cream"] .text-\[\#A855F7\]:not([class*="cream:text-"]) {
     color: #7c3aed;
   }
+  html[data-theme="cream"] .text-\[\#F8FAFC\]:not([class*="cream:text-"]) {
+    color: #1a1512;
+  }
   html[data-theme="cream"] .text-emerald-300:not([class*="cream:text-"]),
-  html[data-theme="cream"] .text-emerald-200:not([class*="cream:text-"]) {
-    color: #047857;
+  html[data-theme="cream"] .text-emerald-200:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-emerald-100:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-emerald-300\/80:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-emerald-200\/80:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-emerald-400\/90:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-green-200:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-green-300:not([class*="cream:text-"]) {
+    color: #166534;
   }
   html[data-theme="cream"] .text-emerald-400:not([class*="cream:text-"]) {
-    color: #059669;
+    color: #15803d;
   }
-  html[data-theme="cream"] .text-amber-300:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-amber-100:not([class*="cream:text-"]),
   html[data-theme="cream"] .text-amber-200:not([class*="cream:text-"]),
-  html[data-theme="cream"] .text-amber-100:not([class*="cream:text-"]) {
+  html[data-theme="cream"] .text-amber-300:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-yellow-200:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-yellow-300:not([class*="cream:text-"]) {
+    color: #78350f;
+  }
+  html[data-theme="cream"] .text-amber-100\/80:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-amber-200\/90:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-amber-200\/80:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-amber-200\/75:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-amber-200\/70:not([class*="cream:text-"]) {
+    color: #92400e;
+  }
+  html[data-theme="cream"] .text-amber-400:not([class*="cream:text-"]) {
     color: #b45309;
   }
-  html[data-theme="cream"] .text-red-300:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-red-100:not([class*="cream:text-"]),
   html[data-theme="cream"] .text-red-200:not([class*="cream:text-"]),
-  html[data-theme="cream"] .text-rose-300:not([class*="cream:text-"]),
-  html[data-theme="cream"] .text-rose-200:not([class*="cream:text-"]) {
-    color: #b91c1c;
+  html[data-theme="cream"] .text-red-300:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-red-200\/90:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-red-200\/80:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-red-300\/90:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-rose-100:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-rose-200:not([class*="cream:text-"]),
+  html[data-theme="cream"] .text-rose-300:not([class*="cream:text-"]) {
+    color: #991b1b;
   }
   html[data-theme="cream"] .text-red-400:not([class*="cream:text-"]) {
-    color: #dc2626;
+    color: #b91c1c;
+  }
+  html[data-theme="cream"] .bg-amber-500\/10:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-amber-500\/12:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-amber-500\/15:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-amber-500\/18:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-amber-500\/20:not([class*="cream:bg-"]) {
+    background-color: #fef3c7;
+  }
+  html[data-theme="cream"] .bg-red-500\/10:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-red-500\/12:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-red-500\/15:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-red-500\/18:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-red-600\/20:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-red-600\/25:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-rose-500\/15:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-rose-500\/20:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-\[\#26121A\]\/90:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-\[\#2c121b\]\/95:not([class*="cream:bg-"]) {
+    background-color: #fee2e2;
+  }
+  html[data-theme="cream"] .bg-emerald-500\/10:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-emerald-500\/12:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-emerald-500\/15:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-emerald-600\/20:not([class*="cream:bg-"]),
+  html[data-theme="cream"] .bg-emerald-600\/25:not([class*="cream:bg-"]) {
+    background-color: #dcfce7;
   }
   html[data-theme="cream"] .bg-\[\#2A2442\]:not([class*="cream:bg-"]) {
     background-color: #d6cab8;

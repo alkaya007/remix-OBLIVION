@@ -279,9 +279,18 @@ export function ReaderScreen({
   const headerRef = useRef<HTMLElement>(null);
   const footerRef = useRef<HTMLElement>(null);
   const isExitingToDetailRef = useRef(false);
+  const isSlideAnimatingRef = useRef(false);
   const snapBackTimerRef = useRef<number | null>(null);
+  const exitSlideTimerRef = useRef<number | null>(null);
   const onBackSlideUpdateRef = useRef(onBackSlideUpdate);
   onBackSlideUpdateRef.current = onBackSlideUpdate;
+  const onOpenBookDetailRef = useRef(onOpenBookDetail);
+  onOpenBookDetailRef.current = onOpenBookDetail;
+  const onBackToLibraryRef = useRef(onBackToLibrary);
+  onBackToLibraryRef.current = onBackToLibrary;
+  const isOverlayOpenRef = useRef(false);
+  const cancelLongPressRef = useRef<() => void>(() => {});
+  const triggerSlideToBookDetailRef = useRef<(fromActiveDrag?: boolean) => void>(() => {});
   const paragraphElementsRef = useRef<HTMLElement[]>([]);
   const paragraphTextsRef = useRef<string[]>([]);
   const activeParagraphIndexRef = useRef<number>(-1);
@@ -1284,26 +1293,21 @@ export function ReaderScreen({
     const bodyEl = readerBodySlideRef.current;
     const headerEl = headerRef.current;
     const footerEl = footerRef.current;
+    const clampedPx = Math.max(0, offsetPx);
 
     if (bodyEl) {
       bodyEl.style.transition = transitionCss;
-      bodyEl.style.transform = offsetPx > 0 ? `translate3d(${offsetPx}px, 0, 0)` : '';
+      bodyEl.style.transform = `translate3d(${clampedPx}px, 0, 0)`;
       bodyEl.style.boxShadow =
-        offsetPx > 0 ? '-18px 0 42px rgba(0, 0, 0, 0.36)' : '';
+        clampedPx > 0 ? '-14px 0 36px rgba(0, 0, 0, 0.34)' : '';
     }
     if (headerEl) {
       headerEl.style.transition = transitionCss;
-      headerEl.style.transform =
-        offsetPx > 0
-          ? `translate3d(${offsetPx}px, ${barsHiddenRef.current ? '-100%' : '0px'}, 0)`
-          : '';
+      headerEl.style.transform = `translate3d(${clampedPx}px, ${barsHiddenRef.current ? '-100%' : '0px'}, 0)`;
     }
     if (footerEl) {
       footerEl.style.transition = transitionCss;
-      footerEl.style.transform =
-        offsetPx > 0
-          ? `translate3d(${offsetPx}px, ${barsHiddenRef.current ? '100%' : '0px'}, 0)`
-          : '';
+      footerEl.style.transform = `translate3d(${clampedPx}px, ${barsHiddenRef.current ? '100%' : '0px'}, 0)`;
     }
   }, []);
 
@@ -1330,9 +1334,14 @@ export function ReaderScreen({
     (fromActiveDrag = false) => {
       if (isExitingToDetailRef.current) return;
       isExitingToDetailRef.current = true;
+      isSlideAnimatingRef.current = true;
       if (snapBackTimerRef.current) {
         window.clearTimeout(snapBackTimerRef.current);
         snapBackTimerRef.current = null;
+      }
+      if (exitSlideTimerRef.current) {
+        window.clearTimeout(exitSlideTimerRef.current);
+        exitSlideTimerRef.current = null;
       }
 
       setThemeMenuOpen(false);
@@ -1352,15 +1361,32 @@ export function ReaderScreen({
       const viewportW = window.innerWidth || document.documentElement.clientWidth || 390;
       const SLIDE_TRANSITION = 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1)';
 
+      let finished = false;
+      const bodyEl = readerBodySlideRef.current;
       const finishNavigation = () => {
+        if (finished) return;
+        finished = true;
+        if (exitSlideTimerRef.current) {
+          window.clearTimeout(exitSlideTimerRef.current);
+          exitSlideTimerRef.current = null;
+        }
+        if (bodyEl) {
+          bodyEl.removeEventListener('transitionend', onTransitionEnd);
+        }
         void savePromise.finally(() => {
+          isSlideAnimatingRef.current = false;
           onBackSlideUpdateRef.current?.({ active: false, progress: 0, transition: 'none' });
-          if (onOpenBookDetail) {
-            onOpenBookDetail();
+          if (onOpenBookDetailRef.current) {
+            onOpenBookDetailRef.current();
           } else {
-            onBackToLibrary();
+            onBackToLibraryRef.current();
           }
         });
+      };
+
+      const onTransitionEnd = (ev: TransitionEvent) => {
+        if (ev.target !== bodyEl || ev.propertyName !== 'transform') return;
+        finishNavigation();
       };
 
       if (reduced) {
@@ -1369,13 +1395,17 @@ export function ReaderScreen({
       }
 
       const startExitSlide = () => {
+        if (bodyEl) {
+          bodyEl.addEventListener('transitionend', onTransitionEnd);
+        }
         applyReaderSlideVisual(viewportW, SLIDE_TRANSITION);
         onBackSlideUpdateRef.current?.({
           active: true,
           progress: 1,
           transition: SLIDE_TRANSITION
         });
-        window.setTimeout(finishNavigation, 320);
+        // Safety fallback (360ms max) in case transitionend never fires
+        exitSlideTimerRef.current = window.setTimeout(finishNavigation, 360);
       };
 
       if (fromActiveDrag) {
@@ -1387,8 +1417,10 @@ export function ReaderScreen({
         });
       }
     },
-    [applyReaderSlideVisual, clearParagraphHighlight, onBackToLibrary, onOpenBookDetail, saveCurrentProgress]
+    [applyReaderSlideVisual, clearParagraphHighlight, saveCurrentProgress]
   );
+
+  triggerSlideToBookDetailRef.current = triggerSlideToBookDetail;
 
   // History API Back Navigation layers for reader screen and its menus/modals
   useBackHistory('reader-screen', true, () => {
@@ -1815,8 +1847,18 @@ export function ReaderScreen({
     longPressStartRef.current = null;
   }, []);
 
-  // Conflict-safe horizontal gestures:
-  // - Right drag: finger-tracking slide ("a efekti") directly back to full Book Details screen
+  isOverlayOpenRef.current =
+    drawerOpen ||
+    searchOpen ||
+    themeMenuOpen ||
+    translateMenuOpen ||
+    historyModalOpen ||
+    Boolean(highlightPickerTarget) ||
+    ttsSnapshot.playerExpanded;
+  cancelLongPressRef.current = cancelLongPress;
+
+  // Conflict-safe horizontal gestures (stable deps so parent re-renders NEVER interrupt an active drag):
+  // - Right drag: 1:1 finger-tracking slide ("a efekti") directly back to full Book Details screen
   // - Left swipe: open right Chapters drawer cleanly (100% preserved)
   useEffect(() => {
     const container = readerSectionRef.current;
@@ -1834,48 +1876,101 @@ export function ReaderScreen({
     let lastLeftDx = 0;
     let lastLeftDy = 0;
     let viewportW = 0;
+    let activeSnapEndHandler: ((ev: TransitionEvent) => void) | null = null;
 
     const hasActiveTextSelection = () => {
       const sel = window.getSelection();
       return Boolean(sel && sel.toString().trim().length > 0);
     };
 
-    const isOverlayOpen = () =>
-      drawerOpen ||
-      searchOpen ||
-      themeMenuOpen ||
-      translateMenuOpen ||
-      historyModalOpen ||
-      Boolean(highlightPickerTarget) ||
-      ttsSnapshot.playerExpanded;
+    const hasOpenModalDialog = () =>
+      Boolean(
+        document.querySelector(
+          '[role="dialog"][aria-modal="true"]:not([aria-hidden="true"]), [role="alertdialog"][aria-modal="true"]:not([aria-hidden="true"])'
+        )
+      );
+
+    const isInsideHorizontalScrollable = (target: HTMLElement | null): boolean => {
+      let node: HTMLElement | null = target;
+      while (node && node !== container && node !== document.body) {
+        if (node.scrollWidth > node.clientWidth + 4) {
+          const style = window.getComputedStyle(node);
+          if (style.overflowX === 'auto' || style.overflowX === 'scroll') {
+            return true;
+          }
+        }
+        node = node.parentElement;
+      }
+      return false;
+    };
+
+    const clearPendingSnapBack = () => {
+      if (snapBackTimerRef.current) {
+        window.clearTimeout(snapBackTimerRef.current);
+        snapBackTimerRef.current = null;
+      }
+      const bodyEl = readerBodySlideRef.current;
+      if (bodyEl && activeSnapEndHandler) {
+        bodyEl.removeEventListener('transitionend', activeSnapEndHandler);
+        activeSnapEndHandler = null;
+      }
+    };
 
     const snapBackRightSlide = () => {
+      clearPendingSnapBack();
+      isSlideAnimatingRef.current = true;
+      lastRightPx = 0;
+
       const reduced =
         typeof window !== 'undefined' &&
         Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
       const trans = reduced ? 'none' : SLIDE_TRANSITION;
+      const bodyEl = readerBodySlideRef.current;
+
+      let settled = false;
+      const settleSnapBack = () => {
+        if (settled) return;
+        settled = true;
+        clearPendingSnapBack();
+        isSlideAnimatingRef.current = false;
+        if (!isExitingToDetailRef.current) {
+          clearReaderSlideVisual();
+          onBackSlideUpdateRef.current?.({ active: false, progress: 0, transition: 'none' });
+        }
+      };
+
+      if (reduced || !bodyEl) {
+        settleSnapBack();
+        return;
+      }
+
+      activeSnapEndHandler = (ev: TransitionEvent) => {
+        if (ev.target !== bodyEl || ev.propertyName !== 'transform') return;
+        settleSnapBack();
+      };
+      bodyEl.addEventListener('transitionend', activeSnapEndHandler);
+
       applyReaderSlideVisual(0, trans);
       onBackSlideUpdateRef.current?.({ active: true, progress: 0, transition: trans });
-      if (snapBackTimerRef.current) {
-        window.clearTimeout(snapBackTimerRef.current);
+
+      // Safety fallback (360ms max) guarantees animation lock & inline styles always clear
+      snapBackTimerRef.current = window.setTimeout(settleSnapBack, 360);
+    };
+
+    const forceCancelActiveDrag = () => {
+      if (mode === 'right-slide') {
+        mode = 'idle';
+        snapBackRightSlide();
+        return;
       }
-      snapBackTimerRef.current = window.setTimeout(
-        () => {
-          snapBackTimerRef.current = null;
-          if (!isExitingToDetailRef.current) {
-            clearReaderSlideVisual();
-            onBackSlideUpdateRef.current?.({ active: false, progress: 0, transition: 'none' });
-          }
-        },
-        reduced ? 0 : 330
-      );
+      mode = 'idle';
     };
 
     const onTouchStart = (e: TouchEvent) => {
       mode = 'idle';
-      if (isExitingToDetailRef.current) return;
+      if (isExitingToDetailRef.current || isSlideAnimatingRef.current) return;
       if (e.touches.length !== 1) return;
-      if (isOverlayOpen()) return;
+      if (isOverlayOpenRef.current || hasOpenModalDialog()) return;
       if (hasActiveTextSelection()) return;
 
       const target = e.target as HTMLElement | null;
@@ -1886,12 +1981,15 @@ export function ReaderScreen({
       ) {
         return;
       }
+      if (isInsideHorizontalScrollable(target)) {
+        return;
+      }
 
       const touch = e.touches[0];
       viewportW = window.innerWidth || document.documentElement.clientWidth || 0;
       if (viewportW <= 0) return;
       // Edge guard: keep Android system back-edge gesture free
-      if (touch.clientX < 20 || touch.clientX > viewportW - 20) {
+      if (touch.clientX < 18 || touch.clientX > viewportW - 18) {
         return;
       }
 
@@ -1908,8 +2006,7 @@ export function ReaderScreen({
     const onTouchMove = (e: TouchEvent) => {
       if (mode === 'idle' || mode === 'vertical') return;
       if (isExitingToDetailRef.current || e.touches.length !== 1) {
-        if (mode === 'right-slide') snapBackRightSlide();
-        mode = 'idle';
+        forceCancelActiveDrag();
         return;
       }
 
@@ -1924,20 +2021,17 @@ export function ReaderScreen({
           return;
         }
 
-        // Lock vertical immediately so chapter reading scroll stays 100% native
+        // Strict vertical-first lock so chapter reading scroll stays 100% native
         if (absY >= absX) {
           mode = 'vertical';
           return;
         }
 
         // Horizontal gesture confirmed: cancel any pending paragraph long-press
-        cancelLongPress();
+        cancelLongPressRef.current();
 
         if (dx > 0) {
-          if (snapBackTimerRef.current) {
-            window.clearTimeout(snapBackTimerRef.current);
-            snapBackTimerRef.current = null;
-          }
+          clearPendingSnapBack();
           mode = 'right-slide';
           lockOffsetX = dx;
           onBackSlideUpdateRef.current?.({ active: true, progress: 0, transition: 'none' });
@@ -1975,17 +2069,18 @@ export function ReaderScreen({
 
       if (currentMode === 'right-slide') {
         const elapsedMs = Math.max(1, Date.now() - startTime);
-        const distanceThreshold = Math.min(75, Math.round(viewportW * 0.22));
-        const isQuickFlick = lastRightPx >= 42 && elapsedMs < 260;
+        const distanceThreshold = Math.min(70, Math.round(viewportW * 0.2));
+        const isQuickFlick = lastRightPx >= 38 && elapsedMs < 260;
 
         if (
           !cancelled &&
-          !isOverlayOpen() &&
+          !isOverlayOpenRef.current &&
+          !hasOpenModalDialog() &&
           !hasActiveTextSelection() &&
           (lastRightPx >= distanceThreshold || isQuickFlick)
         ) {
-          cancelLongPress();
-          triggerSlideToBookDetail(true);
+          cancelLongPressRef.current();
+          triggerSlideToBookDetailRef.current(true);
         } else {
           snapBackRightSlide();
         }
@@ -1993,9 +2088,9 @@ export function ReaderScreen({
       }
 
       if (currentMode === 'left-drawer' && !cancelled) {
-        if (isOverlayOpen() || hasActiveTextSelection()) return;
+        if (isOverlayOpenRef.current || hasOpenModalDialog() || hasActiveTextSelection()) return;
         if (lastLeftDx <= -65 && Math.abs(lastLeftDx) > Math.abs(lastLeftDy) * 1.6) {
-          cancelLongPress();
+          cancelLongPressRef.current();
           setThemeMenuOpen(false);
           setTranslateMenuOpen(false);
           setDrawerOpen(true);
@@ -2005,35 +2100,36 @@ export function ReaderScreen({
 
     const onTouchEnd = () => finishTouch(false);
     const onTouchCancel = () => finishTouch(true);
+    const onPointerCancel = () => forceCancelActiveDrag();
+    const onWindowBlur = () => forceCancelActiveDrag();
+    const onVisibilityChange = () => {
+      if (document.hidden) forceCancelActiveDrag();
+    };
 
     container.addEventListener('touchstart', onTouchStart, { passive: true });
     container.addEventListener('touchmove', onTouchMove, { passive: false });
     container.addEventListener('touchend', onTouchEnd, { passive: true });
     container.addEventListener('touchcancel', onTouchCancel, { passive: true });
+    window.addEventListener('pointercancel', onPointerCancel, { passive: true });
+    window.addEventListener('blur', onWindowBlur);
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     return () => {
       container.removeEventListener('touchstart', onTouchStart);
       container.removeEventListener('touchmove', onTouchMove);
       container.removeEventListener('touchend', onTouchEnd);
       container.removeEventListener('touchcancel', onTouchCancel);
-      if (snapBackTimerRef.current) {
-        window.clearTimeout(snapBackTimerRef.current);
-        snapBackTimerRef.current = null;
+      window.removeEventListener('pointercancel', onPointerCancel);
+      window.removeEventListener('blur', onWindowBlur);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      clearPendingSnapBack();
+      if (exitSlideTimerRef.current) {
+        window.clearTimeout(exitSlideTimerRef.current);
+        exitSlideTimerRef.current = null;
       }
+      isSlideAnimatingRef.current = false;
     };
-  }, [
-    applyReaderSlideVisual,
-    cancelLongPress,
-    clearReaderSlideVisual,
-    drawerOpen,
-    highlightPickerTarget,
-    historyModalOpen,
-    searchOpen,
-    themeMenuOpen,
-    translateMenuOpen,
-    triggerSlideToBookDetail,
-    ttsSnapshot.playerExpanded
-  ]);
+  }, [applyReaderSlideVisual, clearReaderSlideVisual]);
 
   const handleArticlePointerDown = (e: React.PointerEvent<HTMLElement>) => {
     if (e.button !== 0) return;
@@ -2387,7 +2483,7 @@ export function ReaderScreen({
                     <button
                       type="button"
                       onClick={handleCancelRetranslateCurrentChapter}
-                      className="shrink-0 px-2 py-0.5 rounded-md bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-[11px] font-medium text-rose-200 transition-colors"
+                      className="shrink-0 px-2 py-0.5 rounded-md bg-rose-500/20 hover:bg-rose-500/30 cream:bg-[#FEE2E2] cream:hover:bg-[#FECACA] border border-rose-400/40 cream:border-red-400/60 text-[11px] font-medium text-[#FCA5A5] cream:text-[#991B1B] transition-colors"
                     >
                       İptal
                     </button>
@@ -2413,7 +2509,7 @@ export function ReaderScreen({
               {retranslateError && (
                 <div
                   role="alert"
-                  className="px-2.5 py-1.5 rounded-lg bg-rose-500/15 border border-rose-400/35 text-[11px] text-rose-200 leading-snug"
+                  className="px-2.5 py-1.5 rounded-lg bg-rose-500/15 cream:bg-[#FEE2E2] border border-rose-400/35 cream:border-red-400/55 text-[11px] text-[#FCA5A5] cream:text-[#991B1B] leading-snug"
                 >
                   {retranslateError}
                 </div>
@@ -2707,12 +2803,12 @@ export function ReaderScreen({
                   </div>
                 </div>
               ) : instantStatus === 'error' ? (
-                <div className="flex flex-wrap items-center gap-2 text-[11px] text-amber-200">
+                <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#FDE68A] cream:text-[#78350F]">
                   <span>{instantError || 'Anlık çeviri yapılamadı.'}</span>
                   <button
                     type="button"
                     onClick={() => setInstantRetryNonce((n) => n + 1)}
-                    className="min-h-[26px] px-2 py-0.5 rounded-md bg-amber-500/18 hover:bg-amber-500/28 border border-amber-400/40 text-[11px] font-medium text-amber-100 transition-colors"
+                    className="min-h-[26px] px-2 py-0.5 rounded-md bg-amber-500/18 hover:bg-amber-500/28 cream:bg-[#FEF3C7] cream:hover:bg-[#FDE68A] border border-amber-400/40 cream:border-amber-500/50 text-[11px] font-medium text-[#FDE68A] cream:text-[#78350F] transition-colors"
                   >
                     Tekrar Dene
                   </button>

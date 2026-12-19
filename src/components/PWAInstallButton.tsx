@@ -114,9 +114,9 @@ export function OfflineIndicator() {
     <div
       role="status"
       aria-live="polite"
-      className="fixed bottom-[calc(70px+var(--safe-bottom))] md:bottom-4 left-3 z-30 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#12101E]/95 border border-amber-500/45 text-amber-200 text-[11px] font-medium shadow-lg backdrop-blur-md pointer-events-none"
+      className="fixed bottom-[calc(70px+var(--safe-bottom))] md:bottom-4 left-3 z-30 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#12101E]/95 cream:bg-[#FEF3C7]/96 neon-green:bg-[#0E1713]/95 border border-amber-500/45 cream:border-amber-500/50 neon-green:border-amber-400/45 text-[#FDE68A] cream:text-[#78350F] text-[11px] font-medium shadow-lg backdrop-blur-md pointer-events-none"
     >
-      <WifiOff className="w-3.5 h-3.5 text-amber-400 shrink-0" aria-hidden="true" />
+      <WifiOff className="w-3.5 h-3.5 text-amber-400 cream:text-[#B45309] shrink-0" aria-hidden="true" />
       <span>Çevrimdışı Mod — Önbellek kullanılıyor</span>
     </div>
   );

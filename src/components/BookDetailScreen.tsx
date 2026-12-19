@@ -64,8 +64,16 @@ const HIGHLIGHT_DOT_COLORS: Record<HighlightColor, string> = {
   emerald: 'bg-emerald-500'
 };
 
+export interface DetailToReaderSlideState {
+  active: boolean;
+  progress: number;
+  transition: string;
+  previewChapterIndex?: number | null;
+}
+
 interface BookDetailScreenProps {
   book: Book;
+  isUnderlay?: boolean;
   checkingUpdates?: boolean;
   recapAvailable?: boolean;
   backgroundJob?: BackgroundDownloadJob | null;
@@ -105,6 +113,7 @@ interface BookDetailScreenProps {
   onOpenEditor: () => void;
   onContinueReading: () => void;
   onJumpToReaderTarget: (target: ReaderJumpTarget) => void;
+  onReaderSlideUpdate?: (state: DetailToReaderSlideState) => void;
   onProgressUpdated?: (progress: ReadingProgressRecord | null) => void;
   onRemoveHighlight: (chapterIndex: number, paragraphIndex: number) => Promise<void>;
   onShowToast?: (message: string, isError?: boolean) => void;
@@ -153,6 +162,7 @@ function resizeImageToBlob(file: File, maxWidth = 400, quality = 0.8): Promise<B
 
 export function BookDetailScreen({
   book,
+  isUnderlay = false,
   checkingUpdates = false,
   recapAvailable = false,
   backgroundJob = null,
@@ -179,6 +189,7 @@ export function BookDetailScreen({
   onOpenEditor,
   onContinueReading,
   onJumpToReaderTarget,
+  onReaderSlideUpdate,
   onProgressUpdated,
   onRemoveHighlight,
   onShowToast
@@ -204,6 +215,25 @@ export function BookDetailScreen({
   const [chaptersLoading, setChaptersLoading] = useState(true);
   const [chapterSearchQuery, setChapterSearchQuery] = useState('');
 
+  const detailSectionRef = useRef<HTMLElement>(null);
+  const detailSlideBodyRef = useRef<HTMLDivElement>(null);
+  const detailBottomCtaRef = useRef<HTMLDivElement>(null);
+  const isExitingToReaderRef = useRef(false);
+  const isSlideAnimatingRef = useRef(false);
+  const snapBackTimerRef = useRef<number | null>(null);
+  const exitSlideTimerRef = useRef<number | null>(null);
+  const onReaderSlideUpdateRef = useRef(onReaderSlideUpdate);
+  onReaderSlideUpdateRef.current = onReaderSlideUpdate;
+  const onContinueReadingRef = useRef(onContinueReading);
+  onContinueReadingRef.current = onContinueReading;
+  const onJumpToReaderTargetRef = useRef(onJumpToReaderTarget);
+  onJumpToReaderTargetRef.current = onJumpToReaderTarget;
+  const canSwipeToReaderRef = useRef(false);
+  const isOverlayOpenRef = useRef(false);
+  const triggerSlideToReaderRef = useRef<
+    (target?: ReaderJumpTarget | null, fromActiveDrag?: boolean) => void
+  >(() => {});
+
   const coverInputRef = useRef<HTMLInputElement>(null);
   const appendInputRef = useRef<HTMLInputElement>(null);
   const saveTimerRef = useRef<number | null>(null);
@@ -211,9 +241,9 @@ export function BookDetailScreen({
   const settingsSectionRef = useRef<HTMLElement>(null);
   const chapterRowRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
 
-  useBackHistory('detail-search', searchOpen, () => setSearchOpen(false));
-  useBackHistory('detail-history', historyModalOpen, () => setHistoryModalOpen(false));
-  useBackHistory('detail-recap', recapOpen, () => setRecapOpen(false));
+  useBackHistory('detail-search', !isUnderlay && searchOpen, () => setSearchOpen(false));
+  useBackHistory('detail-history', !isUnderlay && historyModalOpen, () => setHistoryModalOpen(false));
+  useBackHistory('detail-recap', !isUnderlay && recapOpen, () => setRecapOpen(false));
 
   useEffect(() => {
     setTitle(book.title);
@@ -290,8 +320,402 @@ export function BookDetailScreen({
   useEffect(() => {
     setChapterSearchQuery('');
     chapterRowRefs.current.clear();
-    FenrirDB.touchBookActivity(book.id);
-  }, [book.id]);
+    if (!isUnderlay) {
+      FenrirDB.touchBookActivity(book.id);
+    }
+  }, [book.id, isUnderlay]);
+
+  const applyDetailSlideVisual = useCallback((offsetPx: number, transitionCss: string) => {
+    const bodyEl = detailSlideBodyRef.current;
+    const ctaEl = detailBottomCtaRef.current;
+    const clampedPx = Math.min(0, offsetPx);
+
+    if (bodyEl) {
+      bodyEl.style.transition = transitionCss;
+      bodyEl.style.transform = `translate3d(${clampedPx}px, 0, 0)`;
+    }
+    if (ctaEl) {
+      ctaEl.style.transition = transitionCss;
+      ctaEl.style.transform = `translate3d(${clampedPx}px, 0, 0)`;
+    }
+  }, []);
+
+  const clearDetailSlideVisual = useCallback(() => {
+    const bodyEl = detailSlideBodyRef.current;
+    const ctaEl = detailBottomCtaRef.current;
+    if (bodyEl) {
+      bodyEl.style.transition = '';
+      bodyEl.style.transform = '';
+    }
+    if (ctaEl) {
+      ctaEl.style.transition = '';
+      ctaEl.style.transform = '';
+    }
+  }, []);
+
+  const flushPendingDetailSave = useCallback(async () => {
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+      await onUpdateDetails({ title, notes });
+    }
+  }, [notes, onUpdateDetails, title]);
+
+  const triggerSlideToReader = useCallback(
+    (target: ReaderJumpTarget | null = null, fromActiveDrag = false) => {
+      if (isUnderlay || isExitingToReaderRef.current) return;
+      isExitingToReaderRef.current = true;
+      isSlideAnimatingRef.current = true;
+      if (snapBackTimerRef.current) {
+        window.clearTimeout(snapBackTimerRef.current);
+        snapBackTimerRef.current = null;
+      }
+      if (exitSlideTimerRef.current) {
+        window.clearTimeout(exitSlideTimerRef.current);
+        exitSlideTimerRef.current = null;
+      }
+
+      FenrirDB.touchBookActivity(book.id);
+      const savePromise = flushPendingDetailSave();
+      const previewChapterIndex =
+        typeof target?.chapterIndex === 'number'
+          ? target.chapterIndex
+          : book.currentChapterIndex || 0;
+
+      const reduced =
+        typeof window !== 'undefined' &&
+        Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+      const viewportW = window.innerWidth || document.documentElement.clientWidth || 390;
+      const SLIDE_TRANSITION = 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1)';
+      const bodyEl = detailSlideBodyRef.current;
+
+      let finished = false;
+      const finishNavigation = () => {
+        if (finished) return;
+        finished = true;
+        if (exitSlideTimerRef.current) {
+          window.clearTimeout(exitSlideTimerRef.current);
+          exitSlideTimerRef.current = null;
+        }
+        if (bodyEl) {
+          bodyEl.removeEventListener('transitionend', onTransitionEnd);
+        }
+        void savePromise.finally(() => {
+          isSlideAnimatingRef.current = false;
+          isExitingToReaderRef.current = false;
+          if (target) {
+            onJumpToReaderTargetRef.current(target);
+          } else {
+            onContinueReadingRef.current();
+          }
+        });
+      };
+
+      const onTransitionEnd = (ev: TransitionEvent) => {
+        if (ev.target !== bodyEl || ev.propertyName !== 'transform') return;
+        finishNavigation();
+      };
+
+      if (reduced || !onReaderSlideUpdateRef.current) {
+        finishNavigation();
+        return;
+      }
+
+      const startExitSlide = () => {
+        if (bodyEl) {
+          bodyEl.addEventListener('transitionend', onTransitionEnd);
+        }
+        applyDetailSlideVisual(-viewportW, SLIDE_TRANSITION);
+        onReaderSlideUpdateRef.current?.({
+          active: true,
+          progress: 1,
+          transition: SLIDE_TRANSITION,
+          previewChapterIndex
+        });
+        // Safety fallback (360ms max) in case transitionend never fires
+        exitSlideTimerRef.current = window.setTimeout(finishNavigation, 360);
+      };
+
+      if (fromActiveDrag) {
+        startExitSlide();
+      } else {
+        onReaderSlideUpdateRef.current?.({
+          active: true,
+          progress: 0,
+          transition: 'none',
+          previewChapterIndex
+        });
+        window.requestAnimationFrame(() => {
+          window.requestAnimationFrame(startExitSlide);
+        });
+      }
+    },
+    [applyDetailSlideVisual, book.currentChapterIndex, book.id, flushPendingDetailSave, isUnderlay]
+  );
+
+  triggerSlideToReaderRef.current = triggerSlideToReader;
+  canSwipeToReaderRef.current =
+    !isUnderlay && ((book.totalChapters || 0) > 0 || chaptersList.length > 0);
+  isOverlayOpenRef.current = searchOpen || historyModalOpen || recapOpen;
+
+  // Stuck-proof left-swipe gesture ("a efekti") from Book Details -> Last Read Chapter in Reader
+  useEffect(() => {
+    if (isUnderlay) return;
+    const container = detailSectionRef.current;
+    if (!container) return;
+
+    const SLIDE_TRANSITION = 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1)';
+    const DIRECTION_LOCK_PX = 12;
+
+    let mode: 'idle' | 'undecided' | 'vertical' | 'left-slide' = 'idle';
+    let startX = 0;
+    let startY = 0;
+    let startTime = 0;
+    let lockOffsetX = 0;
+    let lastLeftPx = 0;
+    let viewportW = 0;
+    let activeSnapEndHandler: ((ev: TransitionEvent) => void) | null = null;
+
+    const hasActiveTextSelection = () => {
+      const sel = window.getSelection();
+      return Boolean(sel && sel.toString().trim().length > 0);
+    };
+
+    const hasOpenModalDialog = () =>
+      Boolean(
+        document.querySelector(
+          '[role="dialog"][aria-modal="true"]:not([aria-hidden="true"]), [role="alertdialog"][aria-modal="true"]:not([aria-hidden="true"])'
+        )
+      );
+
+    const isInsideHorizontalScrollable = (target: HTMLElement | null): boolean => {
+      let node: HTMLElement | null = target;
+      while (node && node !== container && node !== document.body) {
+        if (node.scrollWidth > node.clientWidth + 4) {
+          const style = window.getComputedStyle(node);
+          if (style.overflowX === 'auto' || style.overflowX === 'scroll') {
+            return true;
+          }
+        }
+        node = node.parentElement;
+      }
+      return false;
+    };
+
+    const clearPendingSnapBack = () => {
+      if (snapBackTimerRef.current) {
+        window.clearTimeout(snapBackTimerRef.current);
+        snapBackTimerRef.current = null;
+      }
+      const bodyEl = detailSlideBodyRef.current;
+      if (bodyEl && activeSnapEndHandler) {
+        bodyEl.removeEventListener('transitionend', activeSnapEndHandler);
+        activeSnapEndHandler = null;
+      }
+    };
+
+    const snapBackLeftSlide = () => {
+      clearPendingSnapBack();
+      isSlideAnimatingRef.current = true;
+      lastLeftPx = 0;
+
+      const reduced =
+        typeof window !== 'undefined' &&
+        Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+      const trans = reduced ? 'none' : SLIDE_TRANSITION;
+      const bodyEl = detailSlideBodyRef.current;
+
+      let settled = false;
+      const settleSnapBack = () => {
+        if (settled) return;
+        settled = true;
+        clearPendingSnapBack();
+        isSlideAnimatingRef.current = false;
+        if (!isExitingToReaderRef.current) {
+          clearDetailSlideVisual();
+          onReaderSlideUpdateRef.current?.({
+            active: false,
+            progress: 0,
+            transition: 'none'
+          });
+        }
+      };
+
+      if (reduced || !bodyEl) {
+        settleSnapBack();
+        return;
+      }
+
+      activeSnapEndHandler = (ev: TransitionEvent) => {
+        if (ev.target !== bodyEl || ev.propertyName !== 'transform') return;
+        settleSnapBack();
+      };
+      bodyEl.addEventListener('transitionend', activeSnapEndHandler);
+
+      applyDetailSlideVisual(0, trans);
+      onReaderSlideUpdateRef.current?.({ active: true, progress: 0, transition: trans });
+
+      // Safety fallback (360ms max) guarantees animation lock & inline styles always clear
+      snapBackTimerRef.current = window.setTimeout(settleSnapBack, 360);
+    };
+
+    const forceCancelActiveDrag = () => {
+      if (mode === 'left-slide') {
+        mode = 'idle';
+        snapBackLeftSlide();
+        return;
+      }
+      mode = 'idle';
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      mode = 'idle';
+      if (
+        !canSwipeToReaderRef.current ||
+        isExitingToReaderRef.current ||
+        isSlideAnimatingRef.current
+      ) {
+        return;
+      }
+      if (e.touches.length !== 1) return;
+      if (isOverlayOpenRef.current || hasOpenModalDialog()) return;
+      if (hasActiveTextSelection()) return;
+
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest(
+          'input, textarea, select, [contenteditable="true"], [role="slider"], [role="menu"], [data-swipe-ignore="true"]'
+        )
+      ) {
+        return;
+      }
+      if (isInsideHorizontalScrollable(target)) {
+        return;
+      }
+
+      const touch = e.touches[0];
+      viewportW = window.innerWidth || document.documentElement.clientWidth || 0;
+      if (viewportW <= 0) return;
+      if (touch.clientX < 16 || touch.clientX > viewportW - 16) {
+        return;
+      }
+
+      startX = touch.clientX;
+      startY = touch.clientY;
+      startTime = Date.now();
+      lockOffsetX = 0;
+      lastLeftPx = 0;
+      mode = 'undecided';
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (mode === 'idle' || mode === 'vertical') return;
+      if (isExitingToReaderRef.current || e.touches.length !== 1) {
+        forceCancelActiveDrag();
+        return;
+      }
+
+      const touch = e.touches[0];
+      const dx = touch.clientX - startX;
+      const dy = touch.clientY - startY;
+
+      if (mode === 'undecided') {
+        const absX = Math.abs(dx);
+        const absY = Math.abs(dy);
+        if (absX < DIRECTION_LOCK_PX && absY < DIRECTION_LOCK_PX) {
+          return;
+        }
+        // Strict vertical-first lock so scrolling Book Details & chapter list never stutters
+        if (absY >= absX) {
+          mode = 'vertical';
+          return;
+        }
+        // Only left swipe (dx < 0) slides into the Reader
+        if (dx >= 0) {
+          mode = 'vertical';
+          return;
+        }
+
+        clearPendingSnapBack();
+        mode = 'left-slide';
+        lockOffsetX = dx;
+        onReaderSlideUpdateRef.current?.({
+          active: true,
+          progress: 0,
+          transition: 'none'
+        });
+      }
+
+      if (mode === 'left-slide') {
+        if (e.cancelable) {
+          e.preventDefault();
+        }
+        const dragPx = Math.max(-viewportW, Math.min(0, dx - lockOffsetX));
+        lastLeftPx = Math.abs(dragPx);
+        applyDetailSlideVisual(dragPx, 'none');
+        onReaderSlideUpdateRef.current?.({
+          active: true,
+          progress: lastLeftPx / viewportW,
+          transition: 'none'
+        });
+      }
+    };
+
+    const finishTouch = (cancelled: boolean) => {
+      const currentMode = mode;
+      mode = 'idle';
+      if (currentMode !== 'left-slide') return;
+
+      const elapsedMs = Math.max(1, Date.now() - startTime);
+      const distanceThreshold = Math.min(70, Math.round(viewportW * 0.2));
+      const isQuickFlick = lastLeftPx >= 38 && elapsedMs < 260;
+
+      if (
+        !cancelled &&
+        canSwipeToReaderRef.current &&
+        !isOverlayOpenRef.current &&
+        !hasOpenModalDialog() &&
+        !hasActiveTextSelection() &&
+        (lastLeftPx >= distanceThreshold || isQuickFlick)
+      ) {
+        triggerSlideToReaderRef.current(null, true);
+      } else {
+        snapBackLeftSlide();
+      }
+    };
+
+    const onTouchEnd = () => finishTouch(false);
+    const onTouchCancel = () => finishTouch(true);
+    const onPointerCancel = () => forceCancelActiveDrag();
+    const onWindowBlur = () => forceCancelActiveDrag();
+    const onVisibilityChange = () => {
+      if (document.hidden) forceCancelActiveDrag();
+    };
+
+    container.addEventListener('touchstart', onTouchStart, { passive: true });
+    container.addEventListener('touchmove', onTouchMove, { passive: false });
+    container.addEventListener('touchend', onTouchEnd, { passive: true });
+    container.addEventListener('touchcancel', onTouchCancel, { passive: true });
+    window.addEventListener('pointercancel', onPointerCancel, { passive: true });
+    window.addEventListener('blur', onWindowBlur);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      container.removeEventListener('touchstart', onTouchStart);
+      container.removeEventListener('touchmove', onTouchMove);
+      container.removeEventListener('touchend', onTouchEnd);
+      container.removeEventListener('touchcancel', onTouchCancel);
+      window.removeEventListener('pointercancel', onPointerCancel);
+      window.removeEventListener('blur', onWindowBlur);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      clearPendingSnapBack();
+      if (exitSlideTimerRef.current) {
+        window.clearTimeout(exitSlideTimerRef.current);
+        exitSlideTimerRef.current = null;
+      }
+      isSlideAnimatingRef.current = false;
+    };
+  }, [applyDetailSlideVisual, clearDetailSlideVisual, isUnderlay]);
 
   const handleOpenRecap = async (forceRefresh = false) => {
     setRecapOpen(true);
@@ -315,35 +739,22 @@ export function BookDetailScreen({
   };
 
   const handleBack = async () => {
-    if (saveTimerRef.current) {
-      window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-      await onUpdateDetails({ title, notes });
-    }
+    await flushPendingDetailSave();
     onBack();
   };
 
-  const handleContinue = async () => {
-    FenrirDB.touchBookActivity(book.id);
-    if (saveTimerRef.current) {
-      window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-      await onUpdateDetails({ title, notes });
-    }
-    onContinueReading();
+  const handleContinue = () => {
+    triggerSlideToReader(null, false);
   };
 
-  const handleOpenChapterFromList = async (listIndex: number) => {
-    FenrirDB.touchBookActivity(book.id);
-    if (saveTimerRef.current) {
-      window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-      await onUpdateDetails({ title, notes });
-    }
-    onJumpToReaderTarget({
-      chapterIndex: listIndex,
-      paragraphIndex: 0
-    });
+  const handleOpenChapterFromList = (listIndex: number) => {
+    triggerSlideToReader(
+      {
+        chapterIndex: listIndex,
+        paragraphIndex: 0
+      },
+      false
+    );
   };
 
   const scrollChapterRowIntoContainer = (targetListIndex: number) => {
@@ -433,9 +844,11 @@ export function BookDetailScreen({
 
   return (
     <section
-      className="min-h-dvh w-full flex flex-col oblivion-backdrop"
+      ref={detailSectionRef}
+      className="min-h-dvh w-full flex flex-col oblivion-backdrop touch-pan-y"
       aria-label="Kitap Detayları"
     >
+      <div ref={detailSlideBodyRef} className="flex-1 flex flex-col will-change-transform">
       <header className="sticky top-0 z-20 h-[calc(52px+var(--safe-top))] pt-[var(--safe-top)] bg-[#09080E]/88 backdrop-blur-xl border-b border-[#2A2442] px-3 sm:px-6 flex items-center justify-between gap-2 shrink-0">
         <button
           type="button"
@@ -647,16 +1060,16 @@ export function BookDetailScreen({
                         setRetryingMissing(false);
                       });
                     }}
-                    className="min-h-[44px] w-full px-4 py-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-60 border border-amber-500/45 text-sm font-semibold text-amber-200 inline-flex items-center justify-center gap-2 transition-colors"
+                    className="min-h-[44px] w-full px-4 py-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 cream:bg-[#FEF3C7] cream:hover:bg-[#FDE68A] disabled:opacity-60 border border-amber-500/45 cream:border-amber-500/50 text-sm font-semibold text-[#FDE68A] cream:text-[#78350F] inline-flex items-center justify-center gap-2 transition-colors"
                   >
                     {retryingMissing ? (
                       <>
-                        <Loader2 className="w-4 h-4 animate-spin text-amber-300" aria-hidden="true" />
+                        <Loader2 className="w-4 h-4 animate-spin text-amber-300 cream:text-[#B45309]" aria-hidden="true" />
                         <span>Eksik Bölümler Kuyruğa Alınıyor...</span>
                       </>
                     ) : (
                       <>
-                        <RefreshCw className="w-4 h-4 text-amber-300" aria-hidden="true" />
+                        <RefreshCw className="w-4 h-4 text-amber-300 cream:text-[#B45309]" aria-hidden="true" />
                         <span>{missingSummary.failedCount} Eksik Bölümü Yeniden Dene</span>
                       </>
                     )}
@@ -1068,16 +1481,20 @@ export function BookDetailScreen({
           </div>
         </section>
       </main>
+      </div>
 
       {/* Mobile Fixed Bottom CTA */}
-      <div className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-[#09080E]/92 cream:bg-[#FBF7F0]/95 backdrop-blur-xl border-t border-[#2A2442] cream:border-[#E2D8C8] px-4 py-2 pb-[calc(8px+var(--safe-bottom))]">
+      <div
+        ref={detailBottomCtaRef}
+        className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-[#09080E]/92 cream:bg-[#FBF7F0]/95 backdrop-blur-xl border-t border-[#2A2442] cream:border-[#E2D8C8] px-4 py-2 pb-[calc(8px+var(--safe-bottom))] will-change-transform"
+      >
         <button
           type="button"
           onClick={handleContinue}
           className="h-12 w-full px-4 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] active:scale-[0.99] text-white flex items-center justify-between gap-2 shadow-[0_0_18px_rgba(139,92,246,0.4)] transition-all"
         >
           <span className="text-sm font-bold whitespace-nowrap">Okumaya Devam Et</span>
-          <span className="text-xs text-purple-100/90 tabular-nums whitespace-nowrap">
+          <span className="text-xs text-purple-100/90 neon-green:text-[#04130B]/85 tabular-nums whitespace-nowrap">
             Bölüm {current}/{total} · %{pct}
           </span>
         </button>

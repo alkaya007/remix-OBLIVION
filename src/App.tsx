@@ -60,9 +60,13 @@ import {
   type DiscoveredLink
 } from './services/webScraper';
 import type { Book, ChapterMeta, ParsedBookResult, ReadingShelfStatus, TranslationStyleId } from './types';
+import { ChevronLeft } from 'lucide-react';
 import { LibraryScreen } from './components/LibraryScreen';
 import { MainTabPager } from './components/MainTabPager';
-import { BookDetailScreen } from './components/BookDetailScreen';
+import {
+  BookDetailScreen,
+  type DetailToReaderSlideState
+} from './components/BookDetailScreen';
 import {
   ReaderScreen,
   type ReaderBackSlideState,
@@ -101,6 +105,31 @@ function loadSavedFontSize(): number {
     // Ignore storage errors
   }
   return DEFAULT_FONT_SIZE;
+}
+
+function extractReaderPreviewParagraphs(
+  html: string,
+  startParagraphIndex = 0,
+  maxParagraphs = 12
+): string[] {
+  if (!html) return [];
+  try {
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const blocks = Array.from(doc.body.querySelectorAll('p, div, h1, h2, h3, h4, blockquote, li'))
+      .map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim())
+      .filter((txt) => txt.length > 0);
+    const list =
+      blocks.length > 0
+        ? blocks
+        : (doc.body.textContent || '')
+            .split(/\n+/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+    const safeStart = Math.max(0, Math.min(Math.max(0, list.length - 4), startParagraphIndex));
+    return list.slice(safeStart, safeStart + maxParagraphs);
+  } catch {
+    return [];
+  }
 }
 
 export default function App() {
@@ -183,26 +212,163 @@ export default function App() {
   const [readerDetailUnderlayOpen, setReaderDetailUnderlayOpen] = useState(false);
   const readerUnderlayRef = useRef<HTMLDivElement>(null);
   const readerUnderlayScrimRef = useRef<HTMLDivElement>(null);
+  const pendingReaderUnderlayStateRef = useRef<ReaderBackSlideState | null>(null);
 
-  const handleReaderBackSlideUpdate = useCallback((state: ReaderBackSlideState) => {
-    if (state.active) {
-      setReaderDetailUnderlayOpen((prev) => (prev ? prev : true));
-      const clamped = Math.max(0, Math.min(1, state.progress));
-      if (readerUnderlayRef.current) {
-        readerUnderlayRef.current.style.transition = state.transition;
-        readerUnderlayRef.current.style.transform = `translate3d(${-22 * (1 - clamped)}%, 0, 0)`;
-      }
-      if (readerUnderlayScrimRef.current) {
-        readerUnderlayScrimRef.current.style.transition =
-          state.transition === 'none'
-            ? 'none'
-            : 'opacity 320ms cubic-bezier(0.22, 1, 0.36, 1)';
-        readerUnderlayScrimRef.current.style.opacity = String(0.28 * (1 - clamped));
-      }
-    } else {
-      setReaderDetailUnderlayOpen(false);
+  const [detailToReaderSlideOpen, setDetailToReaderSlideOpen] = useState(false);
+  const [detailSlidePreviewChapterIdx, setDetailSlidePreviewChapterIdx] = useState<number | null>(
+    null
+  );
+  const detailReaderOverlayRef = useRef<HTMLDivElement>(null);
+  const pendingDetailSlideStateRef = useRef<DetailToReaderSlideState | null>(null);
+  const detailReaderPrefetchRef = useRef<{
+    bookId: string;
+    book: Book;
+    chaptersList: ChapterMeta[];
+    chapterIndex: number;
+    chapterTitle: string;
+    paragraphs: string[];
+  } | null>(null);
+  const [detailReaderPreview, setDetailReaderPreview] = useState<{
+    bookId: string;
+    chapterIndex: number;
+    chapterTitle: string;
+    totalChapters: number;
+    paragraphs: string[];
+  } | null>(null);
+
+  const applyReaderUnderlayTransform = useCallback((state: ReaderBackSlideState) => {
+    const clamped = Math.max(0, Math.min(1, state.progress));
+    if (readerUnderlayRef.current) {
+      readerUnderlayRef.current.style.transition = state.transition;
+      // 1:1 edge-to-edge phone home-screen slide ("a efekti")
+      readerUnderlayRef.current.style.transform = `translate3d(${(clamped - 1) * 100}%, 0, 0)`;
+    }
+    if (readerUnderlayScrimRef.current) {
+      readerUnderlayScrimRef.current.style.transition =
+        state.transition === 'none'
+          ? 'none'
+          : 'opacity 320ms cubic-bezier(0.22, 1, 0.36, 1)';
+      readerUnderlayScrimRef.current.style.opacity = String(0.16 * (1 - clamped));
     }
   }, []);
+
+  const handleReaderBackSlideUpdate = useCallback(
+    (state: ReaderBackSlideState) => {
+      if (state.active) {
+        pendingReaderUnderlayStateRef.current = state;
+        setReaderDetailUnderlayOpen((prev) => (prev ? prev : true));
+        applyReaderUnderlayTransform(state);
+      } else {
+        pendingReaderUnderlayStateRef.current = null;
+        setReaderDetailUnderlayOpen(false);
+      }
+    },
+    [applyReaderUnderlayTransform]
+  );
+
+  useEffect(() => {
+    if (readerDetailUnderlayOpen && pendingReaderUnderlayStateRef.current) {
+      applyReaderUnderlayTransform(pendingReaderUnderlayStateRef.current);
+    }
+  }, [applyReaderUnderlayTransform, readerDetailUnderlayOpen]);
+
+  const applyDetailReaderOverlayTransform = useCallback((state: DetailToReaderSlideState) => {
+    const clamped = Math.max(0, Math.min(1, state.progress));
+    if (detailReaderOverlayRef.current) {
+      detailReaderOverlayRef.current.style.transition = state.transition;
+      detailReaderOverlayRef.current.style.transform = `translate3d(${(1 - clamped) * 100}%, 0, 0)`;
+    }
+  }, []);
+
+  const handleDetailToReaderSlideUpdate = useCallback(
+    (state: DetailToReaderSlideState) => {
+      if (state.active) {
+        pendingDetailSlideStateRef.current = state;
+        if (typeof state.previewChapterIndex === 'number') {
+          setDetailSlidePreviewChapterIdx(state.previewChapterIndex);
+        } else {
+          setDetailSlidePreviewChapterIdx(null);
+        }
+        setDetailToReaderSlideOpen((prev) => (prev ? prev : true));
+        applyDetailReaderOverlayTransform(state);
+      } else {
+        pendingDetailSlideStateRef.current = null;
+        setDetailSlidePreviewChapterIdx(null);
+        setDetailToReaderSlideOpen(false);
+      }
+    },
+    [applyDetailReaderOverlayTransform]
+  );
+
+  useEffect(() => {
+    if (detailToReaderSlideOpen && pendingDetailSlideStateRef.current) {
+      applyDetailReaderOverlayTransform(pendingDetailSlideStateRef.current);
+    }
+  }, [applyDetailReaderOverlayTransform, detailToReaderSlideOpen]);
+
+  // Silently prefetch chapters metadata & current chapter preview while viewing BookDetailScreen
+  // so left-swipe / "Okumaya Devam Et" renders real chapter text immediately and hands off with zero flash
+  useEffect(() => {
+    if (screen !== 'detail' || !detailBook) {
+      return;
+    }
+    let cancelled = false;
+    const bookSnapshot = detailBook;
+
+    void (async () => {
+      try {
+        const chaptersList = await FenrirDB.getBookChaptersList(bookSnapshot.id);
+        if (cancelled || chaptersList.length === 0) return;
+
+        const targetIdx = Math.min(
+          chaptersList.length - 1,
+          Math.max(0, bookSnapshot.currentChapterIndex || 0)
+        );
+        const chapterMeta = chaptersList[targetIdx];
+        const chapter = await FenrirDB.getChapter(bookSnapshot.id, chapterMeta?.index ?? targetIdx);
+        if (cancelled) return;
+
+        const paragraphs = chapter?.content
+          ? extractReaderPreviewParagraphs(
+              chapter.content,
+              Math.max(0, (bookSnapshot.lastParagraphIndex || 0) - 1),
+              12
+            )
+          : [];
+        const chapterTitle =
+          chapter?.title || chapterMeta?.title || `Bölüm ${targetIdx + 1}`;
+
+        detailReaderPrefetchRef.current = {
+          bookId: bookSnapshot.id,
+          book: bookSnapshot,
+          chaptersList,
+          chapterIndex: targetIdx,
+          chapterTitle,
+          paragraphs
+        };
+        setDetailReaderPreview({
+          bookId: bookSnapshot.id,
+          chapterIndex: targetIdx,
+          chapterTitle,
+          totalChapters: chaptersList.length,
+          paragraphs
+        });
+      } catch {
+        // Non-fatal prefetch error
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    detailBook,
+    detailBook?.currentChapterIndex,
+    detailBook?.id,
+    detailBook?.lastParagraphIndex,
+    detailBook?.totalChapters,
+    screen
+  ]);
 
   const [autoTranslateOnImport, setAutoTranslateOnImport] = useState(false);
   const [autoDownloadTranslatedEpubOnImport, setAutoDownloadTranslatedEpubOnImport] =
@@ -1026,6 +1192,47 @@ export default function App() {
       initialTarget: ReaderJumpTarget | null = null,
       options?: { forceReload?: boolean }
     ) => {
+      const cached = detailReaderPrefetchRef.current;
+      if (
+        !options?.forceReload &&
+        cached &&
+        cached.bookId === bookId &&
+        cached.chaptersList.length > 0
+      ) {
+        // Instant zero-flash handoff from Book Details slide animation directly into ReaderScreen
+        const latestBook =
+          detailBook && detailBook.id === bookId ? detailBook : cached.book;
+        if (initialTarget) {
+          setReaderRevision((prev) => prev + 1);
+        }
+        setDetailToReaderSlideOpen(false);
+        setDetailSlidePreviewChapterIdx(null);
+        setReaderData({
+          book: latestBook,
+          chaptersList: cached.chaptersList,
+          initialTarget
+        });
+        setScreen('reader');
+        // Refresh fresh IndexedDB metadata silently in background
+        void Promise.all([
+          FenrirDB.getBook(bookId),
+          FenrirDB.getBookChaptersList(bookId)
+        ])
+          .then(([freshBook, freshChapters]) => {
+            if (freshBook && freshChapters && freshChapters.length > 0) {
+              setReaderData((prev) =>
+                prev && prev.book.id === bookId
+                  ? { ...prev, book: freshBook, chaptersList: freshChapters }
+                  : prev
+              );
+            }
+          })
+          .catch(() => {});
+        return;
+      }
+
+      setDetailToReaderSlideOpen(false);
+      setDetailSlidePreviewChapterIdx(null);
       setLoadingMessage('Kitap açılıyor...');
       try {
         let book: Book | undefined;
@@ -1071,7 +1278,7 @@ export default function App() {
         setLoadingMessage(null);
       }
     },
-    [showToast]
+    [detailBook, showToast]
   );
 
   const handleRemoveDetailHighlight = useCallback(
@@ -1341,66 +1548,139 @@ export default function App() {
       )}
 
       {screen === 'detail' && detailBook && (
-        <BookDetailScreen
-          book={detailBook}
-          checkingUpdates={checkingUpdates}
-          recapAvailable={recapServerAvailable && recapSettingEnabled}
-          backgroundJob={backgroundJob}
-          backgroundJobs={backgroundJobs}
-          interruptedJobs={interruptedJobs}
-          translationJob={translationJob}
-          onStopBackgroundDownload={stopBackgroundDownload}
-          onDismissBackgroundJob={dismissBackgroundJobBanner}
-          onStopDownloadJob={stopDownloadJobById}
-          onDismissDownloadJob={dismissBackgroundJobById}
-          onResumeInterruptedJob={handleResumeInterruptedJob}
-          onDismissInterruptedJob={handleDismissInterruptedJob}
-          onRetryMissingChapters={handleRetryMissingChapters}
-          onStartTranslation={handleStartTranslation}
-          onPauseTranslation={pauseBookTranslation}
-          onResumeTranslation={handleResumeTranslation}
-          onBack={() => void handleBackFromDetail()}
-          onDelete={(book) => setDeleteTarget(book)}
-          onUpdateDetails={handleUpdateBookDetails}
-          onAppendFile={(file) => void handleAppendFile(file)}
-          onCheckNewChapters={() => void handleCheckForNewChapters()}
-          onDownloadPendingUpdates={() => void handleDownloadBookUpdates(detailBook)}
-          onScanAndRepairTranslations={() => handleScanAndRepairTranslations(detailBook.id)}
-          onOpenEditor={handleOpenEditorFromDetail}
-          onContinueReading={() => void handleOpenReader(detailBook.id)}
-          onJumpToReaderTarget={(target) => void handleOpenReader(detailBook.id, target)}
-          onProgressUpdated={(progress) => {
-            if (!progress) return;
-            setDetailBook((prev) =>
-              prev && prev.id === progress.bookId
-                ? {
-                    ...prev,
-                    currentChapterIndex: progress.chapterIndex,
-                    scrollProgress: progress.scrollPercent,
-                    lastParagraphIndex: progress.paragraphIndex,
-                    lastReadTime: progress.updatedAt,
-                    lastReadAt: progress.updatedAt
-                  }
-                : prev
-            );
-            setBooks((prev) =>
-              prev.map((b) =>
-                b.id === progress.bookId
+        <>
+          <BookDetailScreen
+            book={detailBook}
+            checkingUpdates={checkingUpdates}
+            recapAvailable={recapServerAvailable && recapSettingEnabled}
+            backgroundJob={backgroundJob}
+            backgroundJobs={backgroundJobs}
+            interruptedJobs={interruptedJobs}
+            translationJob={translationJob}
+            onStopBackgroundDownload={stopBackgroundDownload}
+            onDismissBackgroundJob={dismissBackgroundJobBanner}
+            onStopDownloadJob={stopDownloadJobById}
+            onDismissDownloadJob={dismissBackgroundJobById}
+            onResumeInterruptedJob={handleResumeInterruptedJob}
+            onDismissInterruptedJob={handleDismissInterruptedJob}
+            onRetryMissingChapters={handleRetryMissingChapters}
+            onStartTranslation={handleStartTranslation}
+            onPauseTranslation={pauseBookTranslation}
+            onResumeTranslation={handleResumeTranslation}
+            onBack={() => void handleBackFromDetail()}
+            onDelete={(book) => setDeleteTarget(book)}
+            onUpdateDetails={handleUpdateBookDetails}
+            onAppendFile={(file) => void handleAppendFile(file)}
+            onCheckNewChapters={() => void handleCheckForNewChapters()}
+            onDownloadPendingUpdates={() => void handleDownloadBookUpdates(detailBook)}
+            onScanAndRepairTranslations={() => handleScanAndRepairTranslations(detailBook.id)}
+            onOpenEditor={handleOpenEditorFromDetail}
+            onContinueReading={() => void handleOpenReader(detailBook.id)}
+            onJumpToReaderTarget={(target) => void handleOpenReader(detailBook.id, target)}
+            onReaderSlideUpdate={handleDetailToReaderSlideUpdate}
+            onProgressUpdated={(progress) => {
+              if (!progress) return;
+              setDetailBook((prev) =>
+                prev && prev.id === progress.bookId
                   ? {
-                      ...b,
+                      ...prev,
                       currentChapterIndex: progress.chapterIndex,
                       scrollProgress: progress.scrollPercent,
                       lastParagraphIndex: progress.paragraphIndex,
                       lastReadTime: progress.updatedAt,
                       lastReadAt: progress.updatedAt
                     }
-                  : b
-              )
+                  : prev
+              );
+              setBooks((prev) =>
+                prev.map((b) =>
+                  b.id === progress.bookId
+                    ? {
+                        ...b,
+                        currentChapterIndex: progress.chapterIndex,
+                        scrollProgress: progress.scrollPercent,
+                        lastParagraphIndex: progress.paragraphIndex,
+                        lastReadTime: progress.updatedAt,
+                        lastReadAt: progress.updatedAt
+                      }
+                    : b
+                )
+              );
+            }}
+            onRemoveHighlight={handleRemoveDetailHighlight}
+            onShowToast={showToast}
+          />
+
+          {detailToReaderSlideOpen && (() => {
+            const prefetched =
+              detailReaderPreview && detailReaderPreview.bookId === detailBook.id
+                ? detailReaderPreview
+                : null;
+            const totalCh = Math.max(
+              1,
+              prefetched?.totalChapters || detailBook.totalChapters || 1
             );
-          }}
-          onRemoveHighlight={handleRemoveDetailHighlight}
-          onShowToast={showToast}
-        />
+            const activeChIdx =
+              typeof detailSlidePreviewChapterIdx === 'number'
+                ? detailSlidePreviewChapterIdx
+                : prefetched?.chapterIndex ?? (detailBook.currentChapterIndex || 0);
+            const previewMeta =
+              detailReaderPrefetchRef.current?.bookId === detailBook.id
+                ? detailReaderPrefetchRef.current.chaptersList[activeChIdx]
+                : null;
+            const showParagraphs =
+              prefetched && activeChIdx === prefetched.chapterIndex
+                ? prefetched.paragraphs
+                : [];
+            const previewHeading =
+              previewMeta?.title ||
+              (prefetched && activeChIdx === prefetched.chapterIndex
+                ? prefetched.chapterTitle
+                : `Bölüm ${activeChIdx + 1}`);
+
+            return (
+              <div
+                ref={detailReaderOverlayRef}
+                aria-hidden="true"
+                className="fixed inset-0 z-[35] overflow-hidden oblivion-backdrop pointer-events-none select-none will-change-transform shadow-[-14px_0_36px_rgba(0,0,0,0.34)]"
+                style={{ transform: 'translate3d(100%, 0, 0)' }}
+              >
+                <div className="h-[calc(52px+var(--safe-top))] pt-[var(--safe-top)] bg-[#09080E]/88 cream:bg-[#FBF7F0]/92 neon-green:bg-[#070C0A]/90 backdrop-blur-xl border-b border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 px-2 sm:px-4 flex items-center gap-2">
+                  <div className="min-h-[40px] min-w-[40px] rounded-full flex items-center justify-center text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]">
+                    <ChevronLeft className="w-5 h-5" />
+                  </div>
+                  <span className="font-brand-gothic text-sm font-bold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] truncate">
+                    {detailBook.title}
+                  </span>
+                </div>
+
+                <div className="max-w-[700px] mx-auto px-5 sm:px-8 pt-6 pb-20 space-y-5">
+                  <div className="space-y-1.5 border-b border-[#2A2442]/60 cream:border-[#E2D8C8] neon-green:border-[#00E676]/18 pb-4">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] tabular-nums">
+                      Bölüm {activeChIdx + 1} / {totalCh}
+                    </div>
+                    <h2 className="font-brand-gothic text-lg sm:text-xl font-bold text-[#E2E8F0] cream:text-[#1A1512] neon-green:text-[#F4FBF6] leading-snug">
+                      {previewHeading}
+                    </h2>
+                  </div>
+
+                  <div className="reader-content font-reader-serif">
+                    {showParagraphs.length > 0 ? (
+                      showParagraphs.map((para, idx) => <p key={idx}>{para}</p>)
+                    ) : (
+                      <div className="space-y-3 pt-2 opacity-40">
+                        <div className="h-4 w-11/12 rounded bg-[#2A2442] cream:bg-[#E2D8C8] neon-green:bg-[#13201A]" />
+                        <div className="h-4 w-full rounded bg-[#2A2442] cream:bg-[#E2D8C8] neon-green:bg-[#13201A]" />
+                        <div className="h-4 w-4/5 rounded bg-[#2A2442] cream:bg-[#E2D8C8] neon-green:bg-[#13201A]" />
+                        <div className="h-4 w-10/12 rounded bg-[#2A2442] cream:bg-[#E2D8C8] neon-green:bg-[#13201A]" />
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+        </>
       )}
 
       {screen === 'editor' && editorBook && (
@@ -1452,9 +1732,10 @@ export default function App() {
               <div
                 ref={readerUnderlayRef}
                 className="w-full h-full overflow-hidden will-change-transform"
-                style={{ transform: 'translate3d(-22%, 0, 0)' }}
+                style={{ transform: 'translate3d(-100%, 0, 0)' }}
               >
                 <BookDetailScreen
+                  isUnderlay
                   book={
                     detailBook && detailBook.id === readerData.book.id
                       ? detailBook
@@ -1494,7 +1775,7 @@ export default function App() {
               <div
                 ref={readerUnderlayScrimRef}
                 className="fixed inset-0 bg-black pointer-events-none"
-                style={{ opacity: 0.28 }}
+                style={{ opacity: 0.16 }}
               />
             </div>
           )}
@@ -1793,7 +2074,7 @@ export default function App() {
         <div
           role="alert"
           aria-live="assertive"
-          className={`fixed left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl text-sm shadow-2xl border backdrop-blur-md max-w-[calc(100vw-32px)] text-center ${
+          className={`fixed left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl text-sm font-medium shadow-2xl border backdrop-blur-md max-w-[calc(100vw-32px)] text-center ${
             ttsMiniVisible
               ? screen === 'library' || screen === 'detail'
                 ? 'bottom-[calc(140px+var(--safe-bottom))] md:bottom-[calc(92px+var(--safe-bottom))]'
@@ -1803,8 +2084,8 @@ export default function App() {
               : 'bottom-[calc(24px+var(--safe-bottom))]'
           } ${
             toast.isError
-              ? 'bg-[#2c121b]/95 cream:bg-[#FEF2F2]/96 border-red-500/70 cream:border-red-300 text-red-100 cream:text-red-800'
-              : 'bg-[#12101E]/95 cream:bg-[#F3EDE2]/96 border-[#2A2442] cream:border-[#E2D8C8] text-[#E2E8F0] cream:text-[#241E1A] shadow-[0_0_24px_rgba(139,92,246,0.22)] cream:shadow-lg'
+              ? 'bg-[#2c121b]/95 cream:bg-[#FEE2E2]/98 neon-green:bg-[#241016]/95 border-red-500/70 cream:border-red-400/70 text-[#FCA5A5] cream:text-[#991B1B]'
+              : 'bg-[#12101E]/95 cream:bg-[#FBF7F0]/98 neon-green:bg-[#0E1713]/95 border-[#2A2442] cream:border-[#D8CCB8] neon-green:border-[#00E676]/35 text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] shadow-[0_0_24px_rgba(139,92,246,0.22)] cream:shadow-lg neon-green:shadow-[0_0_22px_rgba(0,230,118,0.18)]'
           }`}
         >
           {toast.message}

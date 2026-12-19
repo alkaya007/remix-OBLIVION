@@ -281,15 +281,15 @@ export function BookEditorScreen({
 
       <main className="flex-1 w-full max-w-4xl mx-auto px-4 sm:px-6 py-5 space-y-5">
         {isDownloadingBook && (
-          <div className="bg-amber-500/10 backdrop-blur-md border border-amber-500/40 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3">
-            <p className="text-xs sm:text-sm text-amber-200">
+          <div className="bg-amber-500/12 cream:bg-[#FEF3C7] neon-green:bg-amber-500/10 backdrop-blur-md border border-amber-500/40 cream:border-amber-500/45 rounded-2xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm">
+            <p className="text-xs sm:text-sm text-[#FDE68A] cream:text-[#78350F] leading-snug">
               Bu kitabın yeni bölümleri şu anda arka planda indiriliyor. Bölüm düzenlemelerini kaydetmek için önce indirmeyi durdurun veya tamamlanmasını bekleyin.
             </p>
             {onStopBackgroundDownload && (
               <button
                 type="button"
                 onClick={onStopBackgroundDownload}
-                className="min-h-[36px] px-3 py-1.5 rounded-xl bg-red-600/20 hover:bg-red-600/30 border border-red-500/40 text-red-200 text-xs font-semibold shrink-0"
+                className="min-h-[36px] self-start sm:self-auto px-3 py-1.5 rounded-xl bg-red-600/20 hover:bg-red-600/30 cream:bg-[#FEE2E2] cream:hover:bg-[#FECACA] border border-red-500/40 cream:border-red-400/60 text-[#FCA5A5] cream:text-[#991B1B] text-xs font-semibold shrink-0"
               >
                 İndirmeyi Durdur
               </button>

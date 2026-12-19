@@ -88,12 +88,12 @@ export function RecapModal({
               </div>
             </div>
           ) : errorMessage ? (
-            <div className="rounded-xl bg-red-500/10 border border-red-500/35 px-4 py-3 text-sm text-red-200 space-y-2">
+            <div className="rounded-xl bg-red-500/12 cream:bg-[#FEE2E2] border border-red-500/40 cream:border-red-400/55 px-4 py-3 text-sm text-[#FCA5A5] cream:text-[#991B1B] space-y-2">
               <p>{errorMessage}</p>
               <button
                 type="button"
                 onClick={onRefresh}
-                className="min-h-[36px] px-3 py-1 rounded-lg bg-[#12101E] border border-[#2A2442] text-xs font-medium text-[#E2E8F0] inline-flex items-center gap-1.5"
+                className="min-h-[36px] px-3 py-1 rounded-lg bg-[#12101E] cream:bg-white border border-[#2A2442] cream:border-red-300 text-xs font-medium text-[#E2E8F0] cream:text-[#991B1B] inline-flex items-center gap-1.5"
               >
                 <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>Tekrar Dene</span>
