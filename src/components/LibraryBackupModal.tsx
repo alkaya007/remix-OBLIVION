@@ -341,7 +341,7 @@ export function LibraryBackupModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4"
+      className="fixed inset-0 z-50 bg-black/75 cream:bg-[#241E1A]/45 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label="Kütüphane Yedekleme ve Geri Yükleme"
@@ -351,11 +351,14 @@ export function LibraryBackupModal({
         }
       }}
     >
-      <div className="w-full max-w-lg bg-[#12101E]/95 backdrop-blur-xl border border-[#2A2442] rounded-2xl overflow-hidden shadow-[0_16px_48px_rgba(0,0,0,0.7)] flex flex-col max-h-[90dvh]">
-        <div className="px-4 py-3.5 border-b border-[#2A2442] flex items-center justify-between gap-2">
+      <div className="w-full max-w-lg bg-[#12101E]/96 cream:bg-[#FBF7F0] neon-green:bg-[#0B120F] backdrop-blur-xl border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/25 rounded-2xl overflow-hidden shadow-[0_16px_48px_rgba(0,0,0,0.7)] cream:shadow-[0_18px_48px_rgba(36,30,26,0.18)] neon-green:shadow-[0_18px_52px_rgba(0,0,0,0.82)] flex flex-col max-h-[90dvh]">
+        <div className="px-4 py-3.5 border-b border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
-            <DatabaseBackup className="w-4 h-4 text-[#A855F7] shrink-0" aria-hidden="true" />
-            <h2 className="font-brand-gothic text-sm sm:text-base font-bold text-[#E2E8F0] truncate">
+            <DatabaseBackup
+              className="w-4 h-4 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0"
+              aria-hidden="true"
+            />
+            <h2 className="font-brand-gothic text-sm sm:text-base font-bold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] truncate">
               Yedekle / Geri Yükle (Önbellek Koruması)
             </h2>
           </div>
@@ -365,7 +368,7 @@ export function LibraryBackupModal({
             disabled={exporting || restoring}
             onClick={onClose}
             aria-label="Kapat"
-            className="w-9 h-9 rounded-full hover:bg-[#1A172B] disabled:opacity-40 text-[#94A3B8] hover:text-[#E2E8F0] flex items-center justify-center shrink-0"
+            className="w-9 h-9 rounded-full hover:bg-[#1A172B] cream:hover:bg-[#EFE7D9] neon-green:hover:bg-[#13201A] disabled:opacity-40 text-[#94A3B8] hover:text-[#E2E8F0] cream:text-[#6B6056] cream:hover:text-[#241E1A] neon-green:text-[#8AA696] neon-green:hover:text-[#E8F3EC] flex items-center justify-center shrink-0 transition-colors"
           >
             <X className="w-4 h-4" />
           </button>
@@ -373,10 +376,12 @@ export function LibraryBackupModal({
 
         <div className="p-4 space-y-4 overflow-y-auto flex-1">
           {/* Export Backup */}
-          <div className="p-4 rounded-xl bg-[#09080E]/85 border border-[#2A2442] space-y-3">
+          <div className="p-4 rounded-xl bg-[#0D0B16]/90 cream:bg-[#F3EDE2] neon-green:bg-[#0E1713] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/22 space-y-3">
             <div className="space-y-1">
-              <h3 className="text-sm font-semibold text-[#E2E8F0]">Tam Kütüphane Yedeği Al</h3>
-              <p className="text-xs text-[#94A3B8] leading-relaxed">
+              <h3 className="text-sm font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]">
+                Tam Kütüphane Yedeği Al
+              </h3>
+              <p className="text-xs text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] leading-relaxed">
                 Tüm kitapları, bölümleri, kapakları, notları, yer imlerini, kaldığınız yerleri ve
                 terim sözlüklerini tek bir JSON yedeğine aktarın.
               </p>
@@ -384,17 +389,20 @@ export function LibraryBackupModal({
 
             {/* Smart Folder Status Card (when supported) */}
             {canUseFolderOverwrite ? (
-              <div className="p-3 rounded-xl bg-[#12101E] border border-[#2A2442] space-y-2">
+              <div className="p-3 rounded-xl bg-[#12101E] cream:bg-[#FDFBF7] neon-green:bg-[#0A110E] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
-                    <FolderCheck className="w-4 h-4 text-[#A855F7] shrink-0" aria-hidden="true" />
+                    <FolderCheck
+                      className="w-4 h-4 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0"
+                      aria-hidden="true"
+                    />
                     <div className="min-w-0">
-                      <div className="text-xs font-semibold text-[#E2E8F0] truncate">
+                      <div className="text-xs font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] truncate">
                         {savedFolder
                           ? `Hedef Klasör: ${savedFolder.folderName}`
                           : 'Akıllı Klasör Yedekleme (Tek Dosya Üzerine Yaz)'}
                       </div>
-                      <div className="text-[11px] text-[#94A3B8] truncate">
+                      <div className="text-[11px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] truncate">
                         {savedFolder
                           ? `Her yedekte "${SMART_BACKUP_FILENAME}" doğrulanarak güncellenir`
                           : `İlk seçimden sonra "${SMART_BACKUP_FILENAME}" dosyası üzerine yazar`}
@@ -410,7 +418,7 @@ export function LibraryBackupModal({
                         onClick={() => void handleSelectBackupFolder()}
                         title="Klasörü Değiştir"
                         aria-label="Klasörü Değiştir"
-                        className="w-8 h-8 rounded-lg bg-[#1A172B] hover:bg-[#231F3A] border border-[#2A2442] text-[#CBD5E1] flex items-center justify-center"
+                        className="w-8 h-8 rounded-lg bg-[#1A172B] hover:bg-[#231F3A] cream:bg-[#FFFFFF] cream:hover:bg-[#EFE7D9] neon-green:bg-[#13201A] neon-green:hover:bg-[#1A2B23] border border-[#2A2442] cream:border-[#D8CCB8] neon-green:border-[#00E676]/25 text-[#CBD5E1] cream:text-[#241E1A] neon-green:text-[#E8F3EC] flex items-center justify-center transition-colors"
                       >
                         <FolderCog className="w-3.5 h-3.5" />
                       </button>
@@ -420,7 +428,7 @@ export function LibraryBackupModal({
                         onClick={() => void handleClearSavedFolder()}
                         title="Klasör Bağlantısını Kaldır"
                         aria-label="Klasör Bağlantısını Kaldır"
-                        className="w-8 h-8 rounded-lg bg-[#1A172B] hover:bg-red-500/20 border border-[#2A2442] text-[#94A3B8] hover:text-red-300 flex items-center justify-center"
+                        className="w-8 h-8 rounded-lg bg-[#1A172B] hover:bg-red-500/20 cream:bg-[#FFFFFF] cream:hover:bg-red-500/12 neon-green:bg-[#13201A] neon-green:hover:bg-red-500/20 border border-[#2A2442] cream:border-[#D8CCB8] neon-green:border-[#00E676]/25 text-[#94A3B8] hover:text-red-300 cream:text-[#6B6056] cream:hover:text-red-600 neon-green:text-[#8AA696] neon-green:hover:text-red-300 flex items-center justify-center transition-colors"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -429,14 +437,14 @@ export function LibraryBackupModal({
                 </div>
               </div>
             ) : (
-              <div className="px-3 py-2 rounded-xl bg-[#12101E] border border-[#2A2442]/80 text-[11px] text-[#94A3B8]">
+              <div className="px-3 py-2 rounded-xl bg-[#12101E] cream:bg-[#FDFBF7] neon-green:bg-[#0A110E] border border-[#2A2442]/80 cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 text-[11px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696]">
                 Bu cihaz/tarayıcı doğrudan klasör üzerine yazmayı desteklemiyor; yedekler klasik
                 indirme yöntemiyle kaydedilir.
               </div>
             )}
 
             {/* Encrypted API Keys Toggle (Default OFF) */}
-            <div className="p-3 rounded-xl bg-[#12101E] border border-[#2A2442] space-y-2.5">
+            <div className="p-3 rounded-xl bg-[#12101E] cream:bg-[#FDFBF7] neon-green:bg-[#0A110E] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 space-y-2.5">
               <label className="flex items-start gap-2.5 cursor-pointer select-none">
                 <input
                   type="checkbox"
@@ -448,14 +456,17 @@ export function LibraryBackupModal({
                       setEncryptionPasswordConfirm('');
                     }
                   }}
-                  className="mt-0.5 w-4 h-4 accent-[#8B5CF6] rounded shrink-0"
+                  className="mt-0.5 w-4 h-4 accent-[#8B5CF6] cream:accent-[#7C3AED] neon-green:accent-[#00E676] rounded shrink-0"
                 />
                 <div className="space-y-0.5 text-xs">
-                  <div className="font-semibold text-[#E2E8F0] inline-flex items-center gap-1.5">
-                    <KeyRound className="w-3.5 h-3.5 text-[#A855F7] shrink-0" aria-hidden="true" />
+                  <div className="font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] inline-flex items-center gap-1.5">
+                    <KeyRound
+                      className="w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0"
+                      aria-hidden="true"
+                    />
                     <span>API anahtarlarını şifreli olarak dahil et (PBKDF2 + AES-GCM parola korumalı)</span>
                   </div>
-                  <p className="text-[11px] text-[#94A3B8] leading-snug">
+                  <p className="text-[11px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] leading-snug">
                     Varsayılan olarak kapalıdır. Açıldığında yalnızca belirlediğiniz parola ile
                     şifrelenmiş oturum erişim anahtarı ve kasa bilgileri yedeğe eklenir.
                   </p>
@@ -471,13 +482,13 @@ export function LibraryBackupModal({
                       onChange={(e) => setEncryptionPassword(e.target.value)}
                       placeholder="Şifreleme parolası (en az 6 karakter)"
                       autoComplete="new-password"
-                      className="w-full min-h-[38px] pl-3 pr-9 rounded-lg bg-[#09080E] border border-[#2A2442] focus:border-[#8B5CF6] focus:outline-none text-xs text-[#E2E8F0] placeholder-[#64748B]"
+                      className="w-full min-h-[38px] pl-3 pr-9 rounded-lg bg-[#09080E] cream:bg-[#FFFFFF] neon-green:bg-[#070C0A] border border-[#2A2442] cream:border-[#D8CCB8] neon-green:border-[#00E676]/25 focus:border-[#8B5CF6] cream:focus:border-[#7C3AED] neon-green:focus:border-[#00E676] focus:outline-none text-xs text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] placeholder-[#64748B] cream:placeholder-[#9A8D7E] neon-green:placeholder-[#5D7A6B]"
                     />
                     <button
                       type="button"
                       onClick={() => setShowEncryptionPassword((v) => !v)}
                       aria-label={showEncryptionPassword ? 'Parolayı Gizle' : 'Parolayı Göster'}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 text-[#94A3B8] hover:text-[#E2E8F0]"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-[#94A3B8] hover:text-[#E2E8F0] cream:text-[#6B6056] cream:hover:text-[#241E1A] neon-green:text-[#8AA696] neon-green:hover:text-[#E8F3EC]"
                     >
                       {showEncryptionPassword ? (
                         <EyeOff className="w-3.5 h-3.5" />
@@ -493,7 +504,7 @@ export function LibraryBackupModal({
                     onChange={(e) => setEncryptionPasswordConfirm(e.target.value)}
                     placeholder="Parolayı tekrar girin"
                     autoComplete="new-password"
-                    className="w-full min-h-[38px] px-3 rounded-lg bg-[#09080E] border border-[#2A2442] focus:border-[#8B5CF6] focus:outline-none text-xs text-[#E2E8F0] placeholder-[#64748B]"
+                    className="w-full min-h-[38px] px-3 rounded-lg bg-[#09080E] cream:bg-[#FFFFFF] neon-green:bg-[#070C0A] border border-[#2A2442] cream:border-[#D8CCB8] neon-green:border-[#00E676]/25 focus:border-[#8B5CF6] cream:focus:border-[#7C3AED] neon-green:focus:border-[#00E676] focus:outline-none text-xs text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] placeholder-[#64748B] cream:placeholder-[#9A8D7E] neon-green:placeholder-[#5D7A6B]"
                   />
                 </div>
               )}
@@ -505,7 +516,7 @@ export function LibraryBackupModal({
                   type="button"
                   disabled={exporting || restoring || existingBooks.length === 0}
                   onClick={() => void handleSmartFolderBackup()}
-                  className="min-h-[44px] flex-1 px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] disabled:opacity-45 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-[0_0_18px_rgba(139,92,246,0.35)] transition-all"
+                  className="min-h-[44px] flex-1 px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] cream:from-[#7C3AED] cream:to-[#8B5CF6] cream:hover:from-[#6D28D9] cream:hover:to-[#7C3AED] neon-green:from-[#00E676] neon-green:to-[#2DD4BF] neon-green:hover:from-[#2DD4BF] neon-green:hover:to-[#00E676] disabled:opacity-45 text-white neon-green:text-[#04130B] text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-[0_0_18px_rgba(139,92,246,0.35)] cream:shadow-[0_4px_14px_rgba(124,58,237,0.25)] neon-green:shadow-[0_0_18px_rgba(0,230,118,0.32)] transition-all"
                 >
                   {exporting ? (
                     <>
@@ -530,9 +541,9 @@ export function LibraryBackupModal({
                   type="button"
                   disabled={exporting || restoring || existingBooks.length === 0}
                   onClick={() => void handleClassicDownloadExport()}
-                  className="min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] border border-[#2A2442] disabled:opacity-45 text-[#E2E8F0] text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors shrink-0"
+                  className="min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] cream:bg-[#FFFFFF] cream:hover:bg-[#EFE7D9] neon-green:bg-[#13201A] neon-green:hover:bg-[#1A2B23] border border-[#2A2442] cream:border-[#D8CCB8] neon-green:border-[#00E676]/25 disabled:opacity-45 text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors shrink-0"
                 >
-                  <Download className="w-4 h-4 text-[#C4B5FD]" />
+                  <Download className="w-4 h-4 text-[#C4B5FD] cream:text-[#7C3AED] neon-green:text-[#00E676]" />
                   <span>İndir (.json)</span>
                 </button>
               </div>
@@ -541,7 +552,7 @@ export function LibraryBackupModal({
                 type="button"
                 disabled={exporting || restoring || existingBooks.length === 0}
                 onClick={() => void handleClassicDownloadExport()}
-                className="min-h-[44px] w-full px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] disabled:opacity-45 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-[0_0_18px_rgba(139,92,246,0.35)] transition-all"
+                className="min-h-[44px] w-full px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] cream:from-[#7C3AED] cream:to-[#8B5CF6] cream:hover:from-[#6D28D9] cream:hover:to-[#7C3AED] neon-green:from-[#00E676] neon-green:to-[#2DD4BF] neon-green:hover:from-[#2DD4BF] neon-green:hover:to-[#00E676] disabled:opacity-45 text-white neon-green:text-[#04130B] text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-[0_0_18px_rgba(139,92,246,0.35)] cream:shadow-[0_4px_14px_rgba(124,58,237,0.25)] neon-green:shadow-[0_0_18px_rgba(0,230,118,0.32)] transition-all"
               >
                 {exporting ? (
                   <>
@@ -561,13 +572,18 @@ export function LibraryBackupModal({
           </div>
 
           {/* Restore Backup */}
-          <div className="p-4 rounded-xl bg-[#09080E]/85 border border-[#2A2442] space-y-3">
+          <div className="p-4 rounded-xl bg-[#0D0B16]/90 cream:bg-[#F3EDE2] neon-green:bg-[#0E1713] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/22 space-y-3">
             <div className="space-y-1">
-              <h3 className="text-sm font-semibold text-[#E2E8F0]">Yedekten Geri Yükle</h3>
-              <p className="text-xs text-[#94A3B8] leading-relaxed">
-                Daha önce kaydettiğiniz <span className="text-[#E2E8F0]">.json</span> yedek dosyasını
-                seçin. Mevcut kütüphaneniz silinmez; aynı kitaplarla karşılaşılırsa nasıl işlem
-                yapılacağını seçebilirsiniz.
+              <h3 className="text-sm font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]">
+                Yedekten Geri Yükle
+              </h3>
+              <p className="text-xs text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] leading-relaxed">
+                Daha önce kaydettiğiniz{' '}
+                <span className="font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]">
+                  .json
+                </span>{' '}
+                yedek dosyasını seçin. Mevcut kütüphaneniz silinmez; aynı kitaplarla karşılaşılırsa
+                nasıl işlem yapılacağını seçebilirsiniz.
               </p>
             </div>
 
@@ -577,9 +593,9 @@ export function LibraryBackupModal({
                   type="button"
                   disabled={exporting || restoring}
                   onClick={() => fileInputRef.current?.click()}
-                  className="min-h-[44px] w-full px-4 py-2.5 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] border border-[#2A2442] disabled:opacity-45 text-[#E2E8F0] text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+                  className="min-h-[44px] w-full px-4 py-2.5 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] cream:bg-[#FFFFFF] cream:hover:bg-[#EFE7D9] neon-green:bg-[#13201A] neon-green:hover:bg-[#1A2B23] border border-[#2A2442] cream:border-[#D8CCB8] neon-green:border-[#00E676]/25 disabled:opacity-45 text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
                 >
-                  <Upload className="w-4 h-4 text-emerald-400" />
+                  <Upload className="w-4 h-4 text-emerald-400 cream:text-[#7C3AED] neon-green:text-[#00E676]" />
                   <span>Yedek Dosyası Seç (.json)</span>
                 </button>
                 <input
@@ -597,35 +613,37 @@ export function LibraryBackupModal({
             ) : (
               conflictAnalysis && (
                 <div className="space-y-3 pt-1">
-                  <div className="p-3 rounded-xl bg-[#12101E] border border-[#2A2442] space-y-1.5 text-xs">
-                    <div className="flex items-center gap-2 font-semibold text-emerald-300">
+                  <div className="p-3 rounded-xl bg-[#12101E] cream:bg-[#FDFBF7] neon-green:bg-[#0A110E] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 space-y-1.5 text-xs">
+                    <div className="flex items-center gap-2 font-semibold text-emerald-300 cream:text-emerald-700 neon-green:text-[#00E676]">
                       <CheckCircle2 className="w-4 h-4 shrink-0" />
                       <span>Yedek Dosyası Hazır</span>
                     </div>
-                    <div className="text-[#CBD5E1] tabular-nums">
+                    <div className="text-[#CBD5E1] cream:text-[#241E1A] neon-green:text-[#E8F3EC] tabular-nums">
                       Toplam {conflictAnalysis.totalBackupBooks} kitap ·{' '}
                       {conflictAnalysis.totalBackupChapters} bölüm
                       {parsedBackup.exportedAt
                         ? ` · Tarih: ${new Date(parsedBackup.exportedAt).toLocaleDateString('tr-TR')}`
                         : ''}
                     </div>
-                    <div className="text-[#94A3B8] tabular-nums">
+                    <div className="text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] tabular-nums">
                       {conflictAnalysis.newEntries.length} yeni kitap ·{' '}
                       {conflictAnalysis.conflictEntries.length} mevcut kitapla eşleşiyor
                     </div>
                   </div>
 
                   {parsedBackup.encryptedCredentials && (
-                    <div className="p-3 rounded-xl bg-[#12101E] border border-[#8B5CF6]/40 space-y-2">
-                      <div className="flex items-center gap-1.5 text-xs font-semibold text-[#C4B5FD]">
+                    <div className="p-3 rounded-xl bg-[#12101E] cream:bg-[#FDFBF7] neon-green:bg-[#0A110E] border border-[#8B5CF6]/40 cream:border-[#7C3AED]/35 neon-green:border-[#00E676]/35 space-y-2">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-[#C4B5FD] cream:text-[#6D28D9] neon-green:text-[#00E676]">
                         <Lock className="w-3.5 h-3.5 shrink-0" />
                         <span>Şifreli Anahtar Bölümü Bulundu (PBKDF2 + AES-GCM)</span>
                       </div>
                       {unlockedKeyNotice ? (
-                        <div className="text-[11px] text-emerald-300">{unlockedKeyNotice}</div>
+                        <div className="text-[11px] text-emerald-300 cream:text-emerald-700 neon-green:text-[#00E676]">
+                          {unlockedKeyNotice}
+                        </div>
                       ) : (
                         <>
-                          <p className="text-[11px] text-[#94A3B8]">
+                          <p className="text-[11px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696]">
                             Anahtarları da geri yüklemek için yedekleme parolasını girin (yalnızca
                             kitapları yüklemek için boş bırakabilirsiniz).
                           </p>
@@ -637,7 +655,7 @@ export function LibraryBackupModal({
                                 onChange={(e) => setRestoreKeyPassword(e.target.value)}
                                 placeholder="Yedek parolası"
                                 autoComplete="current-password"
-                                className="w-full min-h-[36px] pl-3 pr-8 rounded-lg bg-[#09080E] border border-[#2A2442] focus:border-[#8B5CF6] focus:outline-none text-xs text-[#E2E8F0] placeholder-[#64748B]"
+                                className="w-full min-h-[36px] pl-3 pr-8 rounded-lg bg-[#09080E] cream:bg-[#FFFFFF] neon-green:bg-[#070C0A] border border-[#2A2442] cream:border-[#D8CCB8] neon-green:border-[#00E676]/25 focus:border-[#8B5CF6] cream:focus:border-[#7C3AED] neon-green:focus:border-[#00E676] focus:outline-none text-xs text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] placeholder-[#64748B] cream:placeholder-[#9A8D7E] neon-green:placeholder-[#5D7A6B]"
                               />
                               <button
                                 type="button"
@@ -645,7 +663,7 @@ export function LibraryBackupModal({
                                 aria-label={
                                   showRestoreKeyPassword ? 'Parolayı Gizle' : 'Parolayı Göster'
                                 }
-                                className="absolute right-2 top-1/2 -translate-y-1/2 text-[#94A3B8] hover:text-[#E2E8F0]"
+                                className="absolute right-2 top-1/2 -translate-y-1/2 text-[#94A3B8] hover:text-[#E2E8F0] cream:text-[#6B6056] cream:hover:text-[#241E1A] neon-green:text-[#8AA696] neon-green:hover:text-[#E8F3EC]"
                               >
                                 {showRestoreKeyPassword ? (
                                   <EyeOff className="w-3.5 h-3.5" />
@@ -658,7 +676,7 @@ export function LibraryBackupModal({
                               type="button"
                               disabled={!restoreKeyPassword.trim()}
                               onClick={() => void handleUnlockCredentials()}
-                              className="min-h-[36px] px-3 rounded-lg bg-[#8B5CF6]/20 hover:bg-[#8B5CF6]/30 border border-[#8B5CF6]/45 disabled:opacity-45 text-xs font-semibold text-[#E2E8F0]"
+                              className="min-h-[36px] px-3 rounded-lg bg-[#8B5CF6]/20 hover:bg-[#8B5CF6]/30 cream:bg-[#7C3AED]/14 cream:hover:bg-[#7C3AED]/22 neon-green:bg-[#00E676]/16 neon-green:hover:bg-[#00E676]/24 border border-[#8B5CF6]/45 cream:border-[#7C3AED]/40 neon-green:border-[#00E676]/40 disabled:opacity-45 text-xs font-semibold text-[#E2E8F0] cream:text-[#5B21B6] neon-green:text-[#00E676]"
                             >
                               Kilidi Aç
                             </button>
@@ -670,44 +688,44 @@ export function LibraryBackupModal({
 
                   {conflictAnalysis.conflictEntries.length > 0 && (
                     <div className="space-y-2">
-                      <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-300">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-300 cream:text-amber-700 neon-green:text-amber-300">
                         <AlertCircle className="w-3.5 h-3.5 shrink-0" />
                         <span>
                           Aynı kitap kütüphanede zaten var ({conflictAnalysis.conflictEntries.length} kitap):
                         </span>
                       </div>
 
-                      <label className="flex items-start gap-2.5 p-2.5 rounded-xl bg-[#12101E] border border-[#2A2442] cursor-pointer">
+                      <label className="flex items-start gap-2.5 p-2.5 rounded-xl bg-[#12101E] cream:bg-[#FDFBF7] neon-green:bg-[#0A110E] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 cursor-pointer">
                         <input
                           type="radio"
                           name="backup-conflict"
                           checked={conflictStrategy === 'skip'}
                           onChange={() => setConflictStrategy('skip')}
-                          className="mt-0.5 accent-[#8B5CF6]"
+                          className="mt-0.5 accent-[#8B5CF6] cream:accent-[#7C3AED] neon-green:accent-[#00E676]"
                         />
                         <div className="text-xs space-y-0.5">
-                          <div className="font-semibold text-[#E2E8F0]">
+                          <div className="font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]">
                             Mevcut kitapları koru, sadece yenileri ekle
                           </div>
-                          <div className="text-[#94A3B8]">
+                          <div className="text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696]">
                             Şu an kütüphanede olan kitaplara dokunulmaz, sadece eksik kitaplar geri yüklenir.
                           </div>
                         </div>
                       </label>
 
-                      <label className="flex items-start gap-2.5 p-2.5 rounded-xl bg-[#12101E] border border-[#2A2442] cursor-pointer">
+                      <label className="flex items-start gap-2.5 p-2.5 rounded-xl bg-[#12101E] cream:bg-[#FDFBF7] neon-green:bg-[#0A110E] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 cursor-pointer">
                         <input
                           type="radio"
                           name="backup-conflict"
                           checked={conflictStrategy === 'update'}
                           onChange={() => setConflictStrategy('update')}
-                          className="mt-0.5 accent-[#8B5CF6]"
+                          className="mt-0.5 accent-[#8B5CF6] cream:accent-[#7C3AED] neon-green:accent-[#00E676]"
                         />
                         <div className="text-xs space-y-0.5">
-                          <div className="font-semibold text-[#E2E8F0]">
+                          <div className="font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]">
                             Aynı kitapları yedektekiyle güncelle
                           </div>
-                          <div className="text-[#94A3B8]">
+                          <div className="text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696]">
                             Eşleşen kitapların bölümleri ve notları yedektekiyle güncellenir; mevcut okuma ilerlemeniz korunur.
                           </div>
                         </div>
@@ -720,7 +738,7 @@ export function LibraryBackupModal({
                       type="button"
                       disabled={restoring}
                       onClick={() => setParsedBackup(null)}
-                      className="min-h-[42px] px-4 py-2 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] border border-[#2A2442] text-xs sm:text-sm font-medium text-[#E2E8F0]"
+                      className="min-h-[42px] px-4 py-2 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] cream:bg-[#FFFFFF] cream:hover:bg-[#EFE7D9] neon-green:bg-[#13201A] neon-green:hover:bg-[#1A2B23] border border-[#2A2442] cream:border-[#D8CCB8] neon-green:border-[#00E676]/25 text-xs sm:text-sm font-medium text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] transition-colors"
                     >
                       İptal
                     </button>
@@ -728,7 +746,7 @@ export function LibraryBackupModal({
                       type="button"
                       disabled={restoring}
                       onClick={() => void handleStartRestore()}
-                      className="min-h-[42px] flex-1 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2"
+                      className="min-h-[42px] flex-1 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 neon-green:bg-[#00E676] neon-green:hover:bg-[#2DD4BF] disabled:opacity-50 text-white neon-green:text-[#04130B] text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
                     >
                       {restoring ? (
                         <>

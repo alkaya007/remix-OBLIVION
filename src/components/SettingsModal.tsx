@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bell,
   CheckCircle2,
@@ -213,6 +213,10 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>('general');
   const [readerTheme, setAppTheme] = useAppTheme();
+  const pagerViewportRef = useRef<HTMLDivElement>(null);
+  const pagerTrackRef = useRef<HTMLDivElement>(null);
+  const activeTabRef = useRef<SettingsTab>(activeTab);
+  activeTabRef.current = activeTab;
 
   const [useSerif, setUseSerif] = useState<boolean>(() => {
     try {
@@ -344,6 +348,192 @@ export function SettingsModal({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose, open]);
+
+  // Smooth horizontal slide sync when switching between Genel Ayarlar and API Yönetimi
+  useEffect(() => {
+    if (!open) return;
+    const track = pagerTrackRef.current;
+    if (!track) return;
+    const reduced =
+      typeof window !== 'undefined' &&
+      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+    track.style.transition = reduced
+      ? 'none'
+      : 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1)';
+    track.style.transform =
+      activeTab === 'general' ? 'translate3d(0%, 0, 0)' : 'translate3d(-50%, 0, 0)';
+  }, [activeTab, open]);
+
+  // Interactive finger-tracking horizontal pager inside SettingsModal with strict vertical scroll protection
+  useEffect(() => {
+    if (!open) return;
+    const viewport = pagerViewportRef.current;
+    const track = pagerTrackRef.current;
+    if (!viewport || !track) return;
+
+    const SLIDE_TRANSITION = 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1)';
+    const DIRECTION_LOCK_PX = 12;
+
+    let mode: 'idle' | 'undecided' | 'horizontal' | 'vertical' = 'idle';
+    let startX = 0;
+    let startY = 0;
+    let startTime = 0;
+    let lockOffsetX = 0;
+    let lastDeltaX = 0;
+    let viewportW = 0;
+    let startIndex = 0;
+
+    const isReducedMotion = () =>
+      typeof window !== 'undefined' &&
+      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+
+    const resetVisualToTab = (tab: SettingsTab) => {
+      track.style.transition = isReducedMotion() ? 'none' : SLIDE_TRANSITION;
+      track.style.transform =
+        tab === 'general' ? 'translate3d(0%, 0, 0)' : 'translate3d(-50%, 0, 0)';
+    };
+
+    const isInsideHorizontalScrollable = (target: HTMLElement | null): boolean => {
+      let node: HTMLElement | null = target;
+      while (node && node !== viewport && node !== document.body) {
+        if (node.scrollWidth > node.clientWidth + 4) {
+          const style = window.getComputedStyle(node);
+          if (style.overflowX === 'auto' || style.overflowX === 'scroll') {
+            return true;
+          }
+        }
+        node = node.parentElement;
+      }
+      return false;
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      mode = 'idle';
+      if (e.touches.length !== 1) return;
+
+      const sel = window.getSelection();
+      if (sel && sel.toString().trim().length > 0) return;
+
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest(
+          'input, textarea, select, [contenteditable="true"], [role="slider"], [data-swipe-ignore="true"]'
+        )
+      ) {
+        return;
+      }
+
+      if (isInsideHorizontalScrollable(target)) return;
+
+      const rect = viewport.getBoundingClientRect();
+      viewportW = rect.width;
+      if (viewportW <= 0) return;
+
+      const touch = e.touches[0];
+      startX = touch.clientX;
+      startY = touch.clientY;
+      startTime = Date.now();
+      lockOffsetX = 0;
+      lastDeltaX = 0;
+      startIndex = activeTabRef.current === 'general' ? 0 : 1;
+      mode = 'undecided';
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (mode === 'idle' || mode === 'vertical') return;
+      if (e.touches.length !== 1) {
+        if (mode === 'horizontal') resetVisualToTab(activeTabRef.current);
+        mode = 'idle';
+        return;
+      }
+
+      const touch = e.touches[0];
+      const dx = touch.clientX - startX;
+      const dy = touch.clientY - startY;
+
+      if (mode === 'undecided') {
+        const absX = Math.abs(dx);
+        const absY = Math.abs(dy);
+        if (absX < DIRECTION_LOCK_PX && absY < DIRECTION_LOCK_PX) {
+          return;
+        }
+
+        if (absY >= absX) {
+          mode = 'vertical';
+          return;
+        }
+
+        const draggingTowardAdjacent =
+          (startIndex === 0 && dx < 0) || (startIndex === 1 && dx > 0);
+        if (!draggingTowardAdjacent) {
+          mode = 'vertical';
+          return;
+        }
+
+        mode = 'horizontal';
+        lockOffsetX = dx;
+        track.style.transition = 'none';
+      }
+
+      if (mode === 'horizontal') {
+        if (e.cancelable) {
+          e.preventDefault();
+        }
+        const dragDx = dx - lockOffsetX;
+        lastDeltaX = dragDx;
+        const basePx = startIndex === 0 ? 0 : -viewportW;
+        const clampedPx = Math.max(-viewportW, Math.min(0, basePx + dragDx));
+        track.style.transform = `translate3d(${clampedPx}px, 0, 0)`;
+      }
+    };
+
+    const finishDrag = (cancelled: boolean) => {
+      if (mode !== 'horizontal') {
+        mode = 'idle';
+        return;
+      }
+      mode = 'idle';
+
+      const elapsedMs = Math.max(1, Date.now() - startTime);
+      const distanceThreshold = Math.min(70, Math.round(viewportW * 0.2));
+      const isQuickFlick = Math.abs(lastDeltaX) >= 36 && elapsedMs < 260;
+
+      let nextTab: SettingsTab = startIndex === 0 ? 'general' : 'api';
+      if (!cancelled) {
+        if (
+          startIndex === 0 &&
+          (lastDeltaX <= -distanceThreshold || (lastDeltaX < 0 && isQuickFlick))
+        ) {
+          nextTab = 'api';
+        } else if (
+          startIndex === 1 &&
+          (lastDeltaX >= distanceThreshold || (lastDeltaX > 0 && isQuickFlick))
+        ) {
+          nextTab = 'general';
+        }
+      }
+
+      resetVisualToTab(nextTab);
+      if (nextTab !== activeTabRef.current) {
+        setActiveTab(nextTab);
+      }
+    };
+
+    const onTouchEnd = () => finishDrag(false);
+    const onTouchCancel = () => finishDrag(true);
+
+    viewport.addEventListener('touchstart', onTouchStart, { passive: true });
+    viewport.addEventListener('touchmove', onTouchMove, { passive: false });
+    viewport.addEventListener('touchend', onTouchEnd, { passive: true });
+    viewport.addEventListener('touchcancel', onTouchCancel, { passive: true });
+
+    return () => {
+      viewport.removeEventListener('touchstart', onTouchStart);
+      viewport.removeEventListener('touchmove', onTouchMove);
+      viewport.removeEventListener('touchend', onTouchEnd);
+      viewport.removeEventListener('touchcancel', onTouchCancel);
+    };
+  }, [open]);
 
   if (!open) return null;
 
@@ -535,7 +725,7 @@ export function SettingsModal({
         aria-hidden="true"
         onClick={onClose}
       />
-      <div className="relative z-10 w-full sm:max-w-md max-h-[90dvh] flex flex-col rounded-t-3xl sm:rounded-2xl bg-[#12101E]/98 border border-[#2A2442] shadow-[0_16px_48px_rgba(0,0,0,0.75)] overflow-hidden pb-[var(--safe-bottom)] pointer-events-auto">
+      <div className="relative z-10 w-full sm:max-w-md h-[min(86dvh,740px)] max-h-[90dvh] flex flex-col rounded-t-3xl sm:rounded-2xl bg-[#12101E]/98 border border-[#2A2442] shadow-[0_16px_48px_rgba(0,0,0,0.75)] overflow-hidden pb-[var(--safe-bottom)] pointer-events-auto">
         <div className="px-4 sm:px-5 pt-3.5 pb-3 border-b border-[#2A2442] bg-[#0D0B16]/85 space-y-3 shrink-0">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
@@ -607,9 +797,27 @@ export function SettingsModal({
           </div>
         </div>
 
-        <div className="p-4 sm:p-5 space-y-4 overflow-y-auto">
-          {activeTab === 'general' ? (
-            <>
+        <div
+          ref={pagerViewportRef}
+          className="flex-1 min-h-0 overflow-hidden touch-pan-y"
+        >
+          <div
+            ref={pagerTrackRef}
+            className="flex w-[200%] h-full will-change-transform"
+            style={{
+              transform:
+                activeTab === 'general'
+                  ? 'translate3d(0%, 0, 0)'
+                  : 'translate3d(-50%, 0, 0)',
+              transition: 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1)'
+            }}
+          >
+            <div
+              role="tabpanel"
+              aria-label="Genel Ayarlar"
+              aria-hidden={activeTab !== 'general'}
+              className="w-1/2 h-full shrink-0 overflow-y-auto overflow-x-hidden overscroll-y-contain p-4 sm:p-5 space-y-4"
+            >
               {/* Default App & Reader Theme */}
               <div className="space-y-2">
                 <div className="text-xs font-semibold text-[#94A3B8] cream:text-[#6B6056]">
@@ -1143,9 +1351,14 @@ export function SettingsModal({
                 )}
 
               <PWAInstallButton variant="card" />
-            </>
-          ) : (
-            <>
+            </div>
+
+            <div
+              role="tabpanel"
+              aria-label="API Yönetimi"
+              aria-hidden={activeTab !== 'api'}
+              className="w-1/2 h-full shrink-0 overflow-y-auto overflow-x-hidden overscroll-y-contain p-4 sm:p-5 space-y-4"
+            >
               {/* Local Gemini API Keys Manager */}
               <div className="rounded-xl bg-[#0D0B16]/85 border border-[#2A2442] p-3.5 space-y-3">
                 <div className="flex items-center justify-between gap-2">
@@ -1487,8 +1700,8 @@ export function SettingsModal({
                     )}
                   </div>
                 )}
-            </>
-          )}
+            </div>
+          </div>
         </div>
       </div>
     </div>

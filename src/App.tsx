@@ -63,7 +63,11 @@ import type { Book, ChapterMeta, ParsedBookResult, ReadingShelfStatus, Translati
 import { LibraryScreen } from './components/LibraryScreen';
 import { MainTabPager } from './components/MainTabPager';
 import { BookDetailScreen } from './components/BookDetailScreen';
-import { ReaderScreen, type ReaderJumpTarget } from './components/ReaderScreen';
+import {
+  ReaderScreen,
+  type ReaderBackSlideState,
+  type ReaderJumpTarget
+} from './components/ReaderScreen';
 import { ConfirmModal } from './components/ConfirmModal';
 import { LibraryBackupModal } from './components/LibraryBackupModal';
 import { MobileBottomTabBar, type MainTab } from './components/MainTabBar';
@@ -176,6 +180,29 @@ export default function App() {
   );
 
   const startupRadarTriggeredRef = useRef(false);
+  const [readerDetailUnderlayOpen, setReaderDetailUnderlayOpen] = useState(false);
+  const readerUnderlayRef = useRef<HTMLDivElement>(null);
+  const readerUnderlayScrimRef = useRef<HTMLDivElement>(null);
+
+  const handleReaderBackSlideUpdate = useCallback((state: ReaderBackSlideState) => {
+    if (state.active) {
+      setReaderDetailUnderlayOpen((prev) => (prev ? prev : true));
+      const clamped = Math.max(0, Math.min(1, state.progress));
+      if (readerUnderlayRef.current) {
+        readerUnderlayRef.current.style.transition = state.transition;
+        readerUnderlayRef.current.style.transform = `translate3d(${-22 * (1 - clamped)}%, 0, 0)`;
+      }
+      if (readerUnderlayScrimRef.current) {
+        readerUnderlayScrimRef.current.style.transition =
+          state.transition === 'none'
+            ? 'none'
+            : 'opacity 320ms cubic-bezier(0.22, 1, 0.36, 1)';
+        readerUnderlayScrimRef.current.style.opacity = String(0.28 * (1 - clamped));
+      }
+    } else {
+      setReaderDetailUnderlayOpen(false);
+    }
+  }, []);
 
   const [autoTranslateOnImport, setAutoTranslateOnImport] = useState(false);
   const [autoDownloadTranslatedEpubOnImport, setAutoDownloadTranslatedEpubOnImport] =
@@ -1075,7 +1102,21 @@ export default function App() {
   }, [loadLibrary]);
 
   const handleOpenBookDetailFromReader = useCallback(async () => {
-    const targetBookId = readerData?.book.id;
+    const fallbackBook = readerData?.book ?? null;
+    const targetBookId = fallbackBook?.id;
+    setReaderDetailUnderlayOpen(false);
+    if (fallbackBook) {
+      setDetailBook((prev) => (prev && prev.id === fallbackBook.id ? prev : fallbackBook));
+      setScreen('detail');
+      setReaderData(null);
+      window.scrollTo({ top: 0, behavior: 'instant' });
+      const fresh = await FenrirDB.getBook(fallbackBook.id).catch(() => undefined);
+      if (fresh) {
+        setDetailBook(fresh);
+      }
+      void loadLibrary();
+      return;
+    }
     setReaderData(null);
     if (targetBookId) {
       await handleSelectBook(targetBookId);
@@ -1084,7 +1125,7 @@ export default function App() {
     }
     setScreen('library');
     await loadLibrary();
-  }, [handleSelectBook, loadLibrary, readerData?.book.id]);
+  }, [handleSelectBook, loadLibrary, readerData?.book]);
 
   const handleBackFromDetail = useCallback(async () => {
     setDetailBook(null);
@@ -1402,40 +1443,98 @@ export default function App() {
       )}
 
       {screen === 'reader' && readerData && (
-        <ReaderScreen
-          key={`${readerData.book.id}_${readerRevision}`}
-          book={readerData.book}
-          chaptersList={readerData.chaptersList}
-          initialTarget={readerData.initialTarget}
-          fontSize={fontSize}
-          onChangeFontSize={handleChangeFontSize}
-          onBackToLibrary={() => void handleBackFromReader()}
-          onOpenBookDetail={() => void handleOpenBookDetailFromReader()}
-          onOpenEditor={() => void handleOpenEditorFromReader()}
-          onBookReadChaptersChange={(nextRead) => {
-            setReaderData((prev) =>
-              prev ? { ...prev, book: { ...prev.book, readChapters: nextRead } } : prev
-            );
-          }}
-          onBookHighlightsChange={(nextHighlights) => {
-            setReaderData((prev) =>
-              prev ? { ...prev, book: { ...prev.book, highlights: nextHighlights } } : prev
-            );
-            setDetailBook((prev) =>
-              prev && prev.id === readerData.book.id
-                ? { ...prev, highlights: nextHighlights }
-                : prev
-            );
-          }}
-          onChaptersListUpdated={(nextChapters) => {
-            setReaderData((prev) =>
-              prev ? { ...prev, chaptersList: nextChapters } : prev
-            );
-          }}
-          onBarsHiddenChange={setReaderBarsHidden}
-          onThemeChange={setReaderIsOled}
-          onShowToast={showToast}
-        />
+        <>
+          {readerDetailUnderlayOpen && (
+            <div
+              className="fixed inset-0 z-[15] overflow-hidden pointer-events-none select-none"
+              aria-hidden="true"
+            >
+              <div
+                ref={readerUnderlayRef}
+                className="w-full h-full overflow-hidden will-change-transform"
+                style={{ transform: 'translate3d(-22%, 0, 0)' }}
+              >
+                <BookDetailScreen
+                  book={
+                    detailBook && detailBook.id === readerData.book.id
+                      ? detailBook
+                      : readerData.book
+                  }
+                  checkingUpdates={checkingUpdates}
+                  recapAvailable={recapServerAvailable && recapSettingEnabled}
+                  backgroundJob={backgroundJob}
+                  backgroundJobs={backgroundJobs}
+                  interruptedJobs={interruptedJobs}
+                  translationJob={translationJob}
+                  onStopBackgroundDownload={stopBackgroundDownload}
+                  onDismissBackgroundJob={dismissBackgroundJobBanner}
+                  onStopDownloadJob={stopDownloadJobById}
+                  onDismissDownloadJob={dismissBackgroundJobById}
+                  onResumeInterruptedJob={handleResumeInterruptedJob}
+                  onDismissInterruptedJob={handleDismissInterruptedJob}
+                  onRetryMissingChapters={handleRetryMissingChapters}
+                  onStartTranslation={handleStartTranslation}
+                  onPauseTranslation={pauseBookTranslation}
+                  onResumeTranslation={handleResumeTranslation}
+                  onBack={() => {}}
+                  onDelete={() => {}}
+                  onUpdateDetails={async () => {}}
+                  onAppendFile={() => {}}
+                  onCheckNewChapters={() => {}}
+                  onDownloadPendingUpdates={() => {}}
+                  onScanAndRepairTranslations={async () => {}}
+                  onOpenEditor={() => {}}
+                  onContinueReading={() => {}}
+                  onJumpToReaderTarget={() => {}}
+                  onProgressUpdated={() => {}}
+                  onRemoveHighlight={async () => {}}
+                  onShowToast={() => {}}
+                />
+              </div>
+              <div
+                ref={readerUnderlayScrimRef}
+                className="fixed inset-0 bg-black pointer-events-none"
+                style={{ opacity: 0.28 }}
+              />
+            </div>
+          )}
+
+          <ReaderScreen
+            key={`${readerData.book.id}_${readerRevision}`}
+            book={readerData.book}
+            chaptersList={readerData.chaptersList}
+            initialTarget={readerData.initialTarget}
+            fontSize={fontSize}
+            onChangeFontSize={handleChangeFontSize}
+            onBackToLibrary={() => void handleBackFromReader()}
+            onOpenBookDetail={() => void handleOpenBookDetailFromReader()}
+            onBackSlideUpdate={handleReaderBackSlideUpdate}
+            onOpenEditor={() => void handleOpenEditorFromReader()}
+            onBookReadChaptersChange={(nextRead) => {
+              setReaderData((prev) =>
+                prev ? { ...prev, book: { ...prev.book, readChapters: nextRead } } : prev
+              );
+            }}
+            onBookHighlightsChange={(nextHighlights) => {
+              setReaderData((prev) =>
+                prev ? { ...prev, book: { ...prev.book, highlights: nextHighlights } } : prev
+              );
+              setDetailBook((prev) =>
+                prev && prev.id === readerData.book.id
+                  ? { ...prev, highlights: nextHighlights }
+                  : prev
+              );
+            }}
+            onChaptersListUpdated={(nextChapters) => {
+              setReaderData((prev) =>
+                prev ? { ...prev, chaptersList: nextChapters } : prev
+              );
+            }}
+            onBarsHiddenChange={setReaderBarsHidden}
+            onThemeChange={setReaderIsOled}
+            onShowToast={showToast}
+          />
+        </>
       )}
 
       {/* Delete Confirmation Modal */}
