@@ -7,14 +7,6 @@ import {
 } from './db';
 import { FenrirMediaSession } from './mediaSession';
 import { applyPronunciationRules, hasSpeakableSpeechText, sanitizeSpeechText } from './pronunciation';
-import {
-  buildTtsCacheUrl,
-  getCachedAudioBlob,
-  notifyLiveTtsFetchEnd,
-  notifyLiveTtsFetchStart,
-  putCachedAudioBlob,
-  type TtsCachePutMeta
-} from './ttsAudioCache';
 
 const RATE_STORAGE_KEY = 'fenrir_tts_rate';
 const VOICE_STORAGE_KEY = 'fenrir_tts_voice';
@@ -578,13 +570,6 @@ class AiFetchTimeoutError extends Error {
   }
 }
 
-class OfflineAudioCacheMissError extends Error {
-  constructor(message = 'Bağlantı yok — önbellekteki bölümler tamamlandı') {
-    super(message);
-    this.name = 'OfflineAudioCacheMissError';
-  }
-}
-
 class FenrirTTSEngine {
   private sentences: SpeechSentence[] = [];
   private cumulativeBaseSec: number[] = [];
@@ -617,7 +602,6 @@ class FenrirTTSEngine {
   private callbacks: TtsCallbacks = {};
 
   private activeBookId: string | null = null;
-  private activeChapterCacheMeta: TtsCachePutMeta | null = null;
   private isPreview = false;
   private previewOnEnd: (() => void) | null = null;
 
@@ -690,10 +674,6 @@ class FenrirTTSEngine {
 
   setActiveBookId(bookId: string | null): void {
     this.activeBookId = bookId;
-  }
-
-  setActiveChapterCacheContext(meta: TtsCachePutMeta | null): void {
-    this.activeChapterCacheMeta = meta;
   }
 
   private formatForSpeech(rawText: string, bookIdOverride?: string | null): string {
@@ -1985,17 +1965,14 @@ class FenrirTTSEngine {
     return -1;
   }
 
-  private base64ToAudioBlob(base64: string, mimeType: string): Blob {
+  private base64ToWavUrl(base64: string, mimeType: string): string {
     const binaryString = atob(base64);
     const bytes = new Uint8Array(binaryString.length);
     for (let i = 0; i < binaryString.length; i++) {
       bytes[i] = binaryString.charCodeAt(i);
     }
-    return new Blob([bytes], { type: mimeType || 'audio/wav' });
-  }
-
-  private base64ToWavUrl(base64: string, mimeType: string): string {
-    return URL.createObjectURL(this.base64ToAudioBlob(base64, mimeType));
+    const blob = new Blob([bytes], { type: mimeType || 'audio/wav' });
+    return URL.createObjectURL(blob);
   }
 
   private setCacheEntry(key: string, blobUrl: string): void {
@@ -2198,105 +2175,59 @@ class FenrirTTSEngine {
     }
 
     const fetchPromise = (async () => {
-      const persistentCacheUrl = buildTtsCacheUrl({
-        voice: voiceName,
-        pitch: voiceName === FREE_CLOUD_VOICE_ID ? '' : this.pitchProfile,
-        rate: 1,
-        text
-      });
-
-      // 1. Check isolated Cache API first so offline / pre-warmed chapters play immediately
-      try {
-        const cachedBlob = await getCachedAudioBlob(persistentCacheUrl);
-        if (cachedBlob && cachedBlob.size > 0) {
-          const cachedBlobUrl = URL.createObjectURL(cachedBlob);
-          this.setCacheEntry(cacheKey, cachedBlobUrl);
-          return cachedBlobUrl;
-        }
-      } catch {
-        // Cache API errors must never disrupt live TTS playback
-      }
-
-      // If offline and chunk is not in Cache API, exit cleanly without retry loops
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        throw new OfflineAudioCacheMissError();
-      }
-
-      const chapterCacheMeta = this.activeChapterCacheMeta || undefined;
-      notifyLiveTtsFetchStart();
-      try {
-        if (voiceName === FREE_CLOUD_VOICE_ID) {
-          const res = await apiFetch('/api/tts/free', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ text, tl: 'tr' }),
-            signal
-          });
-
-          if (!res.ok) {
-            const errPayload = (await res.json().catch(() => ({}))) as { error?: string };
-            throw new Error(
-              errPayload.error || 'Ücretsiz bulut seslendirme verisi alınamadı.'
-            );
-          }
-
-          const rawBlob = await res.blob();
-          if (!rawBlob || rawBlob.size === 0) {
-            throw new Error('Ücretsiz bulut seslendirme boş ses döndürdü.');
-          }
-
-          const mp3Blob =
-            rawBlob.type && rawBlob.type.includes('audio/')
-              ? rawBlob
-              : new Blob([rawBlob], { type: 'audio/mpeg' });
-          const blobUrl = URL.createObjectURL(mp3Blob);
-          this.setCacheEntry(cacheKey, blobUrl);
-          // 2. Non-blocking background write to Cache API (never delays playback)
-          try {
-            void putCachedAudioBlob(persistentCacheUrl, mp3Blob, chapterCacheMeta).catch(() => {});
-          } catch {
-            // Ignore cache write errors
-          }
-          return blobUrl;
-        }
-
-        const res = await apiFetch('/api/tts', {
+      if (voiceName === FREE_CLOUD_VOICE_ID) {
+        const res = await apiFetch('/api/tts/free', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            text,
-            voiceName,
-            pitchProfile: this.pitchProfile
-          }),
+          body: JSON.stringify({ text, tl: 'tr' }),
           signal
         });
 
-        const payload = (await res.json().catch(() => ({}))) as {
-          audioBase64?: string;
-          mimeType?: string;
-          error?: string;
-        };
-
-        if (!res.ok || !payload.audioBase64) {
-          throw new Error(payload.error || 'Seslendirme verisi alınamadı.');
+        if (!res.ok) {
+          const errPayload = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(
+            errPayload.error || 'Ücretsiz bulut seslendirme verisi alınamadı.'
+          );
         }
 
-        const wavBlob = this.base64ToAudioBlob(
-          payload.audioBase64,
-          payload.mimeType || 'audio/wav'
-        );
-        const blobUrl = URL.createObjectURL(wavBlob);
+        const rawBlob = await res.blob();
+        if (!rawBlob || rawBlob.size === 0) {
+          throw new Error('Ücretsiz bulut seslendirme boş ses döndürdü.');
+        }
+
+        const mp3Blob =
+          rawBlob.type && rawBlob.type.includes('audio/')
+            ? rawBlob
+            : new Blob([rawBlob], { type: 'audio/mpeg' });
+        const blobUrl = URL.createObjectURL(mp3Blob);
         this.setCacheEntry(cacheKey, blobUrl);
-        // 2. Non-blocking background write to Cache API (never delays playback)
-        try {
-          void putCachedAudioBlob(persistentCacheUrl, wavBlob, chapterCacheMeta).catch(() => {});
-        } catch {
-          // Ignore cache write errors
-        }
         return blobUrl;
-      } finally {
-        notifyLiveTtsFetchEnd();
       }
+
+      const res = await apiFetch('/api/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text,
+          voiceName,
+          pitchProfile: this.pitchProfile
+        }),
+        signal
+      });
+
+      const payload = (await res.json().catch(() => ({}))) as {
+        audioBase64?: string;
+        mimeType?: string;
+        error?: string;
+      };
+
+      if (!res.ok || !payload.audioBase64) {
+        throw new Error(payload.error || 'Seslendirme verisi alınamadı.');
+      }
+
+      const blobUrl = this.base64ToWavUrl(payload.audioBase64, payload.mimeType || 'audio/wav');
+      this.setCacheEntry(cacheKey, blobUrl);
+      return blobUrl;
     })();
 
     this.pendingFetches.set(cacheKey, fetchPromise);
@@ -2369,9 +2300,6 @@ class FenrirTTSEngine {
         lastError = err;
         if (parentSignal.aborted) {
           throw new DOMException('Aborted', 'AbortError');
-        }
-        if (err instanceof OfflineAudioCacheMissError) {
-          throw err;
         }
         const isSharedAbort =
           err instanceof DOMException &&
