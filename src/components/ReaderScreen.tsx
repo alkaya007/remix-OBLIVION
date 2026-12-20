@@ -53,6 +53,11 @@ import {
   loadRecapIntroEnabled,
   type RecapIntroResult
 } from '../services/recapService';
+import {
+  addListeningSeconds,
+  addReadingSeconds,
+  recordChapterRead
+} from '../services/readingStats';
 import * as FenrirDB from '../services/db';
 import type {
   Book,
@@ -71,6 +76,7 @@ import { BookSearchModal } from './BookSearchModal';
 import { ChaptersDrawer } from './ChaptersDrawer';
 import { HighlightPickerModal } from './HighlightPickerModal';
 import { ProgressHistoryModal } from './ProgressHistoryModal';
+import { QuoteCardModal } from './QuoteCardModal';
 
 export interface ReaderJumpTarget {
   chapterIndex: number;
@@ -248,6 +254,7 @@ export function ReaderScreen({
     paragraphIndex: number;
     text: string;
   } | null>(null);
+  const [quoteCardText, setQuoteCardText] = useState<string | null>(null);
 
   // 24h+ Recap Intro ("Önceki Bölümde Neler Oldu?") state
   const recapCheckRef = useRef<{ eligible: boolean; gapLabel: string }>((() => {
@@ -393,6 +400,28 @@ export function ReaderScreen({
     };
   }, [chapterBlobUrls]);
 
+  // Passive 30s reading & TTS listening duration tracker (zero side effects on reader or TTS)
+  useEffect(() => {
+    const TICK_SECONDS = 30;
+    const intervalId = window.setInterval(() => {
+      const snap = GlobalTts.getSnapshot();
+      const isTtsPlaying = Boolean(
+        snap.session &&
+          snap.session.bookId === book.id &&
+          snap.session.status === 'playing'
+      );
+      if (isTtsPlaying) {
+        addListeningSeconds(TICK_SECONDS);
+      } else if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        addReadingSeconds(TICK_SECONDS);
+      }
+    }, TICK_SECONDS * 1000);
+
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [book.id]);
+
   const markChapterAsRead = useCallback(
     async (indexToMark: number, isRead = true) => {
       if (indexToMark < 0 || indexToMark >= chaptersListRef.current.length) return;
@@ -405,6 +434,10 @@ export function ReaderScreen({
         readChaptersRef.current = updated;
         setReadChapters(updated);
         onBookReadChaptersChange(updated);
+        if (isRead) {
+          const chMeta = chaptersListRef.current[indexToMark];
+          recordChapterRead(book.id, chMeta?.id || indexToMark);
+        }
       } catch (err) {
         console.warn('Bölüm okundu durumu kaydedilemedi:', err);
       }
@@ -1436,6 +1469,7 @@ export function ReaderScreen({
   useBackHistory('reader-highlight-picker', Boolean(highlightPickerTarget), () =>
     setHighlightPickerTarget(null)
   );
+  useBackHistory('reader-quote-card', Boolean(quoteCardText), () => setQuoteCardText(null));
 
   // Close popovers with Escape key
   useEffect(() => {
@@ -1461,6 +1495,8 @@ export function ReaderScreen({
     const keepPlaying = Boolean(
       snap.session && snap.session.bookId === book.id && snap.session.status === 'playing'
     );
+    const finishedMeta = chaptersListRef.current[currentChapterIndex];
+    recordChapterRead(book.id, finishedMeta?.id || currentChapterIndex);
     await markChapterAsRead(currentChapterIndex, true);
     FenrirDB.touchBookActivity(book.id);
     void saveCurrentProgress(0, 0, {
@@ -1494,7 +1530,9 @@ export function ReaderScreen({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (highlightPickerTarget) {
+        if (quoteCardText !== null) {
+          setQuoteCardText(null);
+        } else if (highlightPickerTarget) {
           setHighlightPickerTarget(null);
         } else if (historyModalOpen) {
           setHistoryModalOpen(false);
@@ -1518,6 +1556,7 @@ export function ReaderScreen({
         !searchOpen &&
         !historyModalOpen &&
         !highlightPickerTarget &&
+        quoteCardText === null &&
         !ttsSnapshot.playerExpanded
       ) {
         void handlePrevChapter();
@@ -1528,6 +1567,7 @@ export function ReaderScreen({
         !searchOpen &&
         !historyModalOpen &&
         !highlightPickerTarget &&
+        quoteCardText === null &&
         !ttsSnapshot.playerExpanded
       ) {
         void handleNextChapter();
@@ -1543,6 +1583,7 @@ export function ReaderScreen({
     handlePrevChapter,
     highlightPickerTarget,
     historyModalOpen,
+    quoteCardText,
     searchOpen,
     themeMenuOpen,
     translateMenuOpen,
@@ -1856,6 +1897,7 @@ export function ReaderScreen({
     translateMenuOpen ||
     historyModalOpen ||
     Boolean(highlightPickerTarget) ||
+    quoteCardText !== null ||
     ttsSnapshot.playerExpanded;
   cancelLongPressRef.current = cancelLongPress;
 
@@ -3256,7 +3298,26 @@ export function ReaderScreen({
             autoPlay: true
           });
         }}
+        onCreateQuoteCard={() => {
+          if (!highlightPickerTarget) return;
+          const selectedStr =
+            typeof window !== 'undefined' ? window.getSelection()?.toString().trim() || '' : '';
+          const quoteSource = selectedStr || highlightPickerTarget.text;
+          setHighlightPickerTarget(null);
+          setQuoteCardText(quoteSource);
+        }}
         onClose={() => setHighlightPickerTarget(null)}
+      />
+
+      <QuoteCardModal
+        open={quoteCardText !== null}
+        initialQuote={quoteCardText || ''}
+        bookTitle={book.title}
+        bookAuthor={book.author}
+        chapterTitle={displayedTitle || `Bölüm ${currentChapterIndex + 1}`}
+        coverUrl={resolvedCoverUrl}
+        onClose={() => setQuoteCardText(null)}
+        onShowToast={onShowToast}
       />
 
       <ProgressHistoryModal

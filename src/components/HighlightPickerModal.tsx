@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Bookmark, Headphones, Trash2, X } from 'lucide-react';
+import { Bookmark, Headphones, Quote, Trash2, X } from 'lucide-react';
 import type { BookHighlight, HighlightColor } from '../types';
 
 export const HIGHLIGHT_COLORS: Array<{
@@ -41,6 +41,7 @@ interface HighlightPickerModalProps {
   onSave: (color: HighlightColor, note: string) => void;
   onRemove: () => void;
   onPlayFromHere: () => void;
+  onCreateQuoteCard?: () => void;
   onClose: () => void;
 }
 
@@ -51,6 +52,7 @@ export function HighlightPickerModal({
   onSave,
   onRemove,
   onPlayFromHere,
+  onCreateQuoteCard,
   onClose
 }: HighlightPickerModalProps) {
   const [selectedColor, setSelectedColor] = useState<HighlightColor>('purple');
@@ -165,11 +167,22 @@ export function HighlightPickerModal({
             <button
               type="button"
               onClick={onPlayFromHere}
-              className="min-h-[42px] px-3 py-2 rounded-xl bg-[#0D0B16] hover:bg-[#1A172B] border border-[#2A2442] text-xs font-medium text-[#E2E8F0] inline-flex items-center gap-1.5"
+              className="min-h-[42px] px-3 py-2 rounded-xl bg-[#0D0B16] cream:bg-[#F3EDE2] neon-green:bg-[#0A110E] hover:bg-[#1A172B] cream:hover:bg-[#E7DEC9] neon-green:hover:bg-[#13201A] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/25 text-xs font-medium text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] inline-flex items-center gap-1.5 transition-colors"
             >
-              <Headphones className="w-3.5 h-3.5 text-[#A855F7]" aria-hidden="true" />
+              <Headphones className="w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676]" aria-hidden="true" />
               <span>Buradan Dinle</span>
             </button>
+
+            {onCreateQuoteCard && (
+              <button
+                type="button"
+                onClick={onCreateQuoteCard}
+                className="min-h-[42px] px-3 py-2 rounded-xl bg-[#0D0B16] cream:bg-[#F3EDE2] neon-green:bg-[#0A110E] hover:bg-[#1A172B] cream:hover:bg-[#E7DEC9] neon-green:hover:bg-[#13201A] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/25 text-xs font-medium text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] inline-flex items-center gap-1.5 transition-colors"
+              >
+                <Quote className="w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676]" aria-hidden="true" />
+                <span>Alıntı Kartı Oluştur</span>
+              </button>
+            )}
 
             <button
               type="button"

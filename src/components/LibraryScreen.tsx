@@ -1,5 +1,6 @@
 import { useMemo, useRef, useState } from 'react';
 import {
+  BarChart3,
   DatabaseBackup,
   Languages,
   LayoutGrid,
@@ -132,6 +133,7 @@ interface LibraryScreenProps {
   onSelectBook: (bookId: string) => void;
   onDeleteBook: (book: Book) => void;
   onChangeShelfStatus: (bookId: string, status: ReadingShelfStatus) => void;
+  onOpenStats: () => void;
   onOpenBackup: () => void;
   onOpenSettings: () => void;
 }
@@ -169,6 +171,7 @@ export function LibraryScreen({
   onSelectBook,
   onDeleteBook,
   onChangeShelfStatus,
+  onOpenStats,
   onOpenBackup,
   onOpenSettings
 }: LibraryScreenProps) {
@@ -324,6 +327,16 @@ export function LibraryScreen({
                 <span className="hidden sm:inline">Tümünü Denetle</span>
               </>
             )}
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenStats}
+            aria-label="Okuma İstatistikleri"
+            title="Okuma İstatistikleri"
+            className="min-h-[40px] min-w-[40px] sm:min-h-[42px] sm:min-w-[42px] rounded-xl bg-[#12101E]/85 hover:bg-[#1A172B] border border-[#2A2442] text-[#E2E8F0] inline-flex items-center justify-center transition-colors shrink-0"
+          >
+            <BarChart3 className="w-4 h-4 text-[#A855F7]" aria-hidden="true" />
           </button>
 
           <button

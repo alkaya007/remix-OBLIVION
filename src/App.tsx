@@ -75,6 +75,7 @@ import {
 } from './components/ReaderScreen';
 import { ConfirmModal } from './components/ConfirmModal';
 import { LibraryBackupModal } from './components/LibraryBackupModal';
+import { ReadingStatsModal } from './components/ReadingStatsModal';
 import { MobileBottomTabBar, type MainTab } from './components/MainTabBar';
 import { WebScraperScreen } from './components/WebScraperScreen';
 import { BookEditorScreen } from './components/BookEditorScreen';
@@ -153,6 +154,7 @@ export default function App() {
   const toastTimerRef = useRef<number | null>(null);
 
   const [deleteTarget, setDeleteTarget] = useState<Book | null>(null);
+  const [statsModalOpen, setStatsModalOpen] = useState(false);
   const [backupModalOpen, setBackupModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [settingsResetVersion, setSettingsResetVersion] = useState(0);
@@ -1458,6 +1460,9 @@ export default function App() {
   useBackHistory('modal-settings', settingsModalOpen, () => {
     setSettingsModalOpen(false);
   });
+  useBackHistory('modal-stats', statsModalOpen, () => {
+    setStatsModalOpen(false);
+  });
   useBackHistory('modal-backup', backupModalOpen, () => {
     setBackupModalOpen(false);
   });
@@ -1502,6 +1507,7 @@ export default function App() {
           bottomSpacerHeight={ttsMiniVisible ? 78 : 0}
           disabled={Boolean(
             deleteTarget ||
+              statsModalOpen ||
               backupModalOpen ||
               settingsModalOpen ||
               accessPinModalOpen ||
@@ -1545,6 +1551,7 @@ export default function App() {
               onSelectBook={(id) => void handleSelectBook(id)}
               onDeleteBook={(book) => setDeleteTarget(book)}
               onChangeShelfStatus={(id, status) => void handleChangeShelfStatus(id, status)}
+              onOpenStats={() => setStatsModalOpen(true)}
               onOpenBackup={() => setBackupModalOpen(true)}
               onOpenSettings={() => setSettingsModalOpen(true)}
             />
@@ -1955,6 +1962,14 @@ export default function App() {
         }
         onConfirm={() => void handleConfirmDownloadNewChapters()}
         onCancel={() => setUpdateCheckPrompt(null)}
+      />
+
+      {/* Reading Statistics & Activity Heatmap Modal */}
+      <ReadingStatsModal
+        open={statsModalOpen}
+        books={books}
+        onClose={() => setStatsModalOpen(false)}
+        onShowToast={showToast}
       />
 
       {/* Library Backup / Restore Modal */}
