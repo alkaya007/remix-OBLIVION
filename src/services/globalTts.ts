@@ -28,6 +28,7 @@ import {
   saveTtsChapterProgress,
   type SpeechSentence
 } from './tts';
+import { scheduleAutoPrefetchForSession, stopAutoPrefetch } from './ttsPrefetchQueue';
 
 const CHAPTER_END_SLEEP_CHECK_KEY = 'oblivion_tts_chapter_end_sleep_check';
 const CHAPTER_END_CHIME_KEY = 'oblivion_tts_chapter_end_chime';
@@ -319,6 +320,13 @@ class GlobalTtsController {
         void this.handleEngineChapterEnd();
       },
       onError: (err) => {
+        if (err?.name === 'OfflineAudioCacheMissError') {
+          this.uiHooks.onShowToast?.(
+            err.message || 'Bağlantı yok — önbellekteki bölümler tamamlandı',
+            false
+          );
+          return;
+        }
         this.uiHooks.onShowToast?.(err.message || 'Sesli okuma başlatılamadı.', true);
       },
       onHeadphoneDisconnect: () => {
@@ -568,6 +576,31 @@ class GlobalTtsController {
       album: session.bookAuthor || 'OBLIVION',
       coverSrc: session.coverSrc
     });
+  }
+
+  private syncCacheContextAndPrefetch(session: TtsSession, triggerPrefetch: boolean): void {
+    try {
+      FenrirTTS.setActiveChapterCacheContext({
+        bookId: session.bookId,
+        chapterId: `${session.bookId}_${session.chapterMetaIndex}`,
+        chapterTitle: session.chapterTitle
+      });
+      if (triggerPrefetch) {
+        scheduleAutoPrefetchForSession({
+          bookId: session.bookId,
+          chaptersList: session.chaptersList,
+          currentChapterIndex: session.chapterIndex,
+          voiceSettings: {
+            voiceURI: FenrirTTS.getVoiceURI(),
+            pitchProfile: FenrirTTS.getPitchProfile(),
+            dialogueSeparation: FenrirTTS.getDialogueSeparationEnabled(),
+            dialogueVoiceURI: FenrirTTS.getDialogueVoiceURI()
+          }
+        });
+      }
+    } catch {
+      // Fault isolation: prefetch trigger must never disrupt playback
+    }
   }
 
   private persistCurrentSessionProgress(scrollOverride?: number): void {
@@ -828,6 +861,7 @@ class GlobalTtsController {
     };
 
     this.updateMediaSessionMetadata(this.session);
+    this.syncCacheContextAndPrefetch(this.session, wasPlaying);
 
     if (wasPlaying) {
       FenrirTTS.playFromSentence(nextSentenceIdx);
@@ -976,6 +1010,7 @@ class GlobalTtsController {
     }
 
     this.updateMediaSessionMetadata(nextSession);
+    this.syncCacheContextAndPrefetch(nextSession, shouldAutoPlay);
 
     if (!coverSrc && params.book.coverImageId) {
       void this.resolveCoverUrl(params.book).then((resolved) => {
@@ -1110,6 +1145,7 @@ class GlobalTtsController {
     };
 
     this.updateMediaSessionMetadata(this.session);
+    this.syncCacheContextAndPrefetch(this.session, autoPlay);
 
     if (notifyReader) {
       this.emitChapterAdvanced(bookId, targetChapterIndex, firstParagraphIdx);
@@ -1356,6 +1392,7 @@ class GlobalTtsController {
       );
     }
 
+    this.syncCacheContextAndPrefetch(this.session, true);
     FenrirTTS.playFromSentence(this.session.currentSentenceIndex);
   }
 
@@ -1403,6 +1440,11 @@ class GlobalTtsController {
     this.lastPauseCommandAt = Date.now();
     this.clearWakeCheckState();
     this.persistCurrentSessionProgress();
+    try {
+      stopAutoPrefetch();
+    } catch {
+      // Ignore
+    }
     FenrirTTS.cancelPreview();
     FenrirTTS.stop();
     if (this.session) {

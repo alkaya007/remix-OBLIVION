@@ -6,7 +6,10 @@ import {
   BookOpen,
   ChevronDown,
   ChevronUp,
+  CloudDownload,
+  HardDrive,
   Headphones,
+  Loader2,
   Moon,
   MoreHorizontal,
   Pause,
@@ -18,16 +21,38 @@ import {
   SkipForward,
   Sliders,
   Square,
+  SquareStop,
+  Trash2,
   Volume2,
   X
 } from 'lucide-react';
+import { getGlobalTtsSnapshot } from '../services/globalTts';
 import {
   AI_TURKISH_VOICES,
   FREE_CLOUD_VOICE_ID,
   FREE_CLOUD_VOICE_LABEL,
+  isPersistentAudioVoiceId,
   PITCH_PROFILES,
   SUPPORTED_RATES
 } from '../services/tts';
+import {
+  clearAllTtsCache,
+  getCacheStats,
+  subscribeTtsAudioCache,
+  type TtsCacheStats
+} from '../services/ttsAudioCache';
+import {
+  getBatchPrefetchSnapshot,
+  getTtsQueueSettings,
+  scheduleAutoPrefetchForSession,
+  setTtsPrefetchDepth,
+  startBatchPrefetch,
+  stopBatchPrefetch,
+  subscribeBatchPrefetch,
+  subscribeTtsQueueSettings,
+  type BatchPrefetchProgress,
+  type TtsPrefetchDepth
+} from '../services/ttsPrefetchQueue';
 import type { PitchProfileId, TtsStatus } from '../types';
 import { useBackHistory } from '../utils/backHistory';
 
@@ -206,6 +231,93 @@ export function TtsPlayerSheet({
   useBackHistory('tts-player-sheet', Boolean(visible && expanded), () => {
     onCollapse();
   });
+
+  const [prefetchDepth, setPrefetchDepthState] = useState<TtsPrefetchDepth>(
+    () => getTtsQueueSettings().prefetchDepth
+  );
+  const [cacheStats, setCacheStats] = useState<TtsCacheStats>(() => getCacheStats());
+  const [batchPrefetch, setBatchPrefetch] = useState<BatchPrefetchProgress>(() =>
+    getBatchPrefetchSnapshot()
+  );
+  const [clearingCache, setClearingCache] = useState(false);
+
+  useEffect(() => {
+    if (!optionsOpen) return;
+    setPrefetchDepthState(getTtsQueueSettings().prefetchDepth);
+    setCacheStats(getCacheStats());
+    setBatchPrefetch(getBatchPrefetchSnapshot());
+
+    const unsubSettings = subscribeTtsQueueSettings(() => {
+      setPrefetchDepthState(getTtsQueueSettings().prefetchDepth);
+    });
+    const unsubCache = subscribeTtsAudioCache(() => {
+      setCacheStats(getCacheStats());
+    });
+    const unsubBatch = subscribeBatchPrefetch(() => {
+      setBatchPrefetch(getBatchPrefetchSnapshot());
+    });
+
+    return () => {
+      unsubSettings();
+      unsubCache();
+      unsubBatch();
+    };
+  }, [optionsOpen]);
+
+  const isCloudVoiceSelected = isPersistentAudioVoiceId(ttsVoiceURI);
+
+  const handleSelectPrefetchDepth = (depth: TtsPrefetchDepth) => {
+    setTtsPrefetchDepth(depth);
+    setPrefetchDepthState(depth);
+    try {
+      const snap = getGlobalTtsSnapshot();
+      if (snap.session && depth > 0 && isPersistentAudioVoiceId(ttsVoiceURI)) {
+        scheduleAutoPrefetchForSession({
+          bookId: snap.session.bookId,
+          chaptersList: snap.session.chaptersList,
+          currentChapterIndex: snap.session.chapterIndex,
+          voiceSettings: {
+            voiceURI: ttsVoiceURI,
+            pitchProfile: ttsPitch,
+            dialogueSeparation,
+            dialogueVoiceURI
+          }
+        });
+      }
+    } catch {
+      // Non-blocking
+    }
+  };
+
+  const handleStartBatchOfflinePrefetch = () => {
+    const snap = getGlobalTtsSnapshot();
+    const session = snap.session;
+    if (!session || session.chaptersList.length === 0) return;
+
+    void startBatchPrefetch({
+      bookId: session.bookId,
+      chapters: session.chaptersList,
+      startChapterIndex: session.chapterIndex,
+      voiceSettings: {
+        voiceURI: ttsVoiceURI,
+        pitchProfile: ttsPitch,
+        dialogueSeparation,
+        dialogueVoiceURI
+      }
+    });
+  };
+
+  const handleClearAudioCache = async () => {
+    if (clearingCache) return;
+    setClearingCache(true);
+    try {
+      stopBatchPrefetch();
+      await clearAllTtsCache();
+      setCacheStats(getCacheStats());
+    } finally {
+      setClearingCache(false);
+    }
+  };
 
   const safeTotal = Math.max(1, totalSentences);
   const activeIdx =
@@ -1217,6 +1329,144 @@ export function TtsPlayerSheet({
                   </span>
                 </button>
               )}
+            </div>
+
+            {/* Smart Listening Queue & Offline Audio Cache */}
+            <div className="rounded-2xl border p-3.5 space-y-3 bg-[#09080E] border-[#2A2442] cream:bg-[#F3EDE2] cream:border-[#E2D8C8] neon-green:bg-[#0A110E] neon-green:border-[#00E676]/25">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <CloudDownload
+                    className="w-4 h-4 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0"
+                    aria-hidden="true"
+                  />
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] truncate">
+                      Akıllı Dinleme Kuyruğu &amp; Çevrimdışı Ses
+                    </div>
+                    <div className="text-[10px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] leading-snug">
+                      Bölüm geçişlerinde kesintisiz akış ve çevrimdışı ses önbelleği
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Auto Prefetch Depth Selector */}
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-semibold text-[#94A3B8] cream:text-[#5B5046] neon-green:text-[#8AA696]">
+                  Otomatik Ön-Hazırlama
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                  {(
+                    [
+                      { value: 0, label: 'Kapalı' },
+                      { value: 1, label: 'Sıradaki 1 Bölüm' },
+                      { value: 3, label: '3 Bölüm' },
+                      { value: 10, label: '10 Bölüm' }
+                    ] as const
+                  ).map((opt) => {
+                    const active = prefetchDepth === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => handleSelectPrefetchDepth(opt.value)}
+                        className={`min-h-[34px] px-2 py-1.5 rounded-xl border text-[11px] font-semibold transition-colors ${
+                          active
+                            ? 'bg-[#8B5CF6] border-[#8B5CF6] text-white cream:bg-[#7C3AED] cream:border-[#7C3AED] cream:text-white neon-green:bg-[#00E676] neon-green:border-[#00E676] neon-green:text-[#04130B]'
+                            : 'bg-[#12101E] border-[#2A2442] text-[#CBD5E1] hover:border-[#8B5CF6]/55 cream:bg-[#FFFFFF] cream:border-[#E2D8C8] cream:text-[#3A3028] cream:hover:border-[#7C3AED]/55 neon-green:bg-[#0E1713] neon-green:border-[#00E676]/20 neon-green:text-[#A7F3D0]/85 neon-green:hover:border-[#00E676]/55'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Manual Batch Prefetch Button / Live Progress */}
+              {batchPrefetch.active ? (
+                <div className="space-y-2 rounded-xl p-2.5 bg-[#12101E] border border-[#8B5CF6]/40 cream:bg-[#FFFFFF] cream:border-[#7C3AED]/35 neon-green:bg-[#0E1713] neon-green:border-[#00E676]/35">
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] min-w-0">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0" />
+                      <span className="truncate">{batchPrefetch.message}</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => stopBatchPrefetch()}
+                      className="shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 bg-rose-500/18 hover:bg-rose-500/28 border border-rose-500/40 text-rose-200 cream:bg-rose-600/12 cream:hover:bg-rose-600/20 cream:text-rose-700 cream:border-rose-600/35 neon-green:bg-rose-500/18 neon-green:text-rose-200 transition-colors"
+                    >
+                      <SquareStop className="w-3.5 h-3.5" />
+                      <span>Durdur</span>
+                    </button>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full overflow-hidden bg-[#09080E] cream:bg-[#E8DFD0] neon-green:bg-[#070C0A]">
+                    <div
+                      className="h-full rounded-full transition-all duration-300 bg-[#8B5CF6] cream:bg-[#7C3AED] neon-green:bg-[#00E676]"
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          Math.max(
+                            6,
+                            Math.round(
+                              (batchPrefetch.currentChapter /
+                                Math.max(1, batchPrefetch.totalChapters)) *
+                                100
+                            )
+                          )
+                        )}%`
+                      }}
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  <button
+                    type="button"
+                    disabled={!isCloudVoiceSelected || !cacheStats.supported}
+                    onClick={handleStartBatchOfflinePrefetch}
+                    className="w-full min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 transition-colors bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-45 text-white cream:bg-[#7C3AED] cream:hover:bg-[#6D28D9] cream:text-white neon-green:bg-[#00E676] neon-green:hover:bg-[#00C853] neon-green:text-[#04130B]"
+                  >
+                    <CloudDownload className="w-4 h-4 shrink-0" />
+                    <span>Sonraki 10 Bölümü Çevrimdışı Hazırla</span>
+                  </button>
+                  {!isCloudVoiceSelected && (
+                    <p className="text-[10px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696]">
+                      Çevrimdışı ses önbelleği Ücretsiz Bulut Sesi veya Gemini AI sesleri seçiliyken çalışır.
+                    </p>
+                  )}
+                  {batchPrefetch.message && isCloudVoiceSelected && (
+                    <p className="text-[10px] text-[#C4B5FD] cream:text-[#6D28D9] neon-green:text-[#69F0AE]">
+                      {batchPrefetch.message}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {/* Cache Status & Clear Row */}
+              <div className="pt-2 border-t border-[#2A2442]/70 cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 flex items-center justify-between gap-2">
+                <div className="inline-flex items-center gap-1.5 text-[11px] text-[#CBD5E1] cream:text-[#4A3F35] neon-green:text-[#A7F3D0] tabular-nums min-w-0">
+                  <HardDrive className="w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0" />
+                  <span className="truncate">
+                    Hazır: {cacheStats.cachedChapters} bölüm · ~{cacheStats.totalMb} MB /{' '}
+                    {cacheStats.maxMb} MB
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={
+                    clearingCache ||
+                    (cacheStats.totalBytes === 0 &&
+                      cacheStats.cachedChapters === 0 &&
+                      cacheStats.partialChapters === 0)
+                  }
+                  onClick={() => void handleClearAudioCache()}
+                  className="shrink-0 px-2.5 py-1 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1 transition-colors disabled:opacity-40 bg-[#12101E] hover:bg-rose-500/15 border-[#2A2442] hover:border-rose-500/40 text-[#CBD5E1] hover:text-rose-200 cream:bg-[#FFFFFF] cream:hover:bg-rose-50 cream:border-[#E2D8C8] cream:hover:border-rose-400 cream:text-[#4A3F35] cream:hover:text-rose-700 neon-green:bg-[#0E1713] neon-green:hover:bg-rose-500/15 neon-green:border-[#00E676]/25 neon-green:text-[#A7F3D0] neon-green:hover:text-rose-200"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>Önbelleği Temizle</span>
+                </button>
+              </div>
             </div>
 
             {/* Pronunciation Rules */}
