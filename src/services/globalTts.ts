@@ -23,6 +23,12 @@ import {
   syncNotificationPanel
 } from './notificationPanel';
 import {
+  getShakeSettings,
+  startShakeListener,
+  stopShakeListener,
+  subscribeShakeSettings
+} from './shakeDetector';
+import {
   FenrirTTS,
   loadTtsChapterProgress,
   saveTtsChapterProgress,
@@ -179,6 +185,7 @@ class GlobalTtsController {
   private wakeCheckNextChapterTitle: string | null = null;
   private wakeCheckStartedAt = 0;
   private wakeActivityCleanup: (() => void) | null = null;
+  private shakeListenerReason: 'wake_check' | 'sleep_timer' | null = null;
 
   private notificationPanelEnabled = isNotificationPanelEnabled();
   private readonly notificationApiSupported = isNotificationApiSupported();
@@ -477,6 +484,35 @@ class GlobalTtsController {
         this.session.chapterMetaIndex === event.chapterIndex
       ) {
         void this.refreshActiveChapterLanguage(false);
+      }
+    });
+
+    subscribeShakeSettings(() => {
+      try {
+        if (!getShakeSettings().enabled) {
+          this.stopManagedShakeListener();
+        } else if (this.wakeCheckActive && this.shakeListenerReason !== 'wake_check') {
+          const currentEpoch = this.playbackEpoch;
+          this.shakeListenerReason = 'wake_check';
+          startShakeListener(() => {
+            if (!this.wakeCheckActive || currentEpoch !== this.playbackEpoch) {
+              this.stopManagedShakeListener('wake_check');
+              return;
+            }
+            if (Date.now() - this.wakeCheckStartedAt < 350) return;
+            this.confirmWakeCheckAndContinue();
+          });
+        } else if (
+          !this.wakeCheckActive &&
+          this.sleepDeadline &&
+          this.sleepRemainingSec > 0 &&
+          this.sleepRemainingSec <= 60 &&
+          this.shakeListenerReason !== 'sleep_timer'
+        ) {
+          this.activateSleepTimerShakeWindow();
+        }
+      } catch {
+        // Shake settings sync must never impact TTS
       }
     });
 
@@ -1175,11 +1211,58 @@ class GlobalTtsController {
     await this.loadChapterIntoActiveSession(nextIdx, true, true);
   }
 
+  private stopManagedShakeListener(reason?: 'wake_check' | 'sleep_timer'): void {
+    try {
+      if (reason && this.shakeListenerReason !== reason) return;
+      stopShakeListener();
+      this.shakeListenerReason = null;
+    } catch {
+      this.shakeListenerReason = null;
+    }
+  }
+
+  private activateSleepTimerShakeWindow(): void {
+    try {
+      if (this.wakeCheckActive) return;
+      if (!getShakeSettings().enabled) return;
+      if (this.shakeListenerReason === 'sleep_timer') return;
+      this.shakeListenerReason = 'sleep_timer';
+      const started = startShakeListener(() => {
+        this.extendSleepTimerBy15MinFromShake();
+      });
+      if (!started) {
+        this.shakeListenerReason = null;
+      }
+    } catch {
+      this.shakeListenerReason = null;
+    }
+  }
+
+  private extendSleepTimerBy15MinFromShake(): void {
+    if (
+      (this.sleepTimerMode !== '15' &&
+        this.sleepTimerMode !== '30' &&
+        this.sleepTimerMode !== '45') ||
+      !this.sleepDeadline
+    ) {
+      this.stopManagedShakeListener('sleep_timer');
+      return;
+    }
+
+    const extensionMs = 15 * 60 * 1000;
+    this.sleepDeadline = Math.max(Date.now(), this.sleepDeadline) + extensionMs;
+    this.sleepRemainingSec = Math.ceil((this.sleepDeadline - Date.now()) / 1000);
+    this.stopManagedShakeListener('sleep_timer');
+    this.uiHooks.onShowToast?.('Uyku zamanlayıcısı +15 dk uzatıldı');
+    this.emit();
+  }
+
   private clearWakeCheckState(): void {
     this.wakeCheckActive = false;
     this.wakeCheckRemainingSec = 0;
     this.wakeCheckNextChapterIndex = null;
     this.wakeCheckNextChapterTitle = null;
+    this.stopManagedShakeListener('wake_check');
     if (this.wakeActivityCleanup) {
       this.wakeActivityCleanup();
       this.wakeActivityCleanup = null;
@@ -1261,6 +1344,26 @@ class GlobalTtsController {
         window.removeEventListener('pointerdown', onUserActivity, { capture: true });
         window.removeEventListener('keydown', onUserActivity, { capture: true });
       };
+    }
+
+    // Parallel shake-to-confirm trigger alongside existing screen & Bluetooth AVRCP controls
+    try {
+      if (getShakeSettings().enabled) {
+        this.shakeListenerReason = 'wake_check';
+        const started = startShakeListener(() => {
+          if (!this.wakeCheckActive || wakeEpoch !== this.playbackEpoch) {
+            this.stopManagedShakeListener('wake_check');
+            return;
+          }
+          if (Date.now() - this.wakeCheckStartedAt < 350) return;
+          this.confirmWakeCheckAndContinue();
+        });
+        if (!started) {
+          this.shakeListenerReason = null;
+        }
+      }
+    } catch {
+      this.shakeListenerReason = null;
     }
 
     this.emit();
@@ -1402,6 +1505,7 @@ class GlobalTtsController {
     this.chapterLoadCounter++;
     this.lastPauseCommandAt = Date.now();
     this.clearWakeCheckState();
+    this.stopManagedShakeListener();
     this.persistCurrentSessionProgress();
     FenrirTTS.cancelPreview();
     FenrirTTS.stop();
@@ -1723,6 +1827,7 @@ class GlobalTtsController {
       window.clearInterval(this.sleepIntervalId);
       this.sleepIntervalId = null;
     }
+    this.stopManagedShakeListener('sleep_timer');
   }
 
   private checkSleepDeadlineExpired(): boolean {
@@ -1752,6 +1857,12 @@ class GlobalTtsController {
     }
 
     const nextSec = Math.ceil(remainingMs / 1000);
+    if (nextSec <= 60) {
+      this.activateSleepTimerShakeWindow();
+    } else if (this.shakeListenerReason === 'sleep_timer') {
+      this.stopManagedShakeListener('sleep_timer');
+    }
+
     if (nextSec !== this.sleepRemainingSec) {
       this.sleepRemainingSec = nextSec;
       if (!(typeof document !== 'undefined' && document.hidden)) {

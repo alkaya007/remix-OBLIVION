@@ -17,10 +17,19 @@ import {
   SkipBack,
   SkipForward,
   Sliders,
+  Smartphone,
   Square,
   Volume2,
   X
 } from 'lucide-react';
+import {
+  getShakeSettings,
+  requestDeviceMotionPermissionIfNeeded,
+  saveShakeSettings,
+  subscribeShakeSettings,
+  type ShakeSensitivity,
+  type ShakeSettings
+} from '../services/shakeDetector';
 import {
   AI_TURKISH_VOICES,
   FREE_CLOUD_VOICE_ID,
@@ -206,6 +215,30 @@ export function TtsPlayerSheet({
   useBackHistory('tts-player-sheet', Boolean(visible && expanded), () => {
     onCollapse();
   });
+
+  const [shakeSettings, setShakeSettings] = useState<ShakeSettings>(() => getShakeSettings());
+
+  useEffect(() => {
+    if (!optionsOpen) return;
+    setShakeSettings(getShakeSettings());
+    return subscribeShakeSettings(() => {
+      setShakeSettings(getShakeSettings());
+    });
+  }, [optionsOpen]);
+
+  const handleToggleShakeEnabled = () => {
+    const nextEnabled = !shakeSettings.enabled;
+    const updated = saveShakeSettings({ enabled: nextEnabled });
+    setShakeSettings(updated);
+    if (nextEnabled) {
+      void requestDeviceMotionPermissionIfNeeded();
+    }
+  };
+
+  const handleChangeShakeSensitivity = (sensitivity: ShakeSensitivity) => {
+    const updated = saveShakeSettings({ sensitivity });
+    setShakeSettings(updated);
+  };
 
   const safeTotal = Math.max(1, totalSentences);
   const activeIdx =
@@ -1117,6 +1150,89 @@ export function TtsPlayerSheet({
                   />
                 </span>
               </button>
+
+              {/* Shake-to-Respond & +15 Min Extend (Parallel DeviceMotion Control) */}
+              <div
+                className={`space-y-2.5 rounded-xl border px-3.5 py-2.5 transition-colors ${
+                  shakeSettings.enabled
+                    ? 'bg-[#8B5CF6]/15 border-[#8B5CF6]/45 cream:bg-[#7C3AED]/10 cream:border-[#7C3AED]/40 neon-green:bg-[#00E676]/12 neon-green:border-[#00E676]/45'
+                    : 'bg-[#09080E] border-[#2A2442] cream:bg-[#F3EDE2] cream:border-[#E2D8C8] neon-green:bg-[#0A110E] neon-green:border-[#00E676]/20'
+                }`}
+              >
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={shakeSettings.enabled}
+                  onClick={handleToggleShakeEnabled}
+                  className="w-full min-h-[38px] flex items-center justify-between gap-2 text-left"
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <Smartphone className="w-4 h-4 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0" />
+                    <span className="min-w-0">
+                      <span
+                        className={`block text-xs font-medium truncate ${
+                          shakeSettings.enabled
+                            ? 'text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]'
+                            : 'text-[#94A3B8] cream:text-[#5B5046] neon-green:text-[#8AA696]'
+                        }`}
+                      >
+                        Sallayarak Tepki Ver / +15 Dk Uzat
+                      </span>
+                      <span className="block text-[10px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] leading-snug">
+                        Uyku kontrolünde sallayarak devam et; zamanlayıcı son 1 dakikada sallanınca +15 dk uzasın (ekran açıkken aktiftir).
+                      </span>
+                    </span>
+                  </span>
+                  <span
+                    className={`w-9 h-5 rounded-full p-0.5 transition-colors shrink-0 ${
+                      shakeSettings.enabled
+                        ? 'bg-[#8B5CF6] cream:bg-[#7C3AED] neon-green:bg-[#00E676]'
+                        : 'bg-[#2A2442] cream:bg-[#D6CAB8] neon-green:bg-[#1C3026]'
+                    }`}
+                  >
+                    <span
+                      className={`block w-4 h-4 rounded-full bg-white transition-transform ${
+                        shakeSettings.enabled
+                          ? 'translate-x-4 neon-green:bg-[#04130B]'
+                          : 'translate-x-0'
+                      }`}
+                    />
+                  </span>
+                </button>
+
+                {shakeSettings.enabled && (
+                  <div className="pt-2 border-t border-[#2A2442]/60 cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 space-y-1.5">
+                    <div className="text-[11px] font-medium text-[#94A3B8] cream:text-[#5B5046] neon-green:text-[#8AA696]">
+                      Sallama Hassasiyeti
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(
+                        [
+                          { id: 'high', label: 'Hassas' },
+                          { id: 'normal', label: 'Normal' },
+                          { id: 'low', label: 'Sert' }
+                        ] as const
+                      ).map((opt) => {
+                        const active = shakeSettings.sensitivity === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => handleChangeShakeSensitivity(opt.id)}
+                            className={`min-h-[34px] px-2 py-1 rounded-xl border text-[11px] font-semibold transition-colors ${
+                              active
+                                ? 'bg-[#8B5CF6] border-[#8B5CF6] text-white cream:bg-[#7C3AED] cream:border-[#7C3AED] cream:text-white neon-green:bg-[#00E676] neon-green:border-[#00E676] neon-green:text-[#04130B]'
+                                : 'bg-[#12101E] border-[#2A2442] text-[#CBD5E1] hover:border-[#8B5CF6]/55 cream:bg-[#FFFFFF] cream:border-[#E2D8C8] cream:text-[#3A3028] cream:hover:border-[#7C3AED]/55 neon-green:bg-[#0E1713] neon-green:border-[#00E676]/20 neon-green:text-[#A7F3D0]/85 neon-green:hover:border-[#00E676]/55'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* Headphone & Audio Normalization Toggles */}
