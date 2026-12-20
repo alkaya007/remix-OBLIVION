@@ -1,3 +1,5 @@
+import { recordApiTelemetry } from './apiTelemetry';
+
 export const MAX_LOCAL_GEMINI_KEYS = 15;
 const LOCAL_KEYS_STORAGE_KEY = 'oblivion_local_gemini_keys_v1';
 const RPM_COOLDOWN_DEFAULT_SEC = 65;
@@ -615,6 +617,7 @@ export async function testLocalGeminiKeyConnection(id: string): Promise<GeminiKe
 
   const controller = new AbortController();
   const timeoutId = window.setTimeout(() => controller.abort(), 10_000);
+  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
   try {
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(
@@ -624,8 +627,23 @@ export async function testLocalGeminiKeyConnection(id: string): Promise<GeminiKe
       method: 'GET',
       signal: controller.signal
     });
+    const elapsedMs = Math.max(
+      1,
+      Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0)
+    );
 
     if (res.ok) {
+      try {
+        recordApiTelemetry({
+          keyRef: rec.id,
+          ok: true,
+          statusCode: res.status,
+          latencyMs: elapsedMs,
+          model: 'gemini-check'
+        });
+      } catch {
+        // Passive telemetry must never affect key test
+      }
       rec.invalidReason = undefined;
       rec.cooldownUntil = 0;
       rec.dailyResetAt = 0;
@@ -652,6 +670,18 @@ export async function testLocalGeminiKeyConnection(id: string): Promise<GeminiKe
 
     const now = Date.now();
     if (res.status === 429) {
+      try {
+        recordApiTelemetry({
+          keyRef: rec.id,
+          ok: false,
+          statusCode: 429,
+          latencyMs: elapsedMs,
+          errorMessage: apiErrMessage || 'Kota limiti aşıldı (HTTP 429).',
+          forceExhausted: true
+        });
+      } catch {
+        // Passive telemetry must never affect key test
+      }
       rec.invalidReason = undefined;
       rec.cooldownUntil = 0;
       rec.dailyResetAt = getNextTrtResetAt(now);
@@ -671,6 +701,17 @@ export async function testLocalGeminiKeyConnection(id: string): Promise<GeminiKe
 
     const isInvalidAuth = res.status === 400 || res.status === 401 || res.status === 403;
     if (isInvalidAuth) {
+      try {
+        recordApiTelemetry({
+          keyRef: rec.id,
+          ok: false,
+          statusCode: res.status,
+          latencyMs: elapsedMs,
+          errorMessage: apiErrMessage || `Geçersiz anahtar (HTTP ${res.status})`
+        });
+      } catch {
+        // Passive telemetry must never affect key test
+      }
       rec.invalidReason = 'Geçersiz Anahtar';
       rec.cooldownUntil = 0;
       rec.dailyResetAt = 0;
@@ -686,6 +727,18 @@ export async function testLocalGeminiKeyConnection(id: string): Promise<GeminiKe
       };
     }
 
+    try {
+      recordApiTelemetry({
+        keyRef: rec.id,
+        ok: false,
+        statusCode: res.status,
+        latencyMs: elapsedMs,
+        errorMessage: apiErrMessage || `Google API yanıt kodu: ${res.status}`
+      });
+    } catch {
+      // Passive telemetry must never affect key test
+    }
+
     return {
       id: rec.id,
       ok: false,
@@ -695,6 +748,23 @@ export async function testLocalGeminiKeyConnection(id: string): Promise<GeminiKe
     };
   } catch (err) {
     const isTimeout = err instanceof DOMException && err.name === 'AbortError';
+    const elapsedMs = Math.max(
+      1,
+      Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0)
+    );
+    try {
+      recordApiTelemetry({
+        keyRef: rec.id,
+        ok: false,
+        statusCode: isTimeout ? 504 : 0,
+        latencyMs: elapsedMs,
+        errorMessage: isTimeout
+          ? 'Google Gemini API yanıt vermedi.'
+          : 'Ağ bağlantısı kurulamadı.'
+      });
+    } catch {
+      // Passive telemetry must never affect key test
+    }
     return {
       id: rec.id,
       ok: false,
@@ -738,12 +808,28 @@ export function applyServerKeyEvents(sentKeys: string[], events: ServerKeyEvent[
       rec.recent429Count = 0;
       rec.lastUsedAt = now;
       primaryKeyId = rec.id;
+      try {
+        recordApiTelemetry({ keyRef: rec.id, ok: true, statusCode: 200 });
+      } catch {
+        // Ignore telemetry error
+      }
     } else if (ev.status === 'daily_exhausted') {
       rec.cooldownUntil = 0;
       rec.dailyResetAt = getNextTrtResetAt(now);
       rec.lastErrorAt = now;
       rec.recent429Count = (rec.recent429Count || 0) + 1;
       if (primaryKeyId === rec.id) primaryKeyId = null;
+      try {
+        recordApiTelemetry({
+          keyRef: rec.id,
+          ok: false,
+          statusCode: 429,
+          errorMessage: ev.reason || 'Günlük kota doldu (429)',
+          forceExhausted: true
+        });
+      } catch {
+        // Ignore telemetry error
+      }
     } else if (ev.status === 'cooldown') {
       const isRepeatedWithinWindow =
         typeof rec.lastErrorAt === 'number' && now - rec.lastErrorAt <= 3 * 60_000;
@@ -751,22 +837,44 @@ export function applyServerKeyEvents(sentKeys: string[], events: ServerKeyEvent[
       rec.lastErrorAt = now;
 
       // Second quick 429 on the same key indicates exhausted daily RPD rather than short RPM burst
+      const waitSec =
+        typeof ev.retryAfterSec === 'number' && ev.retryAfterSec >= 10 && ev.retryAfterSec <= 300
+          ? Math.ceil(ev.retryAfterSec)
+          : RPM_COOLDOWN_DEFAULT_SEC;
       if (rec.recent429Count >= 2) {
         rec.cooldownUntil = 0;
         rec.dailyResetAt = getNextTrtResetAt(now);
       } else {
-        const waitSec =
-          typeof ev.retryAfterSec === 'number' && ev.retryAfterSec >= 10 && ev.retryAfterSec <= 300
-            ? Math.ceil(ev.retryAfterSec)
-            : RPM_COOLDOWN_DEFAULT_SEC;
         rec.cooldownUntil = now + waitSec * 1000;
       }
       if (primaryKeyId === rec.id) primaryKeyId = null;
+      try {
+        recordApiTelemetry({
+          keyRef: rec.id,
+          ok: false,
+          statusCode: 429,
+          errorMessage: ev.reason || 'Kota soğuması (429)',
+          cooldownMs: waitSec * 1000,
+          forceExhausted: rec.recent429Count >= 2
+        });
+      } catch {
+        // Ignore telemetry error
+      }
     } else if (ev.status === 'invalid') {
       rec.invalidReason = ev.reason || 'Geçersiz veya yetkisiz API anahtarı';
       rec.cooldownUntil = 0;
       rec.dailyResetAt = 0;
       if (primaryKeyId === rec.id) primaryKeyId = null;
+      try {
+        recordApiTelemetry({
+          keyRef: rec.id,
+          ok: false,
+          statusCode: 401,
+          errorMessage: rec.invalidReason
+        });
+      } catch {
+        // Ignore telemetry error
+      }
     }
   }
 

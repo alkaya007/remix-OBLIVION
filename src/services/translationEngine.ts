@@ -1,6 +1,7 @@
 import type { Book, BookTermRule, ChapterContent, ChapterMeta, TranslationStyleId } from '../types';
 import { apiFetch } from '../utils/apiAuth';
 import { sanitizeChapterHtml } from '../utils/htmlSanitizer';
+import { recordApiTelemetry } from './apiTelemetry';
 import { buildAndDownloadBookEpub } from './backgroundScraper';
 import * as FenrirDB from './db';
 import {
@@ -1365,6 +1366,7 @@ async function translateChunkWithRecovery(params: {
       params.chunkDisplayLabel
     );
 
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     try {
       const res = await postTranslateChunkRequest({
         text: params.text,
@@ -1377,6 +1379,30 @@ async function translateChunkWithRecovery(params: {
         chapterContext: params.chapterContext,
         signal: params.signal
       });
+
+      try {
+        if (keyEntry) {
+          const elapsedMs = Math.max(
+            1,
+            Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0)
+          );
+          const totalChars =
+            (params.text?.length || 0) +
+            (params.title?.length || 0) +
+            (res.translatedText?.length || 0) +
+            (res.translatedTitle?.length || 0);
+          recordApiTelemetry({
+            keyRef: keyEntry.id,
+            ok: true,
+            statusCode: 200,
+            latencyMs: typeof res.latencyMs === 'number' && res.latencyMs > 0 ? res.latencyMs : elapsedMs,
+            model: res.usedModel || modelForAttempt,
+            chars: totalChars
+          });
+        }
+      } catch {
+        // Passive telemetry must never affect translation
+      }
 
       if (keyEntry) {
         markLocalKeyActive(keyEntry.id);
@@ -1404,6 +1430,29 @@ async function translateChunkWithRecovery(params: {
       }
       if (!(err instanceof ChunkRequestError)) {
         throw err;
+      }
+
+      try {
+        if (keyEntry && err.code !== 'OFFLINE' && err.code !== 'NO_API_KEY') {
+          const elapsedMs = Math.max(
+            1,
+            Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0)
+          );
+          const isRateLimit = err.code === 'RATE_LIMIT' || err.httpStatus === 429;
+          recordApiTelemetry({
+            keyRef: keyEntry.id,
+            ok: false,
+            statusCode: err.httpStatus,
+            latencyMs: elapsedMs,
+            model: modelForAttempt,
+            chars: (params.text?.length || 0) + (params.title?.length || 0),
+            errorMessage: err.message,
+            cooldownMs: isRateLimit ? Math.max(60, err.retryAfterSec || 60) * 1000 : undefined,
+            forceExhausted: Boolean(isRateLimit && err.isDailyQuota)
+          });
+        }
+      } catch {
+        // Passive telemetry must never affect translation
       }
 
       // 1. Offline -> immediately bubble up to pause cleanly
@@ -2357,6 +2406,7 @@ export async function testTranslationApiConnection(
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 90_000);
 
+  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
   try {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json'
@@ -2412,6 +2462,24 @@ export async function testTranslationApiConnection(
       null;
 
     if (res.ok && data.ok && workingModel) {
+      try {
+        if (chosenKey) {
+          const elapsedMs = Math.max(
+            1,
+            Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0)
+          );
+          recordApiTelemetry({
+            keyRef: chosenKey.id,
+            ok: true,
+            statusCode: res.status,
+            latencyMs: typeof data.latencyMs === 'number' && data.latencyMs > 0 ? data.latencyMs : elapsedMs,
+            model: workingModel,
+            chars: 16
+          });
+        }
+      } catch {
+        // Passive telemetry must never affect API test
+      }
       if (chosenKey) markLocalKeyActive(chosenKey.id);
       if (getSelectedTranslationModel() === 'auto') {
         lastWorkingModel = workingModel;
@@ -2425,6 +2493,26 @@ export async function testTranslationApiConnection(
         availableModels,
         diagnostics
       };
+    }
+
+    try {
+      if (chosenKey) {
+        const elapsedMs = Math.max(
+          1,
+          Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0)
+        );
+        recordApiTelemetry({
+          keyRef: chosenKey.id,
+          ok: false,
+          statusCode: res.status,
+          latencyMs: elapsedMs,
+          model: modelToTest,
+          errorMessage: data.error || `API bağlantı testi başarısız (HTTP ${res.status}).`,
+          forceExhausted: res.status === 429 && data.code === 'RATE_LIMIT'
+        });
+      }
+    } catch {
+      // Passive telemetry must never affect API test
     }
 
     if (chosenKey && data.code === 'INVALID_KEY') {
@@ -2443,6 +2531,26 @@ export async function testTranslationApiConnection(
     };
   } catch (err) {
     const isAbort = err instanceof DOMException && err.name === 'AbortError';
+    try {
+      if (chosenKey) {
+        const elapsedMs = Math.max(
+          1,
+          Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0)
+        );
+        recordApiTelemetry({
+          keyRef: chosenKey.id,
+          ok: false,
+          statusCode: isAbort ? 504 : 0,
+          latencyMs: elapsedMs,
+          model: modelToTest,
+          errorMessage: isAbort
+            ? 'API bağlantı testi zaman aşımına uğradı.'
+            : 'Test isteği sırasında sunucuya ulaşılamadı.'
+        });
+      }
+    } catch {
+      // Passive telemetry must never affect API test
+    }
     return {
       ok: false,
       workingModel: null,

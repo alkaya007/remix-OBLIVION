@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   Bell,
   CheckCircle2,
   Database,
@@ -13,6 +14,7 @@ import {
   Plus,
   Radar,
   RefreshCw,
+  RotateCcw,
   Settings,
   ShieldCheck,
   Sparkles,
@@ -22,6 +24,13 @@ import {
   Volume2,
   X
 } from 'lucide-react';
+import {
+  DAILY_REFERENCE_REQUEST_LIMIT,
+  getAllKeyTelemetry,
+  resetDailyTelemetry,
+  subscribeApiTelemetry,
+  type KeyTelemetry
+} from '../services/apiTelemetry';
 import type { TranslationJob } from '../services/translationEngine';
 import * as FenrirDB from '../services/db';
 import {
@@ -71,6 +80,22 @@ function formatBytes(bytes: number | null | undefined): string {
   if (mb < 1024) return `${mb.toFixed(1)} MB`;
   const gb = mb / 1024;
   return `${gb.toFixed(2)} GB`;
+}
+
+function formatTelemetryLatency(ms: number | null | undefined): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return '—';
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  return `${(ms / 1000).toFixed(1).replace('.', ',')} sn`;
+}
+
+function formatCompactTokens(tokens: number | null | undefined): string {
+  if (typeof tokens !== 'number' || !Number.isFinite(tokens) || tokens <= 0) return '0';
+  if (tokens < 1000) return `${Math.round(tokens)}`;
+  if (tokens < 1_000_000) {
+    const k = tokens / 1000;
+    return `${k >= 10 ? Math.round(k) : k.toFixed(1).replace('.', ',')}K`;
+  }
+  return `${(tokens / 1_000_000).toFixed(1).replace('.', ',')}M`;
 }
 
 interface PoolKeyStatusItem {
@@ -267,6 +292,10 @@ export function SettingsModal({
   const [testingKeyIds, setTestingKeyIds] = useState<Record<string, boolean>>({});
   const [testingAllKeys, setTestingAllKeys] = useState(false);
   const [keyTestResults, setKeyTestResults] = useState<Record<string, GeminiKeyTestResult>>({});
+  const [telemetryMap, setTelemetryMap] = useState<Record<string, KeyTelemetry>>(() =>
+    getAllKeyTelemetry()
+  );
+  const [telemetryNowMs, setTelemetryNowMs] = useState<number>(() => Date.now());
 
   const fetchPoolStatus = useCallback(async () => {
     try {
@@ -311,15 +340,24 @@ export function SettingsModal({
     setDownloadNotifsEnabled(safeReadBool(() => isDownloadNotificationsEnabled(), false));
     setDownloadNotifHint(null);
     setLocalKeyPool(safeGetLocalKeyPoolSnapshot());
+    setTelemetryMap(getAllKeyTelemetry());
+    setTelemetryNowMs(Date.now());
     setKeyFeedback(null);
     setConfirmClearKeys(false);
     void fetchPoolStatus();
     void fetchStorageOverview();
 
-    const unsub = subscribeLocalKeyPool(() => {
+    const unsubPool = subscribeLocalKeyPool(() => {
       setLocalKeyPool(safeGetLocalKeyPoolSnapshot());
     });
-    return () => unsub();
+    const unsubTelemetry = subscribeApiTelemetry(() => {
+      setTelemetryMap(getAllKeyTelemetry());
+      setTelemetryNowMs(Date.now());
+    });
+    return () => {
+      unsubPool();
+      unsubTelemetry();
+    };
   }, [fetchPoolStatus, fetchStorageOverview, open]);
 
   // Keep GlobalTts chime toggle synced without violating Rules of Hooks
@@ -331,14 +369,22 @@ export function SettingsModal({
     });
   }, []);
 
-  // Live 1s countdown ticker while any key is in temporary RPM cooldown or when API tab is open
+  const hasTelemetryCooldown = Object.values(telemetryMap).some(
+    (item) => item && item.cooldownUntil > telemetryNowMs
+  );
+
+  // Live 1s countdown ticker while any key is in temporary RPM cooldown (pool or telemetry)
   useEffect(() => {
-    if (!open || activeTab !== 'api' || (localKeyPool?.cooldownCount ?? 0) === 0) return;
+    if (!open || activeTab !== 'api' || ((localKeyPool?.cooldownCount ?? 0) === 0 && !hasTelemetryCooldown)) {
+      return;
+    }
     const timer = window.setInterval(() => {
       setLocalKeyPool(safeGetLocalKeyPoolSnapshot());
+      setTelemetryMap(getAllKeyTelemetry());
+      setTelemetryNowMs(Date.now());
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [activeTab, localKeyPool?.cooldownCount, open]);
+  }, [activeTab, hasTelemetryCooldown, localKeyPool?.cooldownCount, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -711,7 +757,69 @@ export function SettingsModal({
     }
   };
 
+  const handleResetDailyTelemetry = () => {
+    resetDailyTelemetry();
+    setTelemetryMap(getAllKeyTelemetry());
+    setTelemetryNowMs(Date.now());
+    setKeyFeedback({
+      message: 'Günlük API kullanım ve gecikme sayaçları sıfırlandı.',
+      isError: false
+    });
+  };
+
   const hasNonActiveLocalKeys = safeLocalKeys.some((k) => k && k.status !== 'active');
+
+  // Aggregate daily health & quota metrics for the API Management top summary strip
+  const summaryTelemetryRecords: KeyTelemetry[] =
+    safeLocalKeys.length > 0
+      ? safeLocalKeys
+          .map((entry) => (entry?.id ? telemetryMap[entry.id] : undefined))
+          .filter((rec): rec is KeyTelemetry => Boolean(rec))
+      : Object.values(telemetryMap);
+
+  let totalRequestsToday = 0;
+  let totalErrorsToday = 0;
+  let totalTokensToday = 0;
+  let latencySum = 0;
+  let latencyCount = 0;
+
+  for (const rec of summaryTelemetryRecords) {
+    totalRequestsToday += rec.requestsToday;
+    totalErrorsToday += rec.errorsToday;
+    totalTokensToday += rec.estimatedTokens;
+    if (rec.recentLatencies.length > 0) {
+      for (const l of rec.recentLatencies) {
+        latencySum += l;
+        latencyCount += 1;
+      }
+    } else if (rec.avgLatencyMs > 0) {
+      latencySum += rec.avgLatencyMs;
+      latencyCount += 1;
+    }
+  }
+
+  const overallAvgLatencyMs = latencyCount > 0 ? Math.round(latencySum / latencyCount) : 0;
+
+  let healthReadyCount = 0;
+  let healthCooldownCount = 0;
+  let healthProblemCount = 0;
+  for (const entry of safeLocalKeys) {
+    if (!entry) continue;
+    const tel = entry.id ? telemetryMap[entry.id] : undefined;
+    const telCooldownSec =
+      tel && tel.cooldownUntil > telemetryNowMs
+        ? Math.max(1, Math.ceil((tel.cooldownUntil - telemetryNowMs) / 1000))
+        : 0;
+    if (entry.status === 'invalid' || entry.status === 'daily_exhausted' || tel?.lastStatus === 'exhausted') {
+      healthProblemCount += 1;
+    } else if (entry.status === 'cooldown' || telCooldownSec > 0) {
+      healthCooldownCount += 1;
+    } else {
+      healthReadyCount += 1;
+    }
+  }
+
+  const isOledTheme = readerTheme === 'oled';
 
   return (
     <div
@@ -1359,19 +1467,124 @@ export function SettingsModal({
               aria-hidden={activeTab !== 'api'}
               className="w-1/2 h-full shrink-0 overflow-y-auto overflow-x-hidden overscroll-y-contain p-4 sm:p-5 space-y-4"
             >
-              {/* Local Gemini API Keys Manager */}
-              <div className="rounded-xl bg-[#0D0B16]/85 border border-[#2A2442] p-3.5 space-y-3">
+              {/* Top API Key Health & Quota Summary Strip */}
+              <div
+                className={`rounded-xl border p-3.5 space-y-2.5 ${
+                  isOledTheme
+                    ? 'bg-[#08070D] border-[#1E1A2D]'
+                    : 'bg-[#0D0B16]/85 cream:bg-[#F3EDE2] neon-green:bg-[#0A110E] border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/24'
+                }`}
+              >
                 <div className="flex items-center justify-between gap-2">
-                  <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#E2E8F0]">
-                    <KeyRound className="w-3.5 h-3.5 text-[#A855F7]" aria-hidden="true" />
+                  <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] min-w-0">
+                    <Activity
+                      className="w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span className="truncate">Anahtar Sağlık &amp; Kota Özeti</span>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleResetDailyTelemetry}
+                    title="Günlük yerel kullanım sayaçlarını sıfırla"
+                    className="min-h-[28px] px-2 py-1 rounded-lg border text-[10px] font-semibold inline-flex items-center gap-1 transition-colors shrink-0 bg-[#12101E] hover:bg-[#1A172B] border-[#2A2442] text-[#CBD5E1] hover:text-[#E2E8F0] cream:bg-[#FFFFFF] cream:hover:bg-[#EFE7DA] cream:border-[#D8CCB8] cream:text-[#241E1A] neon-green:bg-[#0E1713] neon-green:hover:bg-[#13201A] neon-green:border-[#00E676]/28 neon-green:text-[#E8F3EC]"
+                  >
+                    <RotateCcw className="w-3 h-3 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676]" aria-hidden="true" />
+                    <span>Sayaçları Sıfırla</span>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2">
+                  {/* KPI 1: Havuz Durumu */}
+                  <div
+                    className={`rounded-lg border px-2.5 py-2 space-y-0.5 min-w-0 ${
+                      isOledTheme
+                        ? 'bg-[#0E0D17] border-[#1E1A2D]'
+                        : 'bg-[#12101E] cream:bg-[#FFFFFF] neon-green:bg-[#0E1713] border-[#2A2442]/80 cream:border-[#E2D8C8] neon-green:border-[#00E676]/20'
+                    }`}
+                  >
+                    <div className="text-[10px] font-medium text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] truncate">
+                      Havuz Durumu
+                    </div>
+                    <div className="text-xs font-bold tabular-nums text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] truncate">
+                      {safeLocalKeys.length > 0
+                        ? `${healthReadyCount}/${safeLocalKeys.length} Hazır`
+                        : '0 Anahtar'}
+                    </div>
+                    <div className="text-[10px] tabular-nums text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] truncate">
+                      {safeLocalKeys.length === 0
+                        ? 'Yerel takip'
+                        : healthCooldownCount > 0 || healthProblemCount > 0
+                        ? [
+                            healthCooldownCount > 0 ? `${healthCooldownCount} Soğumada` : '',
+                            healthProblemCount > 0 ? `${healthProblemCount} Sorunlu` : ''
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')
+                        : 'Tümü hazır'}
+                    </div>
+                  </div>
+
+                  {/* KPI 2: Bugünkü İstek & Tahmini Token */}
+                  <div
+                    className={`rounded-lg border px-2.5 py-2 space-y-0.5 min-w-0 ${
+                      isOledTheme
+                        ? 'bg-[#0E0D17] border-[#1E1A2D]'
+                        : 'bg-[#12101E] cream:bg-[#FFFFFF] neon-green:bg-[#0E1713] border-[#2A2442]/80 cream:border-[#E2D8C8] neon-green:border-[#00E676]/20'
+                    }`}
+                  >
+                    <div className="text-[10px] font-medium text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] truncate">
+                      Bugünkü İstek
+                    </div>
+                    <div className="text-xs font-bold tabular-nums text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] truncate">
+                      {totalRequestsToday} istek
+                    </div>
+                    <div className="text-[10px] tabular-nums text-[#C4B5FD] cream:text-[#6D28D9] neon-green:text-[#2DD4BF] truncate">
+                      ~{formatCompactTokens(totalTokensToday)} token
+                    </div>
+                  </div>
+
+                  {/* KPI 3: Ortalama Gecikme */}
+                  <div
+                    className={`rounded-lg border px-2.5 py-2 space-y-0.5 min-w-0 ${
+                      isOledTheme
+                        ? 'bg-[#0E0D17] border-[#1E1A2D]'
+                        : 'bg-[#12101E] cream:bg-[#FFFFFF] neon-green:bg-[#0E1713] border-[#2A2442]/80 cream:border-[#E2D8C8] neon-green:border-[#00E676]/20'
+                    }`}
+                  >
+                    <div className="text-[10px] font-medium text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] truncate">
+                      Ort. Gecikme
+                    </div>
+                    <div className="text-xs font-bold tabular-nums text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] truncate">
+                      {formatTelemetryLatency(overallAvgLatencyMs)}
+                    </div>
+                    <div
+                      className={`text-[10px] tabular-nums truncate ${
+                        totalErrorsToday > 0
+                          ? 'text-rose-300 cream:text-[#991B1B] neon-green:text-rose-300'
+                          : 'text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696]'
+                      }`}
+                    >
+                      {totalErrorsToday > 0 ? `${totalErrorsToday} hata` : 'Hata yok'}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Local Gemini API Keys Manager */}
+              <div className="rounded-xl bg-[#0D0B16]/85 cream:bg-[#F3EDE2] neon-green:bg-[#0A110E] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/24 p-3.5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]">
+                    <KeyRound className="w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676]" aria-hidden="true" />
                     <span>Yerel Gemini API Anahtarları</span>
                   </div>
-                  <span className="text-[11px] text-[#C4B5FD] font-semibold tabular-nums">
+                  <span className="text-[11px] text-[#C4B5FD] cream:text-[#6D28D9] neon-green:text-[#00E676] font-semibold tabular-nums">
                     {safeLocalPool.totalKeys}/{MAX_LOCAL_GEMINI_KEYS} anahtar
                   </span>
                 </div>
 
-                <p className="text-[11px] text-[#94A3B8] leading-snug">
+                <p className="text-[11px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] leading-snug">
                   Buraya 15 adede kadar Gemini API anahtarı ekleyebilir veya satır satır toplu
                   yapıştırabilirsiniz. Anahtarlar cihazınızda yerel olarak saklanır ve yalnızca
                   çeviri/özet/ses isteklerinde güvenli başlık üzerinden sunucuya iletilir.
@@ -1392,7 +1605,7 @@ export function SettingsModal({
                         : 'AIza... veya AQ... (Tek anahtar yapıştırın veya alt alta/virgüllü metin girin)'
                     }
                     aria-label="Gemini API anahtarı giriş alanı"
-                    className="w-full bg-[#09080E] text-[#E2E8F0] placeholder:text-[#64748B] border border-[#2A2442] focus:border-[#8B5CF6] rounded-xl p-2.5 text-xs font-mono outline-none transition-colors resize-y disabled:opacity-55"
+                    className="w-full bg-[#09080E] cream:bg-[#FFFFFF] neon-green:bg-[#070C0A] text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] placeholder:text-[#64748B] cream:placeholder:text-[#8C7F73] border border-[#2A2442] cream:border-[#D8CCB8] neon-green:border-[#00E676]/25 focus:border-[#8B5CF6] rounded-xl p-2.5 text-xs font-mono outline-none transition-colors resize-y disabled:opacity-55"
                   />
 
                   <button
@@ -1412,12 +1625,12 @@ export function SettingsModal({
                   <div
                     className={`rounded-lg px-2.5 py-2 text-[11px] border flex items-center gap-1.5 ${
                       keyFeedback.isError
-                        ? 'bg-red-500/12 border-red-500/35 text-red-200'
-                        : 'bg-emerald-500/12 border-emerald-500/35 text-emerald-200'
+                        ? 'bg-red-500/12 border-red-500/35 text-red-200 cream:bg-[#FEE2E2] cream:border-[#FCA5A5] cream:text-[#991B1B]'
+                        : 'bg-emerald-500/12 border-emerald-500/35 text-emerald-200 cream:bg-[#DCFCE7] cream:border-[#86EFAC] cream:text-[#166534]'
                     }`}
                   >
                     {!keyFeedback.isError && (
-                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 cream:text-[#15803D] shrink-0" />
                     )}
                     <span>{keyFeedback.message}</span>
                   </div>
@@ -1425,7 +1638,7 @@ export function SettingsModal({
 
                 {safeLocalKeys.length > 0 ? (
                   <div className="space-y-2">
-                    <div className="flex items-center justify-between text-[11px] text-[#94A3B8] tabular-nums">
+                    <div className="flex items-center justify-between text-[11px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] tabular-nums">
                       <span>Hazır: {safeLocalPool.readyCount}</span>
                       <span>
                         {safeLocalPool.cooldownCount > 0
@@ -1440,61 +1653,100 @@ export function SettingsModal({
                       </span>
                     </div>
 
-                    <ul className="max-h-56 overflow-y-auto space-y-1.5 pr-0.5">
+                    <ul className="max-h-[340px] overflow-y-auto space-y-2 pr-0.5">
                       {safeLocalKeys.map((entry, idx) => {
                         if (!entry) return null;
                         const liveTest = entry.id ? keyTestResults[entry.id] : undefined;
                         const isTesting = Boolean(entry.id && testingKeyIds[entry.id]);
+                        const tel = entry.id ? telemetryMap[entry.id] : undefined;
 
-                        let statusLabel = 'Aktif';
-                        let badgeClass =
-                          'bg-emerald-500/15 border-emerald-500/40 text-emerald-300';
+                        const telCooldownSec =
+                          tel && tel.cooldownUntil > telemetryNowMs
+                            ? Math.max(1, Math.ceil((tel.cooldownUntil - telemetryNowMs) / 1000))
+                            : 0;
+                        const effectiveCooldownSec = Math.max(
+                          entry.cooldownRemainingSec || 0,
+                          telCooldownSec
+                        );
 
-                        if (liveTest) {
-                          statusLabel = liveTest.label;
-                          badgeClass = liveTest.ok
-                            ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300'
-                            : 'bg-red-500/15 border-red-500/45 text-red-300';
-                        } else if (entry.status === 'cooldown') {
-                          statusLabel = `Soğumada (${entry.cooldownRemainingSec || 0}s)`;
-                          badgeClass = 'bg-amber-500/15 border-amber-500/40 text-amber-300';
-                        } else if (entry.status === 'daily_exhausted') {
-                          statusLabel = `Kota Dolu (429) · ${entry.dailyResetLabel || '11:00 TRT'}`;
-                          badgeClass = 'bg-rose-500/15 border-rose-500/40 text-rose-300';
+                        let healthLabel = 'Henüz Kullanılmadı';
+                        let healthBadgeClass =
+                          'bg-[#1A172B]/80 border-[#2A2442] text-[#94A3B8] cream:bg-[#F3EDE2] cream:border-[#D8CCB8] cream:text-[#6B6056] neon-green:bg-[#13201A] neon-green:border-[#00E676]/22 neon-green:text-[#8AA696]';
+
+                        if (liveTest && !liveTest.ok) {
+                          healthLabel = liveTest.status === 'daily_exhausted' ? 'Kota Doldu' : 'Hatalı';
+                          healthBadgeClass =
+                            'bg-rose-500/15 border-rose-500/45 text-rose-300 cream:bg-[#FEE2E2] cream:border-[#FCA5A5] cream:text-[#991B1B] neon-green:bg-rose-500/15 neon-green:border-rose-400/45 neon-green:text-rose-300';
                         } else if (entry.status === 'invalid') {
-                          statusLabel = 'Geçersiz Anahtar';
-                          badgeClass = 'bg-red-500/15 border-red-500/40 text-red-300';
+                          healthLabel = 'Hatalı';
+                          healthBadgeClass =
+                            'bg-rose-500/15 border-rose-500/45 text-rose-300 cream:bg-[#FEE2E2] cream:border-[#FCA5A5] cream:text-[#991B1B] neon-green:bg-rose-500/15 neon-green:border-rose-400/45 neon-green:text-rose-300';
+                        } else if (entry.status === 'daily_exhausted' || tel?.lastStatus === 'exhausted') {
+                          healthLabel = 'Kota Doldu';
+                          healthBadgeClass =
+                            'bg-rose-500/15 border-rose-500/45 text-rose-300 cream:bg-[#FEE2E2] cream:border-[#FCA5A5] cream:text-[#991B1B] neon-green:bg-rose-500/15 neon-green:border-rose-400/45 neon-green:text-rose-300';
+                        } else if (entry.status === 'cooldown' || effectiveCooldownSec > 0) {
+                          healthLabel = `Soğumada (${effectiveCooldownSec} sn)`;
+                          healthBadgeClass =
+                            'bg-amber-500/15 border-amber-500/45 text-amber-300 cream:bg-[#FEF3C7] cream:border-[#FCD34D] cream:text-[#92400E] neon-green:bg-amber-500/15 neon-green:border-amber-400/45 neon-green:text-amber-300';
+                        } else if (tel?.lastStatus === 'error' && tel.errorsToday > 0 && tel.successToday === 0) {
+                          healthLabel = 'Hatalı';
+                          healthBadgeClass =
+                            'bg-rose-500/15 border-rose-500/45 text-rose-300 cream:bg-[#FEE2E2] cream:border-[#FCA5A5] cream:text-[#991B1B] neon-green:bg-rose-500/15 neon-green:border-rose-400/45 neon-green:text-rose-300';
+                        } else if (liveTest?.ok || (tel && tel.requestsToday > 0)) {
+                          healthLabel = 'Hazır';
+                          healthBadgeClass =
+                            'bg-emerald-500/15 border-emerald-500/45 text-emerald-300 cream:bg-[#DCFCE7] cream:border-[#86EFAC] cream:text-[#166534] neon-green:bg-[#00E676]/15 neon-green:border-[#00E676]/45 neon-green:text-[#00E676]';
                         }
+
+                        const reqCount = tel?.requestsToday ?? 0;
+                        const errCount = tel?.errorsToday ?? 0;
+                        const avgLatencyLabel = formatTelemetryLatency(tel?.avgLatencyMs);
+                        const lastModelLabel = tel?.lastModel || '';
+                        const usagePct = Math.min(
+                          100,
+                          Math.round((reqCount / DAILY_REFERENCE_REQUEST_LIMIT) * 100)
+                        );
+                        const usageBarFillClass =
+                          healthLabel === 'Kota Doldu' || usagePct >= 100
+                            ? 'bg-rose-500 cream:bg-[#DC2626]'
+                            : usagePct >= 75 || healthLabel.startsWith('Soğumada')
+                            ? 'bg-amber-500 cream:bg-[#D97706]'
+                            : 'bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] cream:bg-[#7C3AED] neon-green:from-[#00E676] neon-green:to-[#2DD4BF]';
+
+                        const latestErrorSummary =
+                          (liveTest && !liveTest.ok && liveTest.detail) ||
+                          (entry.status === 'invalid' ? entry.invalidReason : '') ||
+                          tel?.lastErrorText ||
+                          '';
 
                         return (
                           <li
                             key={entry.id || String(idx)}
-                            className="px-2.5 py-2 rounded-lg bg-[#12101E] border border-[#2A2442]/80 text-xs space-y-1"
+                            className={`px-2.5 py-2.5 rounded-xl border text-xs space-y-2 ${
+                              isOledTheme
+                                ? 'bg-[#0E0D17] border-[#1E1A2D]'
+                                : 'bg-[#12101E] cream:bg-[#FFFFFF] neon-green:bg-[#0E1713] border-[#2A2442]/80 cream:border-[#E2D8C8] neon-green:border-[#00E676]/20'
+                            }`}
                           >
+                            {/* Top Row: Key index, masked key, Check & Delete actions */}
                             <div className="flex items-center justify-between gap-2">
                               <div className="min-w-0 flex-1 flex items-center gap-2">
-                                <span className="text-[10px] text-[#64748B] tabular-nums shrink-0">
+                                <span className="text-[10px] font-semibold text-[#64748B] cream:text-[#8C7F73] neon-green:text-[#8AA696] tabular-nums shrink-0">
                                   #{idx + 1}
                                 </span>
-                                <span className="text-[#E2E8F0] font-mono text-[11px] truncate">
+                                <span className="text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] font-mono text-[11px] truncate">
                                   {entry.masked || '••••'}
                                 </span>
                               </div>
 
                               <div className="flex items-center gap-1.5 shrink-0">
-                                <span
-                                  title={liveTest?.detail || entry.invalidReason || statusLabel}
-                                  className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold whitespace-nowrap ${badgeClass}`}
-                                >
-                                  {statusLabel}
-                                </span>
-
                                 <button
                                   type="button"
                                   disabled={isTesting || testingAllKeys}
                                   onClick={() => entry.id && void handleTestSingleKey(entry.id)}
                                   title="Google Gemini API ile bağlantıyı doğrula"
-                                  className="min-h-[28px] px-2 rounded-lg bg-[#8B5CF6]/15 hover:bg-[#8B5CF6]/25 border border-[#8B5CF6]/40 disabled:opacity-50 text-[10px] font-semibold text-[#C4B5FD] inline-flex items-center gap-1 transition-colors whitespace-nowrap"
+                                  className="min-h-[28px] px-2 rounded-lg bg-[#8B5CF6]/15 hover:bg-[#8B5CF6]/25 cream:bg-[#7C3AED]/10 cream:hover:bg-[#7C3AED]/18 border border-[#8B5CF6]/40 cream:border-[#7C3AED]/35 disabled:opacity-50 text-[10px] font-semibold text-[#C4B5FD] cream:text-[#6D28D9] neon-green:text-[#00E676] inline-flex items-center gap-1 transition-colors whitespace-nowrap"
                                 >
                                   {isTesting ? (
                                     <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
@@ -1516,18 +1768,101 @@ export function SettingsModal({
                                       return next;
                                     });
                                   }}
-                                  className="min-h-[28px] min-w-[28px] rounded-lg bg-[#1A172B] hover:bg-red-500/20 text-[#94A3B8] hover:text-red-300 inline-flex items-center justify-center transition-colors"
+                                  className="min-h-[28px] min-w-[28px] rounded-lg bg-[#1A172B] cream:bg-[#F3EDE2] neon-green:bg-[#13201A] hover:bg-red-500/20 cream:hover:bg-[#FEE2E2] text-[#94A3B8] cream:text-[#6B6056] hover:text-red-300 cream:hover:text-[#991B1B] inline-flex items-center justify-center transition-colors"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                                 </button>
                               </div>
                             </div>
 
-                            {liveTest && !liveTest.ok && liveTest.detail && (
-                              <div className="text-[10px] text-red-300/90 pl-5 break-words">
-                                {liveTest.detail}
+                            {/* Compact Health Row: Status Badge + Metrics + Thin Daily Usage Bar */}
+                            <div className="pt-1.5 border-t border-[#2A2442]/50 cream:border-[#EFE7DA] neon-green:border-[#00E676]/15 space-y-1.5">
+                              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                                <span
+                                  title={
+                                    entry.status === 'daily_exhausted'
+                                      ? `Kota Dolu (429) · ${entry.dailyResetLabel || '11:00 TRT'}`
+                                      : latestErrorSummary || healthLabel
+                                  }
+                                  className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold whitespace-nowrap ${healthBadgeClass}`}
+                                >
+                                  {healthLabel}
+                                </span>
+
+                                <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] tabular-nums text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696]">
+                                  <span>
+                                    İstek:{' '}
+                                    <strong className="text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]">
+                                      {reqCount}
+                                    </strong>
+                                  </span>
+                                  <span aria-hidden="true">·</span>
+                                  <span>
+                                    Hata:{' '}
+                                    <strong
+                                      className={
+                                        errCount > 0
+                                          ? 'text-rose-300 cream:text-[#991B1B]'
+                                          : 'text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]'
+                                      }
+                                    >
+                                      {errCount}
+                                    </strong>
+                                  </span>
+                                  <span aria-hidden="true">·</span>
+                                  <span>
+                                    Gecikme:{' '}
+                                    <strong className="text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]">
+                                      {avgLatencyLabel === '—' ? '—' : `~${avgLatencyLabel}`}
+                                    </strong>
+                                  </span>
+                                  {lastModelLabel && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span
+                                        title={`Son kullanılan model: ${lastModelLabel}`}
+                                        className="max-w-[118px] truncate text-[#C4B5FD] cream:text-[#6D28D9] neon-green:text-[#2DD4BF] font-medium"
+                                      >
+                                        {lastModelLabel}
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
                               </div>
-                            )}
+
+                              {/* Thin Usage Bar (Honest Local Daily Tracking) */}
+                              <div className="space-y-1">
+                                <div
+                                  title={`Yerel günlük takip: ${reqCount}/${DAILY_REFERENCE_REQUEST_LIMIT} referans istek`}
+                                  className="w-full h-1.5 rounded-full bg-[#09080E] cream:bg-[#EFE7DA] neon-green:bg-[#070C0A] border border-[#2A2442]/60 cream:border-[#E2D8C8] neon-green:border-[#00E676]/18 overflow-hidden"
+                                >
+                                  <div
+                                    className={`h-full rounded-full transition-all duration-300 ${usageBarFillClass}`}
+                                    style={{
+                                      width: reqCount > 0 ? `${Math.max(4, usagePct)}%` : '0%'
+                                    }}
+                                  />
+                                </div>
+                                <div className="flex items-center justify-between gap-2 text-[9.5px] text-[#64748B] cream:text-[#8C7F73] neon-green:text-[#8AA696]/85 tabular-nums">
+                                  <span>Yerel günlük takip</span>
+                                  <span>
+                                    {reqCount}/{DAILY_REFERENCE_REQUEST_LIMIT}
+                                    {tel && tel.estimatedTokens > 0
+                                      ? ` · ~${formatCompactTokens(tel.estimatedTokens)} token`
+                                      : ''}
+                                  </span>
+                                </div>
+                              </div>
+
+                              {latestErrorSummary && (
+                                <div
+                                  title={latestErrorSummary}
+                                  className="text-[10px] text-rose-300/95 cream:text-[#991B1B] neon-green:text-rose-300 truncate"
+                                >
+                                  {latestErrorSummary}
+                                </div>
+                              )}
+                            </div>
                           </li>
                         );
                       })}
