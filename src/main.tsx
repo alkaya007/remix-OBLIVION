@@ -101,6 +101,13 @@ function RootApp() {
 
 const rootEl = document.getElementById('root');
 if (rootEl) {
-  (window as unknown as { __oblivionAppMounted?: boolean }).__oblivionAppMounted = true;
+  const bootWin = window as unknown as {
+    __OBLIVION_BOOTED__?: boolean;
+    __oblivionAppMounted?: boolean;
+    __oblivionDisableBootErrorHandler?: () => void;
+  };
+  bootWin.__OBLIVION_BOOTED__ = true;
+  bootWin.__oblivionAppMounted = true;
+  bootWin.__oblivionDisableBootErrorHandler?.();
   createRoot(rootEl).render(<RootApp />);
 }

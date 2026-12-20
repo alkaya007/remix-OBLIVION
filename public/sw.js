@@ -1,6 +1,7 @@
-const APP_SHELL_CACHE = 'oblivion-app-shell-v4';
+const APP_SHELL_CACHE = 'oblivion-app-shell-v5';
 const SW_ASSETS_MANIFEST_URL = '/sw-assets.json';
 const STATIC_ASSET_EXT_RE = /\.(?:js|mjs|css|png|jpg|jpeg|svg|ico|webp|woff|woff2|json)$/i;
+const CORE_ASSET_EXT_RE = /\.(?:js|mjs|css)$/i;
 const HTML_LOCAL_URL_RE = /(?:src|href)=["']((?:\/|\.\.?\/)[^"'#?]+(?:\?[^"'#]*)?)["']/gi;
 const CRITICAL_EXTERNAL_HOSTS = new Set([
   'cdn.tailwindcss.com',
@@ -13,6 +14,15 @@ const MATCH_OPTIONS = { ignoreSearch: true, ignoreVary: true };
 
 function isHtmlPath(pathname) {
   return pathname === '/' || pathname === '/index.html' || pathname.endsWith('.html');
+}
+
+function isCoreAssetPath(pathname) {
+  return (
+    isHtmlPath(pathname) ||
+    pathname === '/manifest.json' ||
+    pathname === '/manifest.webmanifest' ||
+    CORE_ASSET_EXT_RE.test(pathname)
+  );
 }
 
 function isValidHtmlResponse(response) {
@@ -32,20 +42,29 @@ function isValidAssetResponse(pathname, response) {
   return true;
 }
 
-async function cloneCleanResponse(response) {
+function resolveCleanContentType(pathname, existingType) {
+  if (/\.m?js$/i.test(pathname)) return 'application/javascript; charset=utf-8';
+  if (/\.css$/i.test(pathname)) return 'text/css; charset=utf-8';
+  if (pathname === '/manifest.json' || pathname === '/manifest.webmanifest') {
+    return 'application/manifest+json; charset=utf-8';
+  }
+  if (/\.json$/i.test(pathname)) return 'application/json; charset=utf-8';
+  if (isHtmlPath(pathname)) return 'text/html; charset=utf-8';
+  return existingType || '';
+}
+
+async function cloneCleanResponseForPath(pathname, response) {
   if (!response || (!response.ok && response.type !== 'opaque')) return null;
   if (response.type === 'opaque') {
-    return response.clone();
-  }
-  // Always strip Vary and unwrap redirected responses so cache.match never fails on
-  // crossorigin/Accept/Origin header differences during airplane-mode cold launch
-  const needsRebuild = response.redirected || response.headers.has('vary');
-  if (!needsRebuild) {
     return response.clone();
   }
   const body = await response.clone().arrayBuffer();
   const headers = new Headers(response.headers);
   headers.delete('vary');
+  const cleanCt = resolveCleanContentType(pathname, headers.get('content-type'));
+  if (cleanCt) {
+    headers.set('content-type', cleanCt);
+  }
   return new Response(body, {
     status: response.status,
     statusText: response.statusText,
@@ -94,13 +113,14 @@ async function fetchSingle(rawUrl) {
 async function fetchAndStoreSingle(cache, rawUrl) {
   const normalized = normalizeLocalAssetUrl(rawUrl);
   if (!normalized) return null;
-  const response = await fetchSingle(normalized);
-  if (!isValidAssetResponse(normalized, response)) {
-    throw new Error(`Invalid MIME for ${normalized}`);
+  const pathname = new URL(normalized, self.location.origin).pathname;
+  const response = await fetchSingle(pathname);
+  if (!isValidAssetResponse(pathname, response)) {
+    throw new Error(`Invalid MIME for ${pathname}`);
   }
-  const clean = await cloneCleanResponse(response);
+  const clean = await cloneCleanResponseForPath(pathname, response);
   if (clean) {
-    await cache.put(normalized, clean);
+    await cache.put(pathname, clean);
   }
   return response;
 }
@@ -112,41 +132,32 @@ async function runInBatches(items, batchSize, worker) {
   }
 }
 
-function extractStaticUrlsFromHtml(htmlText) {
-  const urls = new Set([
-    '/manifest.json',
-    '/icon-192.png',
-    '/icon-512.png',
-    '/icon-maskable-512.png',
-    '/favicon.ico',
-    '/favicon.png',
-    '/apple-touch-icon.png'
-  ]);
+function extractCoreStaticUrlsFromHtml(htmlText) {
+  const urls = new Set(['/manifest.json']);
   if (!htmlText) return Array.from(urls);
 
   HTML_LOCAL_URL_RE.lastIndex = 0;
   let match;
   while ((match = HTML_LOCAL_URL_RE.exec(htmlText)) !== null) {
     const normalized = normalizeLocalAssetUrl(match[1]);
-    if (normalized && !isHtmlPath(normalized)) {
+    if (normalized && !isHtmlPath(normalized) && CORE_ASSET_EXT_RE.test(normalized)) {
       urls.add(normalized);
     }
   }
   return Array.from(urls);
 }
 
-async function ensureHtmlAssetsCached(cache, htmlText) {
+async function ensureHtmlCoreAssetsCached(cache, htmlText) {
   if (!htmlText) return;
-  const urls = extractStaticUrlsFromHtml(htmlText);
+  const urls = extractCoreStaticUrlsFromHtml(htmlText);
   const missing = [];
   for (const assetUrl of urls) {
-    const hit = await cache.match(assetUrl, MATCH_OPTIONS);
-    if (!hit) missing.push(assetUrl);
+    const pathname = new URL(assetUrl, self.location.origin).pathname;
+    const hit = await cache.match(pathname);
+    if (!hit) missing.push(pathname);
   }
   if (missing.length > 0) {
-    await runInBatches(missing, PRECACHE_CONCURRENCY, (assetUrl) =>
-      fetchAndStoreSingle(cache, assetUrl)
-    );
+    await Promise.allSettled(missing.map((pathname) => fetchAndStoreSingle(cache, pathname)));
   }
 }
 
@@ -176,7 +187,7 @@ async function resolveManifestStartPath(manifestResponse) {
     if (manifestJson && typeof manifestJson.start_url === 'string') {
       const parsedStart = new URL(manifestJson.start_url, self.location.origin);
       if (parsedStart.origin === self.location.origin) {
-        return parsedStart.pathname + parsedStart.search;
+        return parsedStart.pathname;
       }
     }
   } catch {
@@ -185,27 +196,28 @@ async function resolveManifestStartPath(manifestResponse) {
   return '/';
 }
 
-async function precacheFromBuildManifest(cache) {
-  const res = await fetch(new Request(SW_ASSETS_MANIFEST_URL, { cache: 'reload' }));
-  if (!res || !res.ok) return false;
-  const ct = (res.headers.get('content-type') || '').toLowerCase();
-  if (ct.includes('text/html')) return false;
+async function readBuildAssetList() {
+  try {
+    const res = await fetch(new Request(SW_ASSETS_MANIFEST_URL, { cache: 'reload' }));
+    if (!res || !res.ok) return null;
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('text/html')) return null;
+    const list = await res.json();
+    if (!Array.isArray(list) || list.length === 0) return null;
 
-  const list = await res.json();
-  if (!Array.isArray(list) || list.length === 0) return false;
-
-  const normalizedSet = new Set();
-  for (const entry of list) {
-    const normalized = normalizeLocalAssetUrl(entry);
-    if (normalized) {
-      normalizedSet.add(normalized);
+    const normalized = new Set();
+    for (const entry of list) {
+      const cleanPath = normalizeLocalAssetUrl(entry);
+      if (cleanPath) normalized.add(cleanPath);
     }
+    return Array.from(normalized);
+  } catch {
+    return null;
   }
+}
 
-  // Always cache HTML shell first so '/' and '/index.html' are guaranteed present
-  const htmlUrls = Array.from(normalizedSet).filter((u) => isHtmlPath(u));
-  const nonHtmlUrls = Array.from(normalizedSet).filter((u) => !isHtmlPath(u));
-
+// Stage 1 (strictly awaited in install): HTML shell, manifest, and ALL .js/.css bundles (~5 files)
+async function precacheCoreShell(cache, manifestList) {
   const [rootRes, indexRes, manifestRes] = await Promise.allSettled([
     fetchSingle('/'),
     fetchSingle('/index.html'),
@@ -225,77 +237,77 @@ async function precacheFromBuildManifest(cache) {
         : null;
 
   if (primaryHtml) {
-    const htmlKeys = new Set(['/', '/index.html', startUrlPath, ...htmlUrls]);
+    const htmlKeys = new Set(['/', '/index.html', startUrlPath]);
     await Promise.allSettled(
       Array.from(htmlKeys).map(async (key) => {
-        const clean = await cloneCleanResponse(primaryHtml);
+        const pathname = new URL(key, self.location.origin).pathname;
+        const clean = await cloneCleanResponseForPath(pathname, primaryHtml);
         if (clean) {
-          await cache.put(key, clean);
+          await cache.put(pathname, clean);
         }
       })
     );
   }
 
-  // Filter out /manifest.json if already cached above, and cache every single JS/CSS/font/icon
-  const remainingAssets = nonHtmlUrls.filter((u) => u !== '/manifest.json');
-  await runInBatches(remainingAssets, PRECACHE_CONCURRENCY, (assetUrl) =>
-    fetchAndStoreSingle(cache, assetUrl)
-  );
-
-  // Also ensure any script/style referenced in primaryHtml is cached
+  // Collect every JS & CSS bundle from both sw-assets.json and primaryHtml
+  const coreBundles = new Set();
+  if (Array.isArray(manifestList)) {
+    for (const assetPath of manifestList) {
+      if (CORE_ASSET_EXT_RE.test(assetPath)) {
+        coreBundles.add(assetPath);
+      }
+    }
+  }
   if (primaryHtml) {
     try {
       const htmlText = await primaryHtml.clone().text();
-      await ensureHtmlAssetsCached(cache, htmlText);
+      for (const u of extractCoreStaticUrlsFromHtml(htmlText)) {
+        if (CORE_ASSET_EXT_RE.test(u)) {
+          coreBundles.add(u);
+        }
+      }
     } catch {
       // Non-fatal
     }
   }
 
-  return true;
+  if (coreBundles.size > 0) {
+    await Promise.allSettled(
+      Array.from(coreBundles).map((assetPath) => fetchAndStoreSingle(cache, assetPath))
+    );
+  }
 }
 
-async function precacheFallbackFromHtml(cache) {
-  const [rootRes, indexRes, manifestRes] = await Promise.allSettled([
-    fetchSingle('/'),
-    fetchSingle('/index.html'),
-    fetchAndStoreSingle(cache, '/manifest.json')
+// Stage 2 (background after core install/activate): fonts and icons in small batches
+async function precacheSecondaryAssets(cache, manifestList) {
+  const list = Array.isArray(manifestList) ? manifestList : await readBuildAssetList();
+  const secondarySet = new Set([
+    '/icon-192.png',
+    '/icon-512.png',
+    '/icon-maskable-512.png',
+    '/favicon.ico',
+    '/favicon.png',
+    '/apple-touch-icon.png'
   ]);
-
-  const startUrlPath =
-    manifestRes.status === 'fulfilled'
-      ? await resolveManifestStartPath(manifestRes.value)
-      : '/';
-
-  const primaryHtmlResponse =
-    indexRes.status === 'fulfilled' && isValidHtmlResponse(indexRes.value)
-      ? indexRes.value
-      : rootRes.status === 'fulfilled' && isValidHtmlResponse(rootRes.value)
-        ? rootRes.value
-        : null;
-
-  if (primaryHtmlResponse) {
-    const htmlKeys = new Set(['/', '/index.html', startUrlPath]);
-    await Promise.allSettled(
-      Array.from(htmlKeys).map(async (key) => {
-        const clean = await cloneCleanResponse(primaryHtmlResponse);
-        if (clean) {
-          await cache.put(key, clean);
-        }
-      })
-    );
-
-    try {
-      const htmlText = await primaryHtmlResponse.clone().text();
-      const assetUrls = extractStaticUrlsFromHtml(htmlText);
-      if (assetUrls.length > 0) {
-        await runInBatches(assetUrls, PRECACHE_CONCURRENCY, (assetUrl) =>
-          fetchAndStoreSingle(cache, assetUrl)
-        );
+  if (Array.isArray(list)) {
+    for (const assetPath of list) {
+      if (!isCoreAssetPath(assetPath)) {
+        secondarySet.add(assetPath);
       }
-    } catch {
-      // HTML parse errors should not block SW install
     }
+  }
+
+  const missing = [];
+  for (const assetPath of secondarySet) {
+    const pathname = new URL(assetPath, self.location.origin).pathname;
+    const hit = await cache.match(pathname);
+    if (!hit) missing.push(pathname);
+  }
+
+  if (missing.length > 0) {
+    await runInBatches(missing, PRECACHE_CONCURRENCY, (pathname) =>
+      fetchAndStoreSingle(cache, pathname)
+    );
   }
 }
 
@@ -304,15 +316,9 @@ self.addEventListener('install', (event) => {
     (async () => {
       try {
         const cache = await caches.open(APP_SHELL_CACHE);
-        let manifestSucceeded = false;
-        try {
-          manifestSucceeded = await precacheFromBuildManifest(cache);
-        } catch {
-          manifestSucceeded = false;
-        }
-        if (!manifestSucceeded) {
-          await precacheFallbackFromHtml(cache);
-        }
+        const manifestList = await readBuildAssetList();
+        // Stage 1: strictly cache core HTML + manifest + JS + CSS first
+        await precacheCoreShell(cache, manifestList);
       } catch {
         // Install completes tolerantly
       }
@@ -339,6 +345,13 @@ self.addEventListener('activate', (event) => {
         // Cleanup errors must not block activation
       }
       await self.clients.claim();
+      // Stage 2: warm remaining fonts & icons in small batches without ever blocking core startup
+      try {
+        const cache = await caches.open(APP_SHELL_CACHE);
+        await precacheSecondaryAssets(cache, null);
+      } catch {
+        // Secondary font/icon failures never affect app boot
+      }
     })()
   );
 });
@@ -366,7 +379,7 @@ self.addEventListener('fetch', (event) => {
           const networkRes = await fetch(request);
           if (networkRes && (networkRes.ok || networkRes.type === 'opaque')) {
             try {
-              const clean = await cloneCleanResponse(networkRes);
+              const clean = await cloneCleanResponseForPath(url.pathname, networkRes);
               if (clean) await cache.put(request, clean);
             } catch {
               // Ignore quota errors
@@ -416,34 +429,31 @@ self.addEventListener('fetch', (event) => {
           if (isValidHtmlResponse(networkResponse)) {
             const htmlCloneForAssets = networkResponse.clone();
             try {
-              const cleanReq = await cloneCleanResponse(networkResponse);
-              const cleanIndex = await cloneCleanResponse(networkResponse);
-              const cleanRoot = await cloneCleanResponse(networkResponse);
-              if (cleanReq) await cache.put(url.pathname, cleanReq);
+              const cleanIndex = await cloneCleanResponseForPath('/index.html', networkResponse);
+              const cleanRoot = await cloneCleanResponseForPath('/', networkResponse);
               if (cleanIndex) await cache.put('/index.html', cleanIndex);
               if (cleanRoot) await cache.put('/', cleanRoot);
             } catch {
               // Ignore quota errors
             }
-            // Keep cached JS/CSS bundles in sync with freshly fetched HTML
             event.waitUntil(
               htmlCloneForAssets
                 .text()
-                .then((htmlText) => ensureHtmlAssetsCached(cache, htmlText))
+                .then((htmlText) => ensureHtmlCoreAssetsCached(cache, htmlText))
                 .catch(() => {})
             );
             return networkResponse;
           }
           const cachedOnBadStatus =
-            (await cache.match(request, MATCH_OPTIONS)) ||
-            (await cache.match('/index.html', MATCH_OPTIONS)) ||
-            (await cache.match('/', MATCH_OPTIONS));
+            (await cache.match('/index.html')) ||
+            (await cache.match('/')) ||
+            (await cache.match(request, MATCH_OPTIONS));
           return cachedOnBadStatus || networkResponse;
         } catch {
           const cachedFallback =
-            (await cache.match(request, MATCH_OPTIONS)) ||
-            (await cache.match('/index.html', MATCH_OPTIONS)) ||
-            (await cache.match('/', MATCH_OPTIONS));
+            (await cache.match('/index.html')) ||
+            (await cache.match('/')) ||
+            (await cache.match(request, MATCH_OPTIONS));
           if (cachedFallback) {
             return cachedFallback;
           }
@@ -459,28 +469,29 @@ self.addEventListener('fetch', (event) => {
   }
 
   // 2) Same-origin static assets (/assets/*, JS, CSS, fonts, icons, manifest):
-  //    Cache-First (instant hit with ignoreSearch + ignoreVary) + safe background update
+  //    Match pure url.pathname FIRST to bypass crossorigin/cors request-mode mismatches
   const isStaticUiAsset =
     url.pathname.startsWith('/assets/') || STATIC_ASSET_EXT_RE.test(url.pathname);
   if (!isStaticUiAsset) return;
 
+  const isJsBundle = /\.m?js$/i.test(url.pathname);
+  const isCssBundle = /\.css$/i.test(url.pathname);
   const isImmutableHashedAsset = url.pathname.startsWith('/assets/');
 
   event.respondWith(
     (async () => {
       const cache = await caches.open(APP_SHELL_CACHE);
-      const cachedResponse =
-        (await cache.match(request, MATCH_OPTIONS)) ||
-        (await cache.match(url.pathname, MATCH_OPTIONS));
+      const hit =
+        (await cache.match(url.pathname)) ||
+        (await cache.match(request, MATCH_OPTIONS));
 
-      if (cachedResponse) {
-        // For non-hashed static files (manifest, icons), silently refresh in background
+      if (hit) {
         if (!isImmutableHashedAsset) {
           event.waitUntil(
             fetch(request)
               .then(async (networkResponse) => {
                 if (isValidAssetResponse(url.pathname, networkResponse)) {
-                  const clean = await cloneCleanResponse(networkResponse);
+                  const clean = await cloneCleanResponseForPath(url.pathname, networkResponse);
                   if (clean) {
                     await cache.put(url.pathname, clean);
                   }
@@ -489,14 +500,14 @@ self.addEventListener('fetch', (event) => {
               .catch(() => {})
           );
         }
-        return cachedResponse;
+        return hit;
       }
 
       try {
         const networkResponse = await fetch(request);
         if (isValidAssetResponse(url.pathname, networkResponse)) {
           try {
-            const clean = await cloneCleanResponse(networkResponse);
+            const clean = await cloneCleanResponseForPath(url.pathname, networkResponse);
             if (clean) {
               await cache.put(url.pathname, clean);
             }
@@ -506,7 +517,21 @@ self.addEventListener('fetch', (event) => {
         }
         return networkResponse;
       } catch {
-        return new Response('', { status: 504, statusText: 'Offline' });
+        // Never break offline app boot for missing secondary fonts/icons/styles
+        if (isJsBundle) {
+          return new Response('', {
+            status: 504,
+            statusText: 'Offline',
+            headers: { 'Content-Type': 'application/javascript; charset=utf-8' }
+          });
+        }
+        if (isCssBundle) {
+          return new Response('', {
+            status: 200,
+            headers: { 'Content-Type': 'text/css; charset=utf-8' }
+          });
+        }
+        return new Response(null, { status: 204, statusText: 'No Content' });
       }
     })()
   );

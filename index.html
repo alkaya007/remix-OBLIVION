@@ -34,8 +34,9 @@
             if (t === 'cream') document.documentElement.classList.remove('dark');
           }
         } catch (e) {}
+
         function showBootError(msg) {
-          if (window.__oblivionAppMounted) return;
+          if (window.__OBLIVION_BOOTED__ || window.__oblivionAppMounted) return;
           var root = document.getElementById('root');
           if (!root || root.childNodes.length > 0) return;
           var wrap = document.createElement('div');
@@ -48,7 +49,7 @@
           h.textContent = 'Uygulama Başlatılamadı';
           var p = document.createElement('div');
           p.style.cssText = 'font-size:12px;line-height:1.5;color:#FCA5A5;background:#09080E;border:1px solid #2A2442;border-radius:10px;padding:10px;margin-bottom:14px;word-break:break-word;font-family:monospace;';
-          p.textContent = String(msg || 'Çevrimdışı uygulama paketleri yüklenemedi.');
+          p.textContent = String(msg || 'Kritik uygulama betiği yüklenemedi.');
           var btn = document.createElement('button');
           btn.type = 'button';
           btn.style.cssText = 'width:100%;min-height:42px;border:none;border-radius:12px;background:#8B5CF6;color:#FFFFFF;font-weight:600;font-size:13px;cursor:pointer;';
@@ -60,20 +61,44 @@
           wrap.appendChild(card);
           root.appendChild(wrap);
         }
-        window.addEventListener('error', function (ev) {
+
+        function onBootError(ev) {
+          if (window.__OBLIVION_BOOTED__ || window.__oblivionAppMounted) return;
           var target = ev && ev.target;
-          if (target && (target.tagName === 'SCRIPT' || target.tagName === 'LINK')) {
-            showBootError('Kaynak yüklenemedi: ' + (target.src || target.href || 'bilinmiyor'));
-          } else if (ev && ev.message) {
-            showBootError(ev.message);
+          if (target && target !== window && target.tagName) {
+            var tag = String(target.tagName).toUpperCase();
+            // Yalnızca kritik SCRIPT yükleme hatalarını yakala; IMG, AUDIO, VIDEO, LINK (icon/manifest) yoksay
+            if (tag !== 'SCRIPT') return;
+            var rawUrl =
+              (target.getAttribute && (target.getAttribute('src') || target.getAttribute('href'))) ||
+              target.src ||
+              target.href ||
+              window.location.href;
+            showBootError(tag + ': ' + rawUrl);
+            return;
           }
-        }, true);
-        window.addEventListener('unhandledrejection', function (ev) {
-          if (!window.__oblivionAppMounted) {
-            var r = ev && ev.reason;
-            showBootError((r && r.message) ? r.message : String(r || 'Başlatma hatası'));
+          if (ev && ev.message) {
+            var loc = ev.filename ? ' (' + ev.filename + (ev.lineno ? ':' + ev.lineno : '') + ')' : '';
+            showBootError(ev.message + loc);
           }
-        });
+        }
+
+        function onBootRejection(ev) {
+          if (window.__OBLIVION_BOOTED__ || window.__oblivionAppMounted) return;
+          var r = ev && ev.reason;
+          var detail = r && r.message ? r.message : String(r || 'Başlatma hatası');
+          showBootError(detail);
+        }
+
+        window.addEventListener('error', onBootError, true);
+        window.addEventListener('unhandledrejection', onBootRejection);
+
+        window.__oblivionDisableBootErrorHandler = function () {
+          window.__OBLIVION_BOOTED__ = true;
+          window.__oblivionAppMounted = true;
+          window.removeEventListener('error', onBootError, true);
+          window.removeEventListener('unhandledrejection', onBootRejection);
+        };
       })();
     </script>
   </head>

@@ -384,14 +384,15 @@ export function SettingsModal({
         let hasCachedBundles = false;
         let cachedFileCount = 0;
         if ('caches' in window) {
-          const hasV4 = await caches.has('oblivion-app-shell-v4');
-          if (hasV4) {
-            const cache = await caches.open('oblivion-app-shell-v4');
+          const hasV5 = await caches.has('oblivion-app-shell-v5');
+          if (hasV5) {
+            const cache = await caches.open('oblivion-app-shell-v5');
             const cachedRequests = await cache.keys();
             cachedFileCount = cachedRequests.length;
             const matched =
-              (await cache.match('/index.html', { ignoreSearch: true, ignoreVary: true })) ||
-              (await cache.match('/', { ignoreSearch: true, ignoreVary: true }));
+              (await cache.match('/index.html')) ||
+              (await cache.match('/')) ||
+              (await cache.match('/index.html', { ignoreSearch: true, ignoreVary: true }));
             hasCachedIndex = Boolean(matched);
             const hasJs = cachedRequests.some((r) => /\.m?js(?:\?|$)/i.test(r.url));
             const hasCss = cachedRequests.some((r) => /\.css(?:\?|$)/i.test(r.url));
@@ -401,9 +402,9 @@ export function SettingsModal({
 
         if (swCheckCancelled) return;
         if (isActive && hasCachedIndex && hasCachedBundles) {
-          setOfflineSwStatus(`Çevrimdışı Mod: Hazır (SW v4 · ${cachedFileCount} dosya)`);
+          setOfflineSwStatus(`Çevrimdışı Mod: Hazır (SW v5 · ${cachedFileCount} dosya)`);
         } else if (reg?.installing || reg?.waiting) {
-          setOfflineSwStatus('Çevrimdışı Mod: Bekleniyor (SW v4 kuruluyor)');
+          setOfflineSwStatus('Çevrimdışı Mod: Bekleniyor (SW v5 kuruluyor)');
         } else if (!isActive) {
           setOfflineSwStatus('Çevrimdışı Mod: Bekleniyor (SW etkin değil)');
         } else if (hasCachedIndex && !hasCachedBundles) {
