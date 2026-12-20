@@ -4,6 +4,7 @@ import {
   AudioLines,
   Bell,
   BookOpen,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   CloudDownload,
@@ -28,13 +29,16 @@ import {
 import { getGlobalTtsSnapshot } from '../services/globalTts';
 import {
   clearOfflineAudioCache,
+  getCachedChaptersList,
   getOfflineAudioStats,
   getOfflineDownloadSnapshot,
   isCloudVoiceForOfflineCache,
+  removeCachedChapter,
   startOfflineChaptersDownload,
   stopOfflineChaptersDownload,
   subscribeOfflineAudioCache,
   subscribeOfflineDownload,
+  type CachedChaptersListResult,
   type OfflineAudioStats,
   type OfflineDownloadProgress
 } from '../services/offlineAudioCache';
@@ -260,6 +264,11 @@ export function TtsPlayerSheet({
   const [offlineStats, setOfflineStats] = useState<OfflineAudioStats>(() =>
     getOfflineAudioStats(getGlobalTtsSnapshot().session?.bookId)
   );
+  const [cachedChaptersList, setCachedChaptersList] = useState<CachedChaptersListResult>(() =>
+    getCachedChaptersList(getGlobalTtsSnapshot().session?.bookId)
+  );
+  const [cachedListExpanded, setCachedListExpanded] = useState(false);
+  const [removingChapterId, setRemovingChapterId] = useState<string | null>(null);
   const [offlineDownload, setOfflineDownload] = useState<OfflineDownloadProgress>(() =>
     getOfflineDownloadSnapshot()
   );
@@ -271,6 +280,7 @@ export function TtsPlayerSheet({
     const syncStats = () => {
       const activeBookId = getGlobalTtsSnapshot().session?.bookId ?? null;
       setOfflineStats(getOfflineAudioStats(activeBookId));
+      setCachedChaptersList(getCachedChaptersList(activeBookId));
     };
     syncStats();
     setOfflineDownload(getOfflineDownloadSnapshot());
@@ -317,6 +327,20 @@ export function TtsPlayerSheet({
     stopOfflineChaptersDownload();
   };
 
+  const handleRemoveCachedChapter = async (targetBookId: string, chapterId: string) => {
+    if (removingChapterId) return;
+    setRemovingChapterId(chapterId);
+    setOfflineNotice(null);
+    try {
+      await removeCachedChapter(targetBookId, chapterId);
+      const activeBookId = getGlobalTtsSnapshot().session?.bookId ?? null;
+      setOfflineStats(getOfflineAudioStats(activeBookId));
+      setCachedChaptersList(getCachedChaptersList(activeBookId));
+    } finally {
+      setRemovingChapterId(null);
+    }
+  };
+
   const handleClearOfflineAudioCache = async () => {
     if (clearingAudioCache) return;
     setClearingAudioCache(true);
@@ -328,10 +352,19 @@ export function TtsPlayerSheet({
       await clearOfflineAudioCache();
       const activeBookId = getGlobalTtsSnapshot().session?.bookId ?? null;
       setOfflineStats(getOfflineAudioStats(activeBookId));
+      setCachedChaptersList(getCachedChaptersList(activeBookId));
+      setCachedListExpanded(false);
       setOfflineNotice('Ses önbelleği temizlendi.');
     } finally {
       setClearingAudioCache(false);
     }
+  };
+
+  const formatMbTurkish = (bytes: number): string => {
+    const mb = Math.max(0, bytes) / (1024 * 1024);
+    if (mb < 0.05) return '0,1 MB';
+    if (mb < 10) return `${mb.toFixed(1).replace('.', ',')} MB`;
+    return `${Math.round(mb)} MB`;
   };
 
   const offlineUsedMb = offlineStats.totalBytes / (1024 * 1024);
@@ -340,7 +373,7 @@ export function TtsPlayerSheet({
     offlineUsedMb < 0.05
       ? '0 MB'
       : offlineUsedMb < 10
-        ? `${offlineUsedMb.toFixed(1)} MB`
+        ? `${offlineUsedMb.toFixed(1).replace('.', ',')} MB`
         : `${Math.round(offlineUsedMb)} MB`;
   const offlineUsagePct = Math.min(
     100,
@@ -1474,8 +1507,8 @@ export function TtsPlayerSheet({
 
                 <div className="p-3 rounded-xl border bg-[#09080E] border-[#2A2442] cream:bg-[#F3EDE2] cream:border-[#E2D8C8] neon-green:bg-[#0A110E] neon-green:border-[#00E676]/25 space-y-2.5">
                   <div className="text-[11px] leading-snug text-[#94A3B8] cream:text-[#5B5046] neon-green:text-[#8AA696]">
-                    Dinlediğiniz bulut sesleri otomatik önbelleğe alınır. Mevcut bölümden itibaren
-                    seçtiğiniz kadar bölümü önceden hazırlayıp internetsiz dinleyebilirsiniz.
+                    İndirilen bölümler normal Oynat tuşuyla çevrimdışı otomatik çalar; durdur/başlat
+                    ve uyku kontrolü aynen çalışır.
                   </div>
 
                   {/* Storage Status Row */}
@@ -1509,6 +1542,77 @@ export function TtsPlayerSheet({
                       />
                     </div>
                   </div>
+
+                  {/* Collapsible Ready Chapters List for Active Book */}
+                  {cachedChaptersList.bookChapters.length > 0 && (
+                    <div className="pt-1 border-t border-[#2A2442]/60 cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 space-y-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setCachedListExpanded((prev) => !prev)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border flex items-center justify-between gap-2 text-left transition-colors bg-[#12101E] hover:bg-[#1A162B] border-[#2A2442] cream:bg-[#FFFFFF] cream:hover:bg-[#F7F1E7] cream:border-[#E2D8C8] neon-green:bg-[#0E1713] neon-green:hover:bg-[#14231C] neon-green:border-[#00E676]/25"
+                      >
+                        <span className="min-w-0">
+                          <span className="block text-[11px] font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] truncate">
+                            Bu kitapta hazır ({cachedChaptersList.bookChapters.length} bölüm)
+                          </span>
+                          <span className="block text-[10px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] truncate">
+                            {cachedChaptersList.bookChapters.length === 1
+                              ? cachedChaptersList.bookChapters[0].chapterTitle
+                              : `${cachedChaptersList.bookChapters[0].chapterTitle} — ${cachedChaptersList.bookChapters[cachedChaptersList.bookChapters.length - 1].chapterTitle}`}
+                          </span>
+                        </span>
+                        {cachedListExpanded ? (
+                          <ChevronUp className="w-3.5 h-3.5 text-[#94A3B8] cream:text-[#5B5046] neon-green:text-[#00E676] shrink-0" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5 text-[#94A3B8] cream:text-[#5B5046] neon-green:text-[#00E676] shrink-0" />
+                        )}
+                      </button>
+
+                      {cachedListExpanded && (
+                        <div className="max-h-44 overflow-y-auto space-y-1 pr-0.5">
+                          {cachedChaptersList.bookChapters.map((ch) => {
+                            const isDeleting = removingChapterId === ch.chapterId;
+                            return (
+                              <div
+                                key={ch.chapterId}
+                                className="px-2.5 py-1.5 rounded-lg border flex items-center justify-between gap-2 bg-[#12101E] border-[#2A2442]/80 cream:bg-[#FFFFFF] cream:border-[#E2D8C8] neon-green:bg-[#0E1713] neon-green:border-[#00E676]/20"
+                              >
+                                <span className="inline-flex items-center gap-1.5 min-w-0">
+                                  <CheckCircle2 className="w-3.5 h-3.5 text-[#34D399] cream:text-[#15803D] neon-green:text-[#00E676] shrink-0" />
+                                  <span className="text-[11px] font-medium text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] truncate">
+                                    {ch.chapterTitle}
+                                  </span>
+                                </span>
+                                <span className="inline-flex items-center gap-1.5 shrink-0">
+                                  <span className="text-[10px] font-mono text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696]">
+                                    ~{formatMbTurkish(ch.byteSize)}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    disabled={isDeleting || clearingAudioCache}
+                                    onClick={() =>
+                                      void handleRemoveCachedChapter(ch.bookId, ch.chapterId)
+                                    }
+                                    aria-label={`${ch.chapterTitle} önbelleğini sil`}
+                                    title="Bu bölümün önbelleğini sil"
+                                    className="w-6 h-6 rounded-md border inline-flex items-center justify-center transition-colors disabled:opacity-40 bg-[#1B172E] hover:bg-[#3B1726] border-[#2A2442] text-[#FDA4AF] cream:bg-[#F3EDE2] cream:hover:bg-[#FEE2E2] cream:border-[#E2D8C8] cream:text-[#B91C1C] neon-green:bg-[#13201A] neon-green:hover:bg-[#2A151B] neon-green:border-[#00E676]/25 neon-green:text-[#FCA5A5]"
+                                  >
+                                    <X className="w-3 h-3" />
+                                  </button>
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {cachedChaptersList.otherBooksCount > 0 && (
+                    <div className="text-[10px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696]">
+                      Diğer kitaplardan {cachedChaptersList.otherBooksCount} bölüm önbellekte
+                    </div>
+                  )}
 
                   {/* Chapter Count Selector (5 / 10 / 25) */}
                   <div className="space-y-1.5 pt-1 border-t border-[#2A2442]/60 cream:border-[#E2D8C8] neon-green:border-[#00E676]/20">

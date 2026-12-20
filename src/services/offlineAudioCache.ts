@@ -9,7 +9,7 @@ import {
   isChapterPermanentlyTranslated,
   isInstantTranslateEnabled
 } from './instantTranslate';
-import { applyPronunciationRules, hasSpeakableSpeechText, sanitizeSpeechText } from './pronunciation';
+import { planCanonicalChapterBatches } from './tts';
 
 export const OFFLINE_AUDIO_CACHE_NAME = 'oblivion-tts-audio-v1';
 export const OFFLINE_AUDIO_META_STORAGE_KEY = 'oblivion_offline_audio_meta_v1';
@@ -19,63 +19,10 @@ const CHUNK_FETCH_TIMEOUT_MS = 20_000;
 
 const FREE_CLOUD_VOICE_ID = 'cloud:free-tr';
 
-const AI_VOICE_ID_TO_NAME: Record<string, string> = {
-  'ai:Fenrir': 'Fenrir',
-  'ai:Kore': 'Kore',
-  'ai:Charon': 'Charon',
-  'ai:Aoede': 'Aoede',
-  'ai:Puck': 'Puck',
-  'ai:Zephyr': 'Zephyr',
-  'ai:Orus': 'Orus',
-  'ai:Leda': 'Leda'
-};
-
-const COMPLEMENTARY_AI_VOICE: Record<string, string> = {
-  'ai:Fenrir': 'ai:Kore',
-  'ai:Kore': 'ai:Fenrir',
-  'ai:Charon': 'ai:Aoede',
-  'ai:Aoede': 'ai:Charon',
-  'ai:Puck': 'ai:Zephyr',
-  'ai:Zephyr': 'ai:Puck',
-  'ai:Orus': 'ai:Leda',
-  'ai:Leda': 'ai:Orus'
-};
-
-// Must stay 1:1 with src/services/tts.ts batching thresholds so cache keys match 100%
-const BLOCK_TARGET_MIN_CHARS = 1400;
-const BLOCK_TARGET_MAX_CHARS = 1800;
-const BLOCK_HARD_MAX_CHARS = 1950;
-const SERVER_MAX_TTS_CHARS = 3900;
-
-const ABBREVIATIONS = new Set([
-  'dr',
-  'prof',
-  'av',
-  'alb',
-  'yzb',
-  'bkz',
-  'vb',
-  'vs',
-  'yy',
-  'örn',
-  'orn',
-  'sn',
-  'dk',
-  'sa',
-  'mr',
-  'mrs',
-  'ms',
-  'st',
-  'no',
-  'ing',
-  'sf',
-  'bl',
-  'mad'
-]);
-
 export interface AudioCacheKeyParams {
   voice: string;
   pitch?: string;
+  /** Ignored intentionally: playback speed is applied client-side via audio.playbackRate */
   rate?: number;
   text: string;
 }
@@ -99,6 +46,8 @@ interface OfflineAudioMetaStore {
   version: 1;
   chapters: Record<string, OfflineAudioChapterMeta>;
   looseEntries: Record<string, LooseAudioEntryMeta>;
+  /** Maps text-only fallback virtual URL -> exact Cache API virtual URL (zero Blob duplication) */
+  textFallbacks: Record<string, string>;
 }
 
 export interface OfflineAudioStats {
@@ -108,6 +57,21 @@ export interface OfflineAudioStats {
   totalChunks: number;
   totalBytes: number;
   maxBytes: number;
+}
+
+export interface CachedChapterListItem {
+  bookId: string;
+  chapterId: string;
+  chapterIndex: number;
+  chapterTitle: string;
+  byteSize: number;
+  updatedAt: number;
+}
+
+export interface CachedChaptersListResult {
+  bookChapters: CachedChapterListItem[];
+  otherBooksCount: number;
+  totalChapters: number;
 }
 
 export interface OfflineVoiceSettings {
@@ -178,19 +142,13 @@ export function isCloudVoiceForOfflineCache(voiceURI: string): boolean {
   return voiceURI === FREE_CLOUD_VOICE_ID || voiceURI.startsWith('ai:');
 }
 
-/**
- * Deterministic 64-bit FNV-1a dual-lane hash -> stable virtual URL for Cache API.
- * Rate is intentionally normalized to 1 because cloud audio is always fetched at 1x
- * and scaled dynamically via HTMLAudioElement.playbackRate.
- * Pitch is normalized to empty string for cloud:free-tr since /api/tts/free ignores pitch.
- */
-export function buildAudioCacheKey(params: AudioCacheKeyParams): string {
-  const voice = String(params.voice || '').trim();
-  const normalizedPitch = voice === FREE_CLOUD_VOICE_ID ? '' : String(params.pitch || 'vadi').trim();
-  const normalizedRate = params.rate ? 1 : 1;
-  const text = String(params.text || '');
-  const canonical = `v1|${voice}|${normalizedPitch}|${normalizedRate}|${text}`;
+export function normalizeTextForAudioCache(text: string): string {
+  return String(text || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
+function hashCanonicalString(canonical: string): string {
   let h1 = 0x811c9dc5;
   let h2 = 0x01000193;
   for (let i = 0; i < canonical.length; i++) {
@@ -203,14 +161,38 @@ export function buildAudioCacheKey(params: AudioCacheKeyParams): string {
   const hex1 = (h1 >>> 0).toString(16).padStart(8, '0');
   const hex2 = (h2 >>> 0).toString(16).padStart(8, '0');
   const lenHex = canonical.length.toString(16);
-  return `https://oblivion.local/tts-audio/${hex1}${hex2}-${lenHex}`;
+  return `${hex1}${hex2}-${lenHex}`;
+}
+
+/**
+ * Deterministic rate-independent exact Cache API key: (voice + pitch + normalizedText).
+ * Rate is intentionally omitted because playback speed is applied dynamically via audio.playbackRate.
+ * Pitch is normalized to empty string for cloud:free-tr since /api/tts/free ignores pitch.
+ */
+export function buildAudioCacheKey(params: AudioCacheKeyParams): string {
+  const voice = String(params.voice || '').trim();
+  const normalizedPitch = voice === FREE_CLOUD_VOICE_ID ? '' : String(params.pitch || 'vadi').trim();
+  const normalizedText = normalizeTextForAudioCache(params.text);
+  const canonical = `v2|exact|${voice}|${normalizedPitch}|${normalizedText}`;
+  return `https://oblivion.local/tts-audio/exact-${hashCanonicalString(canonical)}`;
+}
+
+/**
+ * Text-only fallback key (independent of voice, pitch, and playbackRate).
+ * Allows offline playback to recover cached audio even if voice/pitch settings changed later.
+ */
+export function buildTextFallbackAudioCacheKey(text: string): string {
+  const normalizedText = normalizeTextForAudioCache(text);
+  const canonical = `v2|text|${normalizedText}`;
+  return `https://oblivion.local/tts-audio/text-${hashCanonicalString(canonical)}`;
 }
 
 function createEmptyMetaStore(): OfflineAudioMetaStore {
   return {
     version: 1,
     chapters: {},
-    looseEntries: {}
+    looseEntries: {},
+    textFallbacks: {}
   };
 }
 
@@ -225,7 +207,9 @@ function readMetaStore(): OfflineAudioMetaStore {
       version: 1,
       chapters: parsed.chapters && typeof parsed.chapters === 'object' ? parsed.chapters : {},
       looseEntries:
-        parsed.looseEntries && typeof parsed.looseEntries === 'object' ? parsed.looseEntries : {}
+        parsed.looseEntries && typeof parsed.looseEntries === 'object' ? parsed.looseEntries : {},
+      textFallbacks:
+        parsed.textFallbacks && typeof parsed.textFallbacks === 'object' ? parsed.textFallbacks : {}
     };
   } catch {
     return createEmptyMetaStore();
@@ -262,6 +246,18 @@ function buildReferencedChapterKeySet(store: OfflineAudioMetaStore): Set<string>
   return keys;
 }
 
+function pruneTextFallbacksForDeletedKeys(
+  store: OfflineAudioMetaStore,
+  deletedUrls: Set<string>
+): void {
+  if (deletedUrls.size === 0) return;
+  for (const [fallbackKey, targetUrl] of Object.entries(store.textFallbacks)) {
+    if (deletedUrls.has(targetUrl)) {
+      delete store.textFallbacks[fallbackKey];
+    }
+  }
+}
+
 async function evictLruEntries(
   cache: Cache,
   store: OfflineAudioMetaStore,
@@ -270,6 +266,8 @@ async function evictLruEntries(
   try {
     let totalBytes = calculateStoreTotalBytes(store);
     if (totalBytes <= targetMaxBytes) return;
+
+    const deletedUrls = new Set<string>();
 
     // 1. Evict oldest loose entries first
     const looseList = Object.entries(store.looseEntries).sort(
@@ -282,11 +280,15 @@ async function evictLruEntries(
       delete store.looseEntries[url];
       totalBytes -= Math.max(0, meta.byteSize || 0);
       if (!chapterKeySet.has(url)) {
+        deletedUrls.add(url);
         await cache.delete(url).catch(() => {});
       }
     }
 
-    if (totalBytes <= targetMaxBytes) return;
+    if (totalBytes <= targetMaxBytes) {
+      pruneTextFallbacksForDeletedKeys(store, deletedUrls);
+      return;
+    }
 
     // 2. Evict oldest cached chapters (LRU)
     const chapterList = Object.entries(store.chapters).sort(
@@ -301,10 +303,13 @@ async function evictLruEntries(
       const remainingKeys = buildReferencedChapterKeySet(store);
       for (const key of chMeta.keys) {
         if (!remainingKeys.has(key) && !store.looseEntries[key]) {
+          deletedUrls.add(key);
           await cache.delete(key).catch(() => {});
         }
       }
     }
+
+    pruneTextFallbacksForDeletedKeys(store, deletedUrls);
   } catch {
     // Eviction is best-effort and must never throw
   }
@@ -324,10 +329,29 @@ export async function getCachedAudioBlob(cacheUrl: string): Promise<Blob | null>
   }
 }
 
+export async function getCachedAudioBlobByFallback(
+  textFallbackUrl: string
+): Promise<Blob | null> {
+  if (!textFallbackUrl || !isOfflineAudioCacheSupported()) return null;
+  try {
+    const store = readMetaStore();
+    const mappedExactUrl = store.textFallbacks[textFallbackUrl];
+    if (mappedExactUrl) {
+      const mappedBlob = await getCachedAudioBlob(mappedExactUrl);
+      if (mappedBlob && mappedBlob.size > 0) {
+        return mappedBlob;
+      }
+    }
+    return await getCachedAudioBlob(textFallbackUrl);
+  } catch {
+    return null;
+  }
+}
+
 export async function putCachedAudioBlob(
   cacheUrl: string,
   blob: Blob,
-  options?: { trackAsLoose?: boolean }
+  options?: { trackAsLoose?: boolean; fallbackUrl?: string }
 ): Promise<boolean> {
   if (!cacheUrl || !blob || blob.size <= 0 || !isOfflineAudioCacheSupported()) {
     return false;
@@ -364,13 +388,24 @@ export async function putCachedAudioBlob(
     } catch {
       // Handle QuotaExceededError by aggressively trimming oldest 35% and retrying once
       const reducedTarget = Math.floor(calculateStoreTotalBytes(store) * 0.65);
-      await evictLruEntries(cache, store, Math.min(reducedTarget, OFFLINE_AUDIO_MAX_BYTES - blobSize));
+      await evictLruEntries(
+        cache,
+        store,
+        Math.min(reducedTarget, Math.max(0, OFFLINE_AUDIO_MAX_BYTES - blobSize))
+      );
       writeMetaStore(store);
       try {
         await cache.put(cacheUrl, buildResponse());
       } catch {
         return false;
       }
+    }
+
+    let metaDirty = false;
+
+    if (options?.fallbackUrl) {
+      store.textFallbacks[options.fallbackUrl] = cacheUrl;
+      metaDirty = true;
     }
 
     if (trackAsLoose) {
@@ -380,7 +415,11 @@ export async function putCachedAudioBlob(
           byteSize: blobSize,
           updatedAt: Date.now()
         };
+        metaDirty = true;
       }
+    }
+
+    if (metaDirty) {
       writeMetaStore(store);
       emitCacheChange();
     }
@@ -391,13 +430,20 @@ export async function putCachedAudioBlob(
   }
 }
 
-function recordCachedChapterMeta(meta: OfflineAudioChapterMeta): void {
+function recordCachedChapterMeta(
+  meta: OfflineAudioChapterMeta,
+  fallbackPairs?: Array<{ fallbackUrl: string; exactUrl: string }>
+): void {
   try {
     const store = readMetaStore();
-    // Promote any loose entries belonging to this chapter into the chapter record to avoid double-counting
     for (const key of meta.keys) {
       if (store.looseEntries[key]) {
         delete store.looseEntries[key];
+      }
+    }
+    if (fallbackPairs) {
+      for (const pair of fallbackPairs) {
+        store.textFallbacks[pair.fallbackUrl] = pair.exactUrl;
       }
     }
     store.chapters[meta.chapterId] = meta;
@@ -446,6 +492,94 @@ export function getOfflineAudioStats(bookId?: string | null): OfflineAudioStats 
   };
 }
 
+export function getCachedChaptersList(bookId?: string | null): CachedChaptersListResult {
+  if (!isOfflineAudioCacheSupported()) {
+    return {
+      bookChapters: [],
+      otherBooksCount: 0,
+      totalChapters: 0
+    };
+  }
+
+  const store = readMetaStore();
+  const allChapters = Object.values(store.chapters);
+
+  const bookChapters: CachedChapterListItem[] = [];
+  let otherBooksCount = 0;
+
+  for (const ch of allChapters) {
+    if (bookId && ch.bookId === bookId) {
+      bookChapters.push({
+        bookId: ch.bookId,
+        chapterId: ch.chapterId,
+        chapterIndex: ch.chapterIndex,
+        chapterTitle: ch.chapterTitle || `Bölüm ${ch.chapterIndex + 1}`,
+        byteSize: Math.max(0, Number(ch.byteSize) || 0),
+        updatedAt: Number(ch.updatedAt) || 0
+      });
+    } else if (bookId) {
+      otherBooksCount += 1;
+    } else {
+      bookChapters.push({
+        bookId: ch.bookId,
+        chapterId: ch.chapterId,
+        chapterIndex: ch.chapterIndex,
+        chapterTitle: ch.chapterTitle || `Bölüm ${ch.chapterIndex + 1}`,
+        byteSize: Math.max(0, Number(ch.byteSize) || 0),
+        updatedAt: Number(ch.updatedAt) || 0
+      });
+    }
+  }
+
+  bookChapters.sort((a, b) => {
+    if (a.chapterIndex !== b.chapterIndex) {
+      return a.chapterIndex - b.chapterIndex;
+    }
+    return a.chapterTitle.localeCompare(b.chapterTitle, 'tr');
+  });
+
+  return {
+    bookChapters,
+    otherBooksCount,
+    totalChapters: allChapters.length
+  };
+}
+
+export async function removeCachedChapter(
+  bookId: string,
+  chapterId: string
+): Promise<boolean> {
+  if (!chapterId || !isOfflineAudioCacheSupported()) return false;
+  try {
+    const store = readMetaStore();
+    const target = store.chapters[chapterId];
+    if (!target || (bookId && target.bookId !== bookId)) {
+      return false;
+    }
+
+    delete store.chapters[chapterId];
+    const remainingKeys = buildReferencedChapterKeySet(store);
+    const deletedUrls = new Set<string>();
+
+    const cache = await window.caches.open(OFFLINE_AUDIO_CACHE_NAME).catch(() => null);
+    for (const key of target.keys) {
+      if (!remainingKeys.has(key) && !store.looseEntries[key]) {
+        deletedUrls.add(key);
+        if (cache) {
+          await cache.delete(key).catch(() => {});
+        }
+      }
+    }
+
+    pruneTextFallbacksForDeletedKeys(store, deletedUrls);
+    writeMetaStore(store);
+    emitCacheChange();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function clearOfflineAudioCache(): Promise<void> {
   try {
     if (isOfflineAudioCacheSupported()) {
@@ -472,267 +606,9 @@ export function subscribeOfflineAudioCache(listener: () => void): () => void {
 }
 
 // ---------------------------------------------------------------------------
-// 1:1 Text Chunking & Voice Resolution matching src/services/tts.ts
+// Chapter text resolution & standalone sequential cloud audio downloader
+// Uses shared planCanonicalChapterBatches from src/services/tts.ts for 100% key parity
 // ---------------------------------------------------------------------------
-
-interface PlannerSentence {
-  index: number;
-  paragraphIndex: number;
-  text: string;
-  isDialogue: boolean;
-}
-
-interface PlannedAudioChunk {
-  voiceName: string;
-  spokenText: string;
-  cacheUrl: string;
-}
-
-function isLikelyDialogueSegment(text: string): boolean {
-  const trimmed = text.trim();
-  if (!trimmed) return false;
-  if (/^[“"«'‘—–-]/.test(trimmed)) return true;
-  if (/[”"»]$/.test(trimmed) && !/[“"«]/.test(trimmed.slice(0, -1))) return true;
-  const quoteMatch = trimmed.match(/[“"][^”"]{3,}[”"]|«[^»]{3,}»/);
-  return Boolean(quoteMatch && quoteMatch[0].length >= trimmed.length * 0.45);
-}
-
-function splitSingleParagraphIntoSentences(rawParagraph: string): string[] {
-  const cleaned = rawParagraph.replace(/\s+/g, ' ').trim();
-  if (!cleaned) return [];
-  if (cleaned.length <= 75) return [cleaned];
-
-  const out: string[] = [];
-  let start = 0;
-
-  for (let i = 0; i < cleaned.length; i++) {
-    const ch = cleaned[i];
-    if (ch !== '.' && ch !== '!' && ch !== '?' && ch !== '…') continue;
-
-    let end = i;
-    while (
-      end + 1 < cleaned.length &&
-      (cleaned[end + 1] === '.' ||
-        cleaned[end + 1] === '!' ||
-        cleaned[end + 1] === '?' ||
-        cleaned[end + 1] === '…')
-    ) {
-      end++;
-    }
-
-    while (
-      end + 1 < cleaned.length &&
-      (cleaned[end + 1] === '"' ||
-        cleaned[end + 1] === '”' ||
-        cleaned[end + 1] === '»' ||
-        cleaned[end + 1] === "'" ||
-        cleaned[end + 1] === '’' ||
-        cleaned[end + 1] === ')')
-    ) {
-      end++;
-    }
-
-    const nextChar = cleaned[end + 1];
-    if (nextChar !== ' ') {
-      i = end;
-      continue;
-    }
-
-    if (ch === '.') {
-      const before = cleaned.slice(start, i);
-      const tokenMatch = before.match(/([A-Za-zÇĞİÖŞÜçğıöşü0-9]+)$/);
-      const token = tokenMatch ? tokenMatch[1].toLowerCase() : '';
-      if (/^\d+$/.test(token) || (token.length <= 4 && ABBREVIATIONS.has(token))) {
-        i = end;
-        continue;
-      }
-    }
-
-    const candidate = cleaned.slice(start, end + 1).trim();
-    if (candidate) {
-      out.push(candidate);
-    }
-    start = end + 2;
-    i = end + 1;
-  }
-
-  const tail = cleaned.slice(start).trim();
-  if (tail) {
-    out.push(tail);
-  }
-
-  const bounded: string[] = [];
-  for (const piece of out) {
-    if (piece.length <= 360) {
-      bounded.push(piece);
-      continue;
-    }
-    let cursor = 0;
-    while (cursor < piece.length) {
-      const remaining = piece.length - cursor;
-      if (remaining <= 360) {
-        const chunk = piece.slice(cursor).trim();
-        if (chunk) bounded.push(chunk);
-        break;
-      }
-      const slice = piece.slice(cursor, cursor + 360);
-      let splitAt = Math.max(slice.lastIndexOf('; '), slice.lastIndexOf(': '), slice.lastIndexOf(', '));
-      if (splitAt < 140) {
-        splitAt = slice.lastIndexOf(' ');
-      }
-      if (splitAt < 80) {
-        splitAt = 320;
-      }
-      const chunk = piece.slice(cursor, cursor + splitAt + 1).trim();
-      if (chunk) bounded.push(chunk);
-      cursor += splitAt + 1;
-    }
-  }
-
-  return bounded.length > 0 ? bounded : [cleaned];
-}
-
-function splitParagraphsForPlanner(paragraphs: string[]): PlannerSentence[] {
-  const sentences: PlannerSentence[] = [];
-  for (let pIdx = 0; pIdx < paragraphs.length; pIdx++) {
-    const raw = String(paragraphs[pIdx] || '').trim();
-    if (!raw) continue;
-    const parts = splitSingleParagraphIntoSentences(raw);
-    for (const part of parts) {
-      sentences.push({
-        index: sentences.length,
-        paragraphIndex: pIdx,
-        text: part,
-        isDialogue: isLikelyDialogueSegment(part)
-      });
-    }
-  }
-  return sentences;
-}
-
-function formatSentenceForSpeech(rawText: string, bookId: string): string {
-  const withRules = applyPronunciationRules(rawText, bookId);
-  const cleaned = sanitizeSpeechText(withRules);
-  return hasSpeakableSpeechText(cleaned) ? cleaned : '';
-}
-
-function resolveEffectiveVoiceName(isDialogue: boolean, voiceSettings: OfflineVoiceSettings): string {
-  const { voiceURI, dialogueSeparation, dialogueVoiceURI } = voiceSettings;
-  if (dialogueSeparation && isDialogue) {
-    if (dialogueVoiceURI === FREE_CLOUD_VOICE_ID) {
-      return FREE_CLOUD_VOICE_ID;
-    }
-    if (dialogueVoiceURI && AI_VOICE_ID_TO_NAME[dialogueVoiceURI]) {
-      return AI_VOICE_ID_TO_NAME[dialogueVoiceURI];
-    }
-    if (AI_VOICE_ID_TO_NAME[voiceURI]) {
-      const pairedId = COMPLEMENTARY_AI_VOICE[voiceURI];
-      if (pairedId && AI_VOICE_ID_TO_NAME[pairedId]) {
-        return AI_VOICE_ID_TO_NAME[pairedId];
-      }
-    }
-  }
-  if (voiceURI === FREE_CLOUD_VOICE_ID) {
-    return FREE_CLOUD_VOICE_ID;
-  }
-  return AI_VOICE_ID_TO_NAME[voiceURI] || 'Fenrir';
-}
-
-function planChapterAudioChunks(
-  paragraphs: string[],
-  bookId: string,
-  voiceSettings: OfflineVoiceSettings
-): PlannedAudioChunk[] {
-  const sentences = splitParagraphsForPlanner(paragraphs);
-  const chunks: PlannedAudioChunk[] = [];
-
-  const findNextNonEmpty = (from: number): number => {
-    for (let i = Math.max(0, from); i < sentences.length; i++) {
-      const cand = sentences[i];
-      if (!cand) continue;
-      if (hasSpeakableSpeechText(formatSentenceForSpeech(cand.text, bookId))) {
-        return i;
-      }
-    }
-    return -1;
-  };
-
-  let cursor = findNextNonEmpty(0);
-  while (cursor !== -1 && cursor < sentences.length) {
-    const first = sentences[cursor];
-    const firstSpoken = formatSentenceForSpeech(first.text, bookId);
-    const firstVoiceName = resolveEffectiveVoiceName(first.isDialogue, voiceSettings);
-
-    if (!firstSpoken) {
-      cursor = findNextNonEmpty(cursor + 1);
-      continue;
-    }
-
-    const picked: Array<{ sentence: PlannerSentence; spoken: string }> = [
-      { sentence: first, spoken: firstSpoken }
-    ];
-    let combinedLength = firstSpoken.length;
-    let lastParagraphIdx = first.paragraphIndex;
-
-    for (let idx = cursor + 1; idx < sentences.length; idx++) {
-      const candidate = sentences[idx];
-      if (!candidate) break;
-      const spoken = formatSentenceForSpeech(candidate.text, bookId);
-      if (!spoken) continue;
-
-      const candidateVoiceName = resolveEffectiveVoiceName(candidate.isDialogue, voiceSettings);
-      if (candidateVoiceName !== firstVoiceName) break;
-
-      const isParagraphTransition = candidate.paragraphIndex !== lastParagraphIdx;
-      const prevPiece = picked[picked.length - 1].spoken;
-      const needsNaturalStop =
-        isParagraphTransition && !/[.!?…,:;]["”»'’)]*$/u.test(prevPiece);
-      const separatorOverhead = needsNaturalStop ? 2 : 1;
-      const projectedLen = combinedLength + separatorOverhead + spoken.length;
-
-      if (projectedLen > SERVER_MAX_TTS_CHARS || projectedLen > BLOCK_HARD_MAX_CHARS) break;
-      if (combinedLength >= BLOCK_TARGET_MIN_CHARS && projectedLen > BLOCK_TARGET_MAX_CHARS) {
-        break;
-      }
-
-      picked.push({ sentence: candidate, spoken });
-      combinedLength = projectedLen;
-      lastParagraphIdx = candidate.paragraphIndex;
-      if (combinedLength >= BLOCK_TARGET_MAX_CHARS) break;
-    }
-
-    const formattedSegments = picked.map((item, idx) => {
-      let segmentText = item.spoken.trim();
-      const nextItem = picked[idx + 1];
-      const isParagraphBreak = Boolean(
-        nextItem && nextItem.sentence.paragraphIndex !== item.sentence.paragraphIndex
-      );
-      if (isParagraphBreak && !/[.!?…,:;]["”»'’)]*$/u.test(segmentText)) {
-        segmentText = `${segmentText}.`;
-      }
-      return segmentText;
-    });
-
-    const combinedText = formattedSegments.join(' ').slice(0, SERVER_MAX_TTS_CHARS);
-    const lastSentence = picked[picked.length - 1].sentence;
-    const cacheUrl = buildAudioCacheKey({
-      voice: firstVoiceName,
-      pitch: firstVoiceName === FREE_CLOUD_VOICE_ID ? '' : voiceSettings.pitchProfile,
-      rate: 1,
-      text: combinedText
-    });
-
-    chunks.push({
-      voiceName: firstVoiceName,
-      spokenText: combinedText,
-      cacheUrl
-    });
-
-    cursor = findNextNonEmpty(lastSentence.index + 1);
-  }
-
-  return chunks;
-}
 
 async function resolveChapterParagraphsForOffline(
   bookId: string,
@@ -863,6 +739,7 @@ function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
 
 /**
  * Independent, sequential (concurrency=1) batch downloader for up to 25 chapters.
+ * Shares tts.ts's exact canonical batch planner so every cached audio chunk matches live playback 100%.
  * Never touches live HTMLAudioElement, globalTts, or MediaSession.
  */
 export async function downloadChaptersAudio(
@@ -967,32 +844,50 @@ export async function downloadChaptersAudio(
     const paragraphs = await resolveChapterParagraphsForOffline(bookId, chapterData);
     if (signal?.aborted) break;
 
-    const chunks = planChapterAudioChunks(paragraphs, bookId, voiceSettings);
-    progress.totalChunksInChapter = chunks.length;
+    // Share tts.ts's exact canonical batch planner (100% identical sentence splitting,
+    // pronunciation normalization, dialogue voice selection, and chunk boundaries)
+    const batches = planCanonicalChapterBatches(paragraphs, {
+      bookId,
+      voiceURI: voiceSettings.voiceURI,
+      pitchProfile: voiceSettings.pitchProfile,
+      dialogueSeparationEnabled: voiceSettings.dialogueSeparation,
+      dialogueVoiceURI: voiceSettings.dialogueVoiceURI
+    });
+
+    progress.totalChunksInChapter = batches.length;
     notify();
 
-    if (chunks.length === 0) {
+    if (batches.length === 0) {
       progress.completedChapters += 1;
       notify();
       continue;
     }
 
     const chapterKeys: string[] = [];
+    const chapterFallbackPairs: Array<{ fallbackUrl: string; exactUrl: string }> = [];
     let chapterBytes = 0;
     let chapterHadFailure = false;
 
-    for (let c = 0; c < chunks.length; c++) {
+    for (let c = 0; c < batches.length; c++) {
       if (signal?.aborted) break;
 
-      const chunk = chunks[c];
+      const batch = batches[c];
+      const exactCacheUrl = buildAudioCacheKey({
+        voice: batch.voiceName,
+        pitch: batch.voiceName === FREE_CLOUD_VOICE_ID ? '' : voiceSettings.pitchProfile,
+        text: batch.spokenText
+      });
+      const fallbackCacheUrl = buildTextFallbackAudioCacheKey(batch.spokenText);
+
       progress.currentChunk = c + 1;
-      progress.statusMessage = `Bölüm ${i + 1}/${slice.length} · Parça ${c + 1}/${chunks.length}`;
+      progress.statusMessage = `Bölüm ${i + 1}/${slice.length} · Parça ${c + 1}/${batches.length}`;
       notify();
 
       try {
-        const existingBlob = await getCachedAudioBlob(chunk.cacheUrl);
+        const existingBlob = await getCachedAudioBlob(exactCacheUrl);
         if (existingBlob && existingBlob.size > 0) {
-          chapterKeys.push(chunk.cacheUrl);
+          chapterKeys.push(exactCacheUrl);
+          chapterFallbackPairs.push({ fallbackUrl: fallbackCacheUrl, exactUrl: exactCacheUrl });
           chapterBytes += existingBlob.size;
           progress.skippedChunks += 1;
           notify();
@@ -1000,17 +895,21 @@ export async function downloadChaptersAudio(
         }
 
         const blob = await fetchCloudAudioBlobStandalone(
-          chunk.spokenText,
-          chunk.voiceName,
+          batch.spokenText,
+          batch.voiceName,
           voiceSettings.pitchProfile,
           signal
         );
 
         if (signal?.aborted) break;
 
-        const stored = await putCachedAudioBlob(chunk.cacheUrl, blob, { trackAsLoose: true });
+        const stored = await putCachedAudioBlob(exactCacheUrl, blob, {
+          trackAsLoose: true,
+          fallbackUrl: fallbackCacheUrl
+        });
         if (stored) {
-          chapterKeys.push(chunk.cacheUrl);
+          chapterKeys.push(exactCacheUrl);
+          chapterFallbackPairs.push({ fallbackUrl: fallbackCacheUrl, exactUrl: exactCacheUrl });
           chapterBytes += blob.size;
           progress.downloadedChunks += 1;
         } else {
@@ -1025,23 +924,26 @@ export async function downloadChaptersAudio(
 
       notify();
 
-      if (c + 1 < chunks.length && !signal?.aborted) {
+      if (c + 1 < batches.length && !signal?.aborted) {
         await abortableDelay(INTER_CHUNK_DELAY_MS, signal);
       }
     }
 
     if (signal?.aborted) break;
 
-    if (!chapterHadFailure && chapterKeys.length === chunks.length) {
-      recordCachedChapterMeta({
-        bookId,
-        chapterId: `${bookId}:${meta.index}`,
-        chapterIndex: meta.index,
-        chapterTitle: meta.title || `Bölüm ${meta.index + 1}`,
-        keys: chapterKeys,
-        byteSize: chapterBytes,
-        updatedAt: Date.now()
-      });
+    if (!chapterHadFailure && chapterKeys.length === batches.length) {
+      recordCachedChapterMeta(
+        {
+          bookId,
+          chapterId: `${bookId}:${meta.index}`,
+          chapterIndex: meta.index,
+          chapterTitle: meta.title || `Bölüm ${meta.index + 1}`,
+          keys: chapterKeys,
+          byteSize: chapterBytes,
+          updatedAt: Date.now()
+        },
+        chapterFallbackPairs
+      );
       progress.completedChapters += 1;
     }
 

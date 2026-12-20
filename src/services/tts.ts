@@ -6,7 +6,13 @@ import {
   touchBookActivity
 } from './db';
 import { FenrirMediaSession } from './mediaSession';
-import { buildAudioCacheKey, getCachedAudioBlob, putCachedAudioBlob } from './offlineAudioCache';
+import {
+  buildAudioCacheKey,
+  buildTextFallbackAudioCacheKey,
+  getCachedAudioBlob,
+  getCachedAudioBlobByFallback,
+  putCachedAudioBlob
+} from './offlineAudioCache';
 import { applyPronunciationRules, hasSpeakableSpeechText, sanitizeSpeechText } from './pronunciation';
 
 const RATE_STORAGE_KEY = 'fenrir_tts_rate';
@@ -546,13 +552,13 @@ const BLOCK_TARGET_MAX_CHARS = 1800;
 const BLOCK_HARD_MAX_CHARS = 1950;
 const SERVER_MAX_TTS_CHARS = 3900;
 
-interface AiBatchSlice {
+export interface AiBatchSlice {
   sentence: SpeechSentence;
   startFrac: number;
   endFrac: number;
 }
 
-interface AiSpeechBatch {
+export interface AiSpeechBatch {
   startIndex: number;
   endIndex: number;
   startParagraphIndex: number;
@@ -562,6 +568,215 @@ interface AiSpeechBatch {
   cacheKey: string;
   sentences: SpeechSentence[];
   slices: AiBatchSlice[];
+}
+
+export interface CanonicalBatchPlanOptions {
+  bookId?: string | null;
+  voiceURI: string;
+  pitchProfile: PitchProfileId;
+  dialogueSeparationEnabled: boolean;
+  dialogueVoiceURI: string;
+}
+
+export function formatTextForSpeech(rawText: string, bookId?: string | null): string {
+  const withRules = applyPronunciationRules(rawText, bookId ?? null);
+  const cleaned = sanitizeSpeechText(withRules);
+  return hasSpeakableSpeechText(cleaned) ? cleaned : '';
+}
+
+export function resolveEffectiveAiVoiceProfile(
+  isDialogue: boolean,
+  options: Pick<CanonicalBatchPlanOptions, 'voiceURI' | 'dialogueSeparationEnabled' | 'dialogueVoiceURI'>
+): { id: string; voiceName: string; engine: 'ai' | 'free_cloud' } {
+  if (options.dialogueSeparationEnabled && isDialogue) {
+    if (isFreeCloudVoiceId(options.dialogueVoiceURI)) {
+      return {
+        id: FREE_CLOUD_VOICE_ID,
+        voiceName: FREE_CLOUD_VOICE_ID,
+        engine: 'free_cloud'
+      };
+    }
+    if (options.dialogueVoiceURI && isAiVoiceId(options.dialogueVoiceURI)) {
+      const chosen = AI_TURKISH_VOICES.find((v) => v.id === options.dialogueVoiceURI);
+      if (chosen) return { ...chosen, engine: 'ai' };
+    }
+    if (isAiVoiceId(options.voiceURI)) {
+      const pairedId = COMPLEMENTARY_AI_VOICE[options.voiceURI];
+      if (pairedId) {
+        const paired = AI_TURKISH_VOICES.find((v) => v.id === pairedId);
+        if (paired) return { ...paired, engine: 'ai' };
+      }
+    }
+  }
+  if (isFreeCloudVoiceId(options.voiceURI)) {
+    return {
+      id: FREE_CLOUD_VOICE_ID,
+      voiceName: FREE_CLOUD_VOICE_ID,
+      engine: 'free_cloud'
+    };
+  }
+  const found = AI_TURKISH_VOICES.find((v) => v.id === options.voiceURI) || AI_TURKISH_VOICES[0];
+  return { ...found, engine: 'ai' };
+}
+
+function buildInternalAiMemoryCacheKey(
+  text: string,
+  voiceName: string,
+  pitchProfile: PitchProfileId
+): string {
+  if (voiceName === FREE_CLOUD_VOICE_ID) {
+    return `${FREE_CLOUD_VOICE_ID}|${text}`;
+  }
+  return `${voiceName}|${pitchProfile}|${text}`;
+}
+
+export function buildAiBatchForSentencesStartingAt(
+  sentences: SpeechSentence[],
+  startIndex: number,
+  options: CanonicalBatchPlanOptions
+): AiSpeechBatch {
+  const first = sentences[startIndex];
+  const firstSpoken = first ? formatTextForSpeech(first.text, options.bookId) : '';
+  const firstVoice = resolveEffectiveAiVoiceProfile(Boolean(first?.isDialogue), options);
+
+  if (!first || !firstSpoken) {
+    const safeText = firstSpoken || '';
+    const fallbackParagraph = first?.paragraphIndex ?? 0;
+    return {
+      startIndex,
+      endIndex: startIndex,
+      startParagraphIndex: fallbackParagraph,
+      endParagraphIndex: fallbackParagraph,
+      voiceName: firstVoice.voiceName,
+      spokenText: safeText,
+      cacheKey: buildInternalAiMemoryCacheKey(safeText, firstVoice.voiceName, options.pitchProfile),
+      sentences: first ? [first] : [],
+      slices: first ? [{ sentence: first, startFrac: 0, endFrac: 1 }] : []
+    };
+  }
+
+  const picked: Array<{ sentence: SpeechSentence; spoken: string }> = [
+    { sentence: first, spoken: firstSpoken }
+  ];
+  let combinedLength = firstSpoken.length;
+  let lastParagraphIdx = first.paragraphIndex;
+
+  // Combine consecutive short paragraphs & sentences into continuous 1400-1800 char blocks
+  // with natural punctuation transitions so background playback minimizes mid-chapter transitions.
+  for (let idx = startIndex + 1; idx < sentences.length; idx++) {
+    const candidate = sentences[idx];
+    if (!candidate) break;
+    const spoken = formatTextForSpeech(candidate.text, options.bookId);
+    if (!spoken) continue;
+
+    const candidateVoice = resolveEffectiveAiVoiceProfile(candidate.isDialogue, options);
+    if (candidateVoice.voiceName !== firstVoice.voiceName) break;
+
+    const isParagraphTransition = candidate.paragraphIndex !== lastParagraphIdx;
+    const prevPiece = picked[picked.length - 1].spoken;
+    const needsNaturalStop =
+      isParagraphTransition && !/[.!?…,:;]["”»'’)]*$/u.test(prevPiece);
+    const separatorOverhead = needsNaturalStop ? 2 : 1; // ". " or " "
+    const projectedLen = combinedLength + separatorOverhead + spoken.length;
+
+    if (projectedLen > SERVER_MAX_TTS_CHARS || projectedLen > BLOCK_HARD_MAX_CHARS) break;
+    if (combinedLength >= BLOCK_TARGET_MIN_CHARS && projectedLen > BLOCK_TARGET_MAX_CHARS) {
+      break;
+    }
+
+    picked.push({ sentence: candidate, spoken });
+    combinedLength = projectedLen;
+    lastParagraphIdx = candidate.paragraphIndex;
+    if (combinedLength >= BLOCK_TARGET_MAX_CHARS) break;
+  }
+
+  const formattedSegments = picked.map((item, idx) => {
+    let segmentText = item.spoken.trim();
+    const nextItem = picked[idx + 1];
+    const isParagraphBreak = Boolean(
+      nextItem && nextItem.sentence.paragraphIndex !== item.sentence.paragraphIndex
+    );
+    if (isParagraphBreak && !/[.!?…,:;]["”»'’)]*$/u.test(segmentText)) {
+      segmentText = `${segmentText}.`;
+    }
+    const pauseWeight =
+      (/[!?…]["”»'’)]*$/u.test(segmentText)
+        ? 8
+        : /[.]["”»'’)]*$/u.test(segmentText)
+          ? 6
+          : /[,;:]["”»'’)]*$/u.test(segmentText)
+            ? 3
+            : 0) + (isParagraphBreak ? 6 : 0);
+    return {
+      sentence: item.sentence,
+      segmentText,
+      weight: Math.max(1, segmentText.length + pauseWeight)
+    };
+  });
+
+  const combinedText = formattedSegments
+    .map((s) => s.segmentText)
+    .join(' ')
+    .slice(0, SERVER_MAX_TTS_CHARS);
+
+  const totalWeight = formattedSegments.reduce((sum, item) => sum + item.weight, 0);
+  let cursorWeight = 0;
+  const slices: AiBatchSlice[] = formattedSegments.map((item, idx) => {
+    const startFrac = cursorWeight / totalWeight;
+    cursorWeight += item.weight;
+    const endFrac = idx === formattedSegments.length - 1 ? 1 : cursorWeight / totalWeight;
+    return { sentence: item.sentence, startFrac, endFrac };
+  });
+
+  const firstSentence = picked[0].sentence;
+  const lastSentence = picked[picked.length - 1].sentence;
+
+  return {
+    startIndex,
+    endIndex: lastSentence.index,
+    startParagraphIndex: firstSentence.paragraphIndex,
+    endParagraphIndex: lastSentence.paragraphIndex,
+    voiceName: firstVoice.voiceName,
+    spokenText: combinedText,
+    cacheKey: buildInternalAiMemoryCacheKey(combinedText, firstVoice.voiceName, options.pitchProfile),
+    sentences: picked.map((p) => p.sentence),
+    slices
+  };
+}
+
+export function buildCanonicalAiBatchesForSentences(
+  sentences: SpeechSentence[],
+  options: CanonicalBatchPlanOptions
+): AiSpeechBatch[] {
+  const batches: AiSpeechBatch[] = [];
+  const findNext = (fromIndex: number): number => {
+    for (let i = Math.max(0, fromIndex); i < sentences.length; i++) {
+      const candidate = sentences[i];
+      if (!candidate) continue;
+      if (hasSpeakableSpeechText(formatTextForSpeech(candidate.text, options.bookId))) {
+        return i;
+      }
+    }
+    return -1;
+  };
+
+  let cursor = findNext(0);
+  while (cursor !== -1 && cursor < sentences.length) {
+    const batch = buildAiBatchForSentencesStartingAt(sentences, cursor, options);
+    if (batch.spokenText) {
+      batches.push(batch);
+    }
+    cursor = findNext(batch.endIndex + 1);
+  }
+  return batches;
+}
+
+export function planCanonicalChapterBatches(
+  paragraphs: string[],
+  options: CanonicalBatchPlanOptions
+): AiSpeechBatch[] {
+  const sentences = splitParagraphsIntoSentences(paragraphs);
+  return buildCanonicalAiBatchesForSentences(sentences, options);
 }
 
 class AiFetchTimeoutError extends Error {
@@ -648,6 +863,23 @@ class FenrirTTSEngine {
   private pendingFetches = new Map<string, Promise<string>>();
   private prefetchQueue: AiSpeechBatch[] = [];
   private activePrefetchCount = 0;
+  private pausedResumeSnapshot: {
+    url: string;
+    cacheKey: string;
+    time: number;
+    batchStartIndex: number;
+    batchEndIndex: number;
+    batchStartParagraphIndex: number;
+    batchEndParagraphIndex: number;
+    batchSlices: AiBatchSlice[];
+    voiceName: string;
+    sentenceIndex: number;
+  } | null = null;
+  private canonicalBatchesCache: {
+    sentencesRef: SpeechSentence[];
+    signature: string;
+    batches: AiSpeechBatch[];
+  } | null = null;
 
   constructor() {
     if (synth) {
@@ -1422,6 +1654,13 @@ class FenrirTTSEngine {
     FenrirMediaSession.primePlayback();
     const audio = this.ensurePersistentAudio();
     if (audio && isPersistentAudioVoiceId(this.voiceURI)) {
+      if (
+        this.pausedResumeSnapshot &&
+        audio.src === this.pausedResumeSnapshot.url &&
+        audio.readyState >= 1
+      ) {
+        return;
+      }
       this.switchToSilentBridge(this.activePlaybackId || 'prime');
     }
   }
@@ -1677,9 +1916,11 @@ class FenrirTTSEngine {
 
   private flushRetiredBlobUrls(): void {
     if (this.retiredBlobUrls.size === 0) return;
+    const preservedPausedUrl = this.pausedResumeSnapshot?.url ?? null;
     for (const url of Array.from(this.retiredBlobUrls)) {
       if (
         url !== this.currentSpeechUrl &&
+        url !== preservedPausedUrl &&
         !isProtectedSystemWavUrl(url) &&
         !this.isUrlHeldInCache(url)
       ) {
@@ -1695,7 +1936,8 @@ class FenrirTTSEngine {
 
   private retireOrRevokeBlobUrl(url: string | null | undefined): void {
     if (!url || !url.startsWith('blob:') || isProtectedSystemWavUrl(url)) return;
-    if (url === this.currentSpeechUrl || this.isUrlHeldInCache(url)) {
+    const preservedPausedUrl = this.pausedResumeSnapshot?.url ?? null;
+    if (url === this.currentSpeechUrl || url === preservedPausedUrl || this.isUrlHeldInCache(url)) {
       this.retiredBlobUrls.add(url);
       return;
     }
@@ -1863,7 +2105,7 @@ class FenrirTTSEngine {
     }
   }
 
-  private pausePersistentAudioToIdle(): void {
+  private pausePersistentAudioToIdle(preservePausedBlob = false): void {
     const prevSpeechUrl = this.currentSpeechUrl;
     this.endInternalSrcSwap();
     this.currentSpeechUrl = null;
@@ -1897,10 +2139,12 @@ class FenrirTTSEngine {
       }
     }
 
-    if (prevSpeechUrl) {
+    if (prevSpeechUrl && !preservePausedBlob) {
       this.retireOrRevokeBlobUrl(prevSpeechUrl);
     }
-    this.flushRetiredBlobUrls();
+    if (!preservePausedBlob) {
+      this.flushRetiredBlobUrls();
+    }
   }
 
   private clearPrefetchPipeline(): void {
@@ -1911,7 +2155,11 @@ class FenrirTTSEngine {
     }
   }
 
-  private cancelSpeechInternal(preserveAiBridge = false, resetPrefetch = false): boolean {
+  private cancelSpeechInternal(
+    preserveAiBridge = false,
+    resetPrefetch = false,
+    preservePausedBlob = false
+  ): boolean {
     const hadActiveSynth = Boolean(synth && (synth.speaking || synth.pending || synth.paused));
 
     // 1. Invalidate any in-flight session id so stale callbacks become no-ops
@@ -1935,7 +2183,7 @@ class FenrirTTSEngine {
       this.switchToSilentBridge('transition');
     } else {
       this.clearWakeCheckCallbacks();
-      this.pausePersistentAudioToIdle();
+      this.pausePersistentAudioToIdle(preservePausedBlob);
     }
 
     // 4. Cancel browser queue cleanly (including Chromium's paused-queue quirk)
@@ -2001,45 +2249,28 @@ class FenrirTTSEngine {
     this.flushRetiredBlobUrls();
   }
 
+  private getCanonicalBatchPlanOptions(): CanonicalBatchPlanOptions {
+    return {
+      bookId: this.activeBookId,
+      voiceURI: this.voiceURI,
+      pitchProfile: this.pitchProfile,
+      dialogueSeparationEnabled: this.dialogueSeparationEnabled,
+      dialogueVoiceURI: this.dialogueVoiceURI
+    };
+  }
+
   private resolveEffectiveAiVoice(
     isDialogue: boolean
   ): { id: string; voiceName: string; engine: 'ai' | 'free_cloud' } {
-    if (this.dialogueSeparationEnabled && isDialogue) {
-      if (isFreeCloudVoiceId(this.dialogueVoiceURI)) {
-        return {
-          id: FREE_CLOUD_VOICE_ID,
-          voiceName: FREE_CLOUD_VOICE_ID,
-          engine: 'free_cloud'
-        };
-      }
-      if (this.dialogueVoiceURI && isAiVoiceId(this.dialogueVoiceURI)) {
-        const chosen = AI_TURKISH_VOICES.find((v) => v.id === this.dialogueVoiceURI);
-        if (chosen) return { ...chosen, engine: 'ai' };
-      }
-      if (isAiVoiceId(this.voiceURI)) {
-        const pairedId = COMPLEMENTARY_AI_VOICE[this.voiceURI];
-        if (pairedId) {
-          const paired = AI_TURKISH_VOICES.find((v) => v.id === pairedId);
-          if (paired) return { ...paired, engine: 'ai' };
-        }
-      }
-    }
-    if (isFreeCloudVoiceId(this.voiceURI)) {
-      return {
-        id: FREE_CLOUD_VOICE_ID,
-        voiceName: FREE_CLOUD_VOICE_ID,
-        engine: 'free_cloud'
-      };
-    }
-    const found = AI_TURKISH_VOICES.find((v) => v.id === this.voiceURI) || AI_TURKISH_VOICES[0];
-    return { ...found, engine: 'ai' };
+    return resolveEffectiveAiVoiceProfile(isDialogue, {
+      voiceURI: this.voiceURI,
+      dialogueSeparationEnabled: this.dialogueSeparationEnabled,
+      dialogueVoiceURI: this.dialogueVoiceURI
+    });
   }
 
   private buildAiCacheKey(text: string, voiceName: string): string {
-    if (voiceName === FREE_CLOUD_VOICE_ID) {
-      return `${FREE_CLOUD_VOICE_ID}|${text}`;
-    }
-    return `${voiceName}|${this.pitchProfile}|${text}`;
+    return buildInternalAiMemoryCacheKey(text, voiceName, this.pitchProfile);
   }
 
   private getCachedAiAudioUrl(cacheKey: string): string | null {
@@ -2052,108 +2283,98 @@ class FenrirTTSEngine {
   }
 
   private buildAiBatchStartingAt(startIndex: number): AiSpeechBatch {
-    const first = this.sentences[startIndex];
-    const firstSpoken = first ? this.formatForSpeech(first.text) : '';
-    const firstVoice = this.resolveEffectiveAiVoice(Boolean(first?.isDialogue));
-
-    if (!first || !firstSpoken) {
-      const safeText = firstSpoken || '';
-      const fallbackParagraph = first?.paragraphIndex ?? 0;
-      return {
-        startIndex,
-        endIndex: startIndex,
-        startParagraphIndex: fallbackParagraph,
-        endParagraphIndex: fallbackParagraph,
-        voiceName: firstVoice.voiceName,
-        spokenText: safeText,
-        cacheKey: this.buildAiCacheKey(safeText, firstVoice.voiceName),
-        sentences: first ? [first] : [],
-        slices: first ? [{ sentence: first, startFrac: 0, endFrac: 1 }] : []
-      };
-    }
-
-    const picked: Array<{ sentence: SpeechSentence; spoken: string }> = [
-      { sentence: first, spoken: firstSpoken }
-    ];
-    let combinedLength = firstSpoken.length;
-    let lastParagraphIdx = first.paragraphIndex;
-
-    // Combine consecutive short paragraphs & sentences into continuous 1400-1800 char blocks
-    // with natural punctuation transitions so background playback minimizes mid-chapter transitions.
-    for (let idx = startIndex + 1; idx < this.sentences.length; idx++) {
-      const candidate = this.sentences[idx];
-      if (!candidate) break;
-      const spoken = this.formatForSpeech(candidate.text);
-      if (!spoken) continue;
-
-      const candidateVoice = this.resolveEffectiveAiVoice(candidate.isDialogue);
-      if (candidateVoice.voiceName !== firstVoice.voiceName) break;
-
-      const isParagraphTransition = candidate.paragraphIndex !== lastParagraphIdx;
-      const prevPiece = picked[picked.length - 1].spoken;
-      const needsNaturalStop =
-        isParagraphTransition && !/[.!?…,:;]["”»'’)]*$/u.test(prevPiece);
-      const separatorOverhead = needsNaturalStop ? 2 : 1; // ". " or " "
-      const projectedLen = combinedLength + separatorOverhead + spoken.length;
-
-      if (projectedLen > SERVER_MAX_TTS_CHARS || projectedLen > BLOCK_HARD_MAX_CHARS) break;
-      if (combinedLength >= BLOCK_TARGET_MIN_CHARS && projectedLen > BLOCK_TARGET_MAX_CHARS) {
-        break;
-      }
-
-      picked.push({ sentence: candidate, spoken });
-      combinedLength = projectedLen;
-      lastParagraphIdx = candidate.paragraphIndex;
-      if (combinedLength >= BLOCK_TARGET_MAX_CHARS) break;
-    }
-
-    const formattedSegments = picked.map((item, idx) => {
-      let segmentText = item.spoken.trim();
-      const nextItem = picked[idx + 1];
-      const isParagraphBreak = Boolean(
-        nextItem && nextItem.sentence.paragraphIndex !== item.sentence.paragraphIndex
-      );
-      if (isParagraphBreak && !/[.!?…,:;]["”»'’)]*$/u.test(segmentText)) {
-        segmentText = `${segmentText}.`;
-      }
-      const pauseWeight =
-        (/[!?…]["”»'’)]*$/u.test(segmentText) ? 8 : /[.]["”»'’)]*$/u.test(segmentText) ? 6 : /[,;:]["”»'’)]*$/u.test(segmentText) ? 3 : 0) +
-        (isParagraphBreak ? 6 : 0);
-      return {
-        sentence: item.sentence,
-        segmentText,
-        weight: Math.max(1, segmentText.length + pauseWeight)
-      };
-    });
-
-    const combinedText = formattedSegments
-      .map((s) => s.segmentText)
-      .join(' ')
-      .slice(0, SERVER_MAX_TTS_CHARS);
-
-    const totalWeight = formattedSegments.reduce((sum, item) => sum + item.weight, 0);
-    let cursorWeight = 0;
-    const slices: AiBatchSlice[] = formattedSegments.map((item, idx) => {
-      const startFrac = cursorWeight / totalWeight;
-      cursorWeight += item.weight;
-      const endFrac = idx === formattedSegments.length - 1 ? 1 : cursorWeight / totalWeight;
-      return { sentence: item.sentence, startFrac, endFrac };
-    });
-
-    const firstSentence = picked[0].sentence;
-    const lastSentence = picked[picked.length - 1].sentence;
-
-    return {
+    return buildAiBatchForSentencesStartingAt(
+      this.sentences,
       startIndex,
-      endIndex: lastSentence.index,
-      startParagraphIndex: firstSentence.paragraphIndex,
-      endParagraphIndex: lastSentence.paragraphIndex,
-      voiceName: firstVoice.voiceName,
-      spokenText: combinedText,
-      cacheKey: this.buildAiCacheKey(combinedText, firstVoice.voiceName),
-      sentences: picked.map((p) => p.sentence),
-      slices
+      this.getCanonicalBatchPlanOptions()
+    );
+  }
+
+  private getCanonicalAiBatches(): AiSpeechBatch[] {
+    const options = this.getCanonicalBatchPlanOptions();
+    const signature = `${options.bookId ?? ''}|${options.voiceURI}|${options.pitchProfile}|${options.dialogueSeparationEnabled ? '1' : '0'}|${options.dialogueVoiceURI}|${this.sentences.length}`;
+    if (
+      this.canonicalBatchesCache &&
+      this.canonicalBatchesCache.sentencesRef === this.sentences &&
+      this.canonicalBatchesCache.signature === signature
+    ) {
+      return this.canonicalBatchesCache.batches;
+    }
+    const batches = buildCanonicalAiBatchesForSentences(this.sentences, options);
+    this.canonicalBatchesCache = {
+      sentencesRef: this.sentences,
+      signature,
+      batches
     };
+    return batches;
+  }
+
+  /**
+   * Resolves the canonical chapter batch containing sentenceIndex so mid-chapter pause/resume
+   * and scrubbing ALWAYS hit the exact same Cache API keys downloaded from sentence 0.
+   */
+  private getCanonicalAiBatchForSentence(sentenceIndex: number): {
+    batch: AiSpeechBatch;
+    initialSeekFraction: number;
+  } {
+    const batches = this.getCanonicalAiBatches();
+    for (const batch of batches) {
+      if (sentenceIndex >= batch.startIndex && sentenceIndex <= batch.endIndex) {
+        if (sentenceIndex <= batch.startIndex) {
+          return { batch, initialSeekFraction: 0 };
+        }
+        const matchedSlice =
+          batch.slices.find((s) => s.sentence.index === sentenceIndex) ||
+          batch.slices.find((s) => s.sentence.index >= sentenceIndex);
+        const rawFrac = matchedSlice ? matchedSlice.startFrac : 0;
+        const clampedFrac = Math.max(0, Math.min(0.96, rawFrac));
+        return { batch, initialSeekFraction: clampedFrac };
+      }
+    }
+    return {
+      batch: this.buildAiBatchStartingAt(sentenceIndex),
+      initialSeekFraction: 0
+    };
+  }
+
+  private applyInitialAudioSeekFraction(
+    audio: HTMLAudioElement,
+    fraction: number,
+    playbackId: string,
+    epoch: number
+  ): void {
+    if (!Number.isFinite(fraction) || fraction <= 0.005) return;
+    const applySeek = () => {
+      if (
+        epoch !== this.playbackEpoch ||
+        this.isPaused ||
+        playbackId !== this.activePlaybackId ||
+        this.audioMode !== 'speech'
+      ) {
+        return;
+      }
+      if (Number.isFinite(audio.duration) && audio.duration > 0.5) {
+        try {
+          const targetTime = Math.max(0, Math.min(audio.duration - 0.15, fraction * audio.duration));
+          audio.currentTime = targetTime;
+        } catch {
+          // Ignore seek errors on unready media
+        }
+      }
+    };
+
+    if (audio.readyState >= 1 && Number.isFinite(audio.duration) && audio.duration > 0.5) {
+      applySeek();
+      return;
+    }
+
+    const onReady = () => {
+      audio.removeEventListener('loadedmetadata', onReady);
+      audio.removeEventListener('canplay', onReady);
+      applySeek();
+    };
+    audio.addEventListener('loadedmetadata', onReady, { once: true });
+    audio.addEventListener('canplay', onReady, { once: true });
   }
 
   private async fetchAiAudioUrl(
@@ -2181,11 +2402,12 @@ class FenrirTTSEngine {
     const persistentCacheUrl = buildAudioCacheKey({
       voice: voiceName,
       pitch: voiceName === FREE_CLOUD_VOICE_ID ? '' : this.pitchProfile,
-      rate: 1,
       text
     });
+    const textFallbackCacheUrl = buildTextFallbackAudioCacheKey(text);
 
     const fetchPromise = (async () => {
+      // 1. Check exact rate-independent Cache API key first
       try {
         const cachedBlob = await getCachedAudioBlob(persistentCacheUrl);
         if (cachedBlob && cachedBlob.size > 0) {
@@ -2194,65 +2416,102 @@ class FenrirTTSEngine {
           return cachedBlobUrl;
         }
       } catch {
-        // Ignore persistent cache errors and fall back to live network fetch
+        // Ignore persistent cache errors and continue
       }
 
-      if (voiceName === FREE_CLOUD_VOICE_ID) {
-        const res = await apiFetch('/api/tts/free', {
+      // 2. If explicitly offline, immediately try text-only fallback key before attempting network
+      const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+      if (isOffline) {
+        try {
+          const fallbackBlob = await getCachedAudioBlobByFallback(textFallbackCacheUrl);
+          if (fallbackBlob && fallbackBlob.size > 0) {
+            const fallbackBlobUrl = URL.createObjectURL(fallbackBlob);
+            this.setCacheEntry(cacheKey, fallbackBlobUrl);
+            return fallbackBlobUrl;
+          }
+        } catch {
+          // Continue to standard flow
+        }
+      }
+
+      try {
+        if (voiceName === FREE_CLOUD_VOICE_ID) {
+          const res = await apiFetch('/api/tts/free', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text, tl: 'tr' }),
+            signal
+          });
+
+          if (!res.ok) {
+            const errPayload = (await res.json().catch(() => ({}))) as { error?: string };
+            throw new Error(
+              errPayload.error || 'Ücretsiz bulut seslendirme verisi alınamadı.'
+            );
+          }
+
+          const rawBlob = await res.blob();
+          if (!rawBlob || rawBlob.size === 0) {
+            throw new Error('Ücretsiz bulut seslendirme boş ses döndürdü.');
+          }
+
+          const mp3Blob =
+            rawBlob.type && rawBlob.type.includes('audio/')
+              ? rawBlob
+              : new Blob([rawBlob], { type: 'audio/mpeg' });
+          const blobUrl = URL.createObjectURL(mp3Blob);
+          this.setCacheEntry(cacheKey, blobUrl);
+          void putCachedAudioBlob(persistentCacheUrl, mp3Blob, {
+            fallbackUrl: textFallbackCacheUrl
+          }).catch(() => {});
+          return blobUrl;
+        }
+
+        const res = await apiFetch('/api/tts', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text, tl: 'tr' }),
+          body: JSON.stringify({
+            text,
+            voiceName,
+            pitchProfile: this.pitchProfile
+          }),
           signal
         });
 
-        if (!res.ok) {
-          const errPayload = (await res.json().catch(() => ({}))) as { error?: string };
-          throw new Error(
-            errPayload.error || 'Ücretsiz bulut seslendirme verisi alınamadı.'
-          );
+        const payload = (await res.json().catch(() => ({}))) as {
+          audioBase64?: string;
+          mimeType?: string;
+          error?: string;
+        };
+
+        if (!res.ok || !payload.audioBase64) {
+          throw new Error(payload.error || 'Seslendirme verisi alınamadı.');
         }
 
-        const rawBlob = await res.blob();
-        if (!rawBlob || rawBlob.size === 0) {
-          throw new Error('Ücretsiz bulut seslendirme boş ses döndürdü.');
-        }
-
-        const mp3Blob =
-          rawBlob.type && rawBlob.type.includes('audio/')
-            ? rawBlob
-            : new Blob([rawBlob], { type: 'audio/mpeg' });
-        const blobUrl = URL.createObjectURL(mp3Blob);
+        const wavBlob = this.base64ToAudioBlob(payload.audioBase64, payload.mimeType || 'audio/wav');
+        const blobUrl = URL.createObjectURL(wavBlob);
         this.setCacheEntry(cacheKey, blobUrl);
-        void putCachedAudioBlob(persistentCacheUrl, mp3Blob).catch(() => {});
+        void putCachedAudioBlob(persistentCacheUrl, wavBlob, {
+          fallbackUrl: textFallbackCacheUrl
+        }).catch(() => {});
         return blobUrl;
+      } catch (networkErr) {
+        if (signal?.aborted) {
+          throw networkErr;
+        }
+        // 3. On network/fetch error (e.g. "Failed to fetch" in airplane mode), recover via text fallback key
+        try {
+          const fallbackBlob = await getCachedAudioBlobByFallback(textFallbackCacheUrl);
+          if (fallbackBlob && fallbackBlob.size > 0) {
+            const fallbackBlobUrl = URL.createObjectURL(fallbackBlob);
+            this.setCacheEntry(cacheKey, fallbackBlobUrl);
+            return fallbackBlobUrl;
+          }
+        } catch {
+          // Ignore fallback lookup errors
+        }
+        throw networkErr;
       }
-
-      const res = await apiFetch('/api/tts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          text,
-          voiceName,
-          pitchProfile: this.pitchProfile
-        }),
-        signal
-      });
-
-      const payload = (await res.json().catch(() => ({}))) as {
-        audioBase64?: string;
-        mimeType?: string;
-        error?: string;
-      };
-
-      if (!res.ok || !payload.audioBase64) {
-        throw new Error(payload.error || 'Seslendirme verisi alınamadı.');
-      }
-
-      const wavBlob = this.base64ToAudioBlob(payload.audioBase64, payload.mimeType || 'audio/wav');
-      const blobUrl = URL.createObjectURL(wavBlob);
-      this.setCacheEntry(cacheKey, blobUrl);
-      void putCachedAudioBlob(persistentCacheUrl, wavBlob).catch(() => {});
-      return blobUrl;
     })();
 
     this.pendingFetches.set(cacheKey, fetchPromise);
@@ -2392,7 +2651,7 @@ class FenrirTTSEngine {
     while (upcomingBatches.length < PREFETCH_BATCH_DEPTH) {
       const nextIdx = this.findNextNonEmptyIndex(cursor);
       if (nextIdx === -1) break;
-      const batch = this.buildAiBatchStartingAt(nextIdx);
+      const { batch } = this.getCanonicalAiBatchForSentence(nextIdx);
       upcomingBatches.push(batch);
       cursor = batch.endIndex + 1;
     }
@@ -2518,7 +2777,7 @@ class FenrirTTSEngine {
 
     this.currentIndex = nextIdx;
     this.sentenceRetryCount = 0;
-    const nextBatch = this.buildAiBatchStartingAt(nextIdx);
+    const { batch: nextBatch } = this.getCanonicalAiBatchForSentence(nextIdx);
     const playbackId = `pb_${Date.now()}_${++this.playbackCounter}`;
     const epoch = this.playbackEpoch;
     this.activePlaybackId = playbackId;
@@ -2634,7 +2893,8 @@ class FenrirTTSEngine {
     audio: HTMLAudioElement,
     batch: AiSpeechBatch,
     playbackId: string,
-    epoch: number
+    epoch: number,
+    initialSeekFraction = 0
   ): Promise<void> {
     if (epoch !== this.playbackEpoch || this.isPaused || playbackId !== this.activePlaybackId) {
       return;
@@ -2709,6 +2969,10 @@ class FenrirTTSEngine {
         true
       );
 
+      if (initialSeekFraction > 0.005) {
+        this.applyInitialAudioSeekFraction(audio, initialSeekFraction, playbackId, epoch);
+      }
+
       this.prefetchNextAiSegments(batch.endIndex);
       this.enforceNavigatorPlayingState();
       this.applyAudioRate(audio, this.rate);
@@ -2763,7 +3027,7 @@ class FenrirTTSEngine {
       return;
     }
 
-    const batch = this.buildAiBatchStartingAt(sentence.index);
+    const { batch, initialSeekFraction } = this.getCanonicalAiBatchForSentence(sentence.index);
 
     this.emitState('playing');
     this.enforceNavigatorPlayingState();
@@ -2799,6 +3063,10 @@ class FenrirTTSEngine {
         },
         true
       );
+
+      if (initialSeekFraction > 0.005) {
+        this.applyInitialAudioSeekFraction(audio, initialSeekFraction, playbackId, epoch);
+      }
 
       this.prefetchNextAiSegments(batch.endIndex);
       this.enforceNavigatorPlayingState();
@@ -2837,7 +3105,7 @@ class FenrirTTSEngine {
 
     // Defer 15s dither keep-alive bridge by 300ms inside awaitAndPlayAiBatch so fast hits transition directly
     this.prefetchNextAiSegments(batch.endIndex);
-    await this.awaitAndPlayAiBatch(audio, batch, playbackId, epoch);
+    await this.awaitAndPlayAiBatch(audio, batch, playbackId, epoch, initialSeekFraction);
   }
 
   private speakWithBrowser(
@@ -3023,6 +3291,8 @@ class FenrirTTSEngine {
     restoreSentenceIndex?: number | null,
     fallbackParagraphIndex = 0
   ): SpeechSentence[] {
+    this.pausedResumeSnapshot = null;
+    this.canonicalBatchesCache = null;
     this.clearPrefetchPipeline();
     const built = splitParagraphsIntoSentences(paragraphs, this.getEffectiveBaseWpm());
     this.sentences = built;
@@ -3054,6 +3324,8 @@ class FenrirTTSEngine {
   }
 
   restoreSentences(sentences: SpeechSentence[], currentSentenceIndex = 0): void {
+    this.pausedResumeSnapshot = null;
+    this.canonicalBatchesCache = null;
     this.sentences = sentences.slice();
     this.rebuildTimingPrefixSums();
     if (this.sentences.length === 0) {
@@ -3138,13 +3410,117 @@ class FenrirTTSEngine {
     };
   }
 
+  private tryInstantResumeFromPausedSnapshot(targetSentenceIndex: number): boolean {
+    const snap = this.pausedResumeSnapshot;
+    if (!snap) return false;
+    if (!isPersistentAudioVoiceId(this.voiceURI)) {
+      this.pausedResumeSnapshot = null;
+      return false;
+    }
+    const audio = this.persistentAudio;
+    if (!audio || audio.src !== snap.url || audio.readyState < 1) {
+      this.pausedResumeSnapshot = null;
+      return false;
+    }
+    if (
+      targetSentenceIndex < snap.batchStartIndex ||
+      targetSentenceIndex > snap.batchEndIndex
+    ) {
+      this.pausedResumeSnapshot = null;
+      return false;
+    }
+
+    // Consume snapshot and resume the already-loaded audio element with zero network or blob reload
+    this.pausedResumeSnapshot = null;
+    const playbackId = `pb_${Date.now()}_${++this.playbackCounter}`;
+    const epoch = this.playbackEpoch;
+    this.activePlaybackId = playbackId;
+
+    this.audioMode = 'speech';
+    this.currentSpeechUrl = snap.url;
+    this.currentSpeechCacheKey = snap.cacheKey;
+    this.activeAudioPlaybackId = playbackId;
+    this.activeAudioEpoch = epoch;
+    this.activeAudioSentence =
+      this.sentences[snap.batchStartIndex] ?? this.sentences[targetSentenceIndex] ?? null;
+    this.activeAudioBatchEndIndex = snap.batchEndIndex;
+    this.activeAudioBatchStartParagraphIndex = snap.batchStartParagraphIndex;
+    this.activeAudioBatchEndParagraphIndex = snap.batchEndParagraphIndex;
+    this.activeAudioBatchSlices = snap.batchSlices;
+    this.expectedAudioPause = false;
+
+    try {
+      audio.loop = false;
+      audio.volume = this.computeEffectiveAudioVolume(snap.voiceName);
+      this.applyAudioRate(audio, this.rate);
+      if (targetSentenceIndex === snap.sentenceIndex) {
+        if (
+          Number.isFinite(snap.time) &&
+          snap.time >= 0 &&
+          Math.abs((audio.currentTime || 0) - snap.time) > 0.35
+        ) {
+          const maxTime =
+            Number.isFinite(audio.duration) && audio.duration > 0.2
+              ? audio.duration - 0.1
+              : snap.time;
+          audio.currentTime = Math.min(maxTime, snap.time);
+        }
+      } else if (Number.isFinite(audio.duration) && audio.duration > 0.5) {
+        const targetSlice =
+          snap.batchSlices.find((s) => s.sentence.index === targetSentenceIndex) ||
+          snap.batchSlices.find((s) => s.sentence.index >= targetSentenceIndex);
+        if (targetSlice) {
+          audio.currentTime = Math.max(
+            0,
+            Math.min(audio.duration - 0.15, targetSlice.startFrac * audio.duration)
+          );
+        }
+      }
+    } catch {
+      // Ignore property restore issues
+    }
+
+    const activeSentence = this.sentences[targetSentenceIndex] ?? this.activeAudioSentence;
+    this.emitState('playing');
+    this.enforceNavigatorPlayingState();
+    if (activeSentence) {
+      this.emitSentenceProgress(activeSentence, true);
+    }
+    this.prefetchNextAiSegments(snap.batchEndIndex);
+
+    void this.playAudioWithRetry(audio, playbackId, epoch)
+      .then(() => {
+        if (
+          epoch === this.playbackEpoch &&
+          !this.isPaused &&
+          playbackId === this.activePlaybackId &&
+          this.status === 'playing'
+        ) {
+          if (this.audioMode === 'speech') {
+            this.applyAudioRate(audio, this.rate);
+          }
+          this.enforceNavigatorPlayingState();
+        }
+      })
+      .catch((err: unknown) => {
+        if (epoch !== this.playbackEpoch || this.isPaused || playbackId !== this.activePlaybackId) {
+          return;
+        }
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        // Fallback seamlessly to canonical batch load (which hits Cache API offline)
+        const hadActiveSynth = this.cancelSpeechInternal(true);
+        this.speakCurrent(hadActiveSynth);
+      });
+
+    return true;
+  }
+
   playFromSentence(sentenceIndex?: number): void {
     this.finishPreview();
     this.isPaused = false;
     this.playbackEpoch++;
     this.lastPlayHandledAt = Date.now();
     this.clearWakeCheckCallbacks();
-    this.primePlayback();
     if (typeof sentenceIndex === 'number' && !Number.isNaN(sentenceIndex)) {
       this.currentIndex = Math.max(
         0,
@@ -3155,6 +3531,13 @@ class FenrirTTSEngine {
       touchBookActivity(this.activeBookId);
     }
     void this.snapshotAudioOutputs();
+
+    if (this.tryInstantResumeFromPausedSnapshot(this.currentIndex)) {
+      return;
+    }
+
+    this.pausedResumeSnapshot = null;
+    this.primePlayback();
     const hadActiveSynth = this.cancelSpeechInternal(true);
     this.speakCurrent(hadActiveSynth);
   }
@@ -3171,8 +3554,9 @@ class FenrirTTSEngine {
     this.playbackEpoch++;
     this.lastPlayHandledAt = Date.now();
     this.clearWakeCheckCallbacks();
-    this.primePlayback();
     if (paragraphs !== undefined) {
+      this.pausedResumeSnapshot = null;
+      this.canonicalBatchesCache = null;
       this.setChapterParagraphs(paragraphs, null, startParagraphIndex ?? 0);
     } else if (typeof startParagraphIndex === 'number' && !Number.isNaN(startParagraphIndex)) {
       this.currentIndex = this.getSentenceIndexForParagraph(startParagraphIndex);
@@ -3181,6 +3565,13 @@ class FenrirTTSEngine {
       touchBookActivity(this.activeBookId);
     }
     void this.snapshotAudioOutputs();
+
+    if (paragraphs === undefined && this.tryInstantResumeFromPausedSnapshot(this.currentIndex)) {
+      return;
+    }
+
+    this.pausedResumeSnapshot = null;
+    this.primePlayback();
     const hadActiveSynth = this.cancelSpeechInternal(true);
     this.speakCurrent(hadActiveSynth);
   }
@@ -3303,6 +3694,36 @@ class FenrirTTSEngine {
     }
     this.lastPauseHandledAt = now;
 
+    // Preserve active speech audio blob & exact timestamp so Play resumes instantly offline
+    let preservePausedBlob = false;
+    if (
+      !this.isPreview &&
+      this.audioMode === 'speech' &&
+      this.persistentAudio &&
+      this.currentSpeechUrl &&
+      this.currentSpeechCacheKey &&
+      this.activeAudioSentence &&
+      this.activeAudioBatchSlices.length > 0 &&
+      isPersistentAudioVoiceId(this.voiceURI)
+    ) {
+      const currentVoice = this.resolveEffectiveAiVoice(Boolean(this.activeAudioSentence.isDialogue));
+      this.pausedResumeSnapshot = {
+        url: this.currentSpeechUrl,
+        cacheKey: this.currentSpeechCacheKey,
+        time: Number.isFinite(this.persistentAudio.currentTime)
+          ? this.persistentAudio.currentTime
+          : 0,
+        batchStartIndex: this.activeAudioSentence.index,
+        batchEndIndex: this.activeAudioBatchEndIndex,
+        batchStartParagraphIndex: this.activeAudioBatchStartParagraphIndex,
+        batchEndParagraphIndex: this.activeAudioBatchEndParagraphIndex,
+        batchSlices: this.activeAudioBatchSlices.slice(),
+        voiceName: currentVoice.voiceName,
+        sentenceIndex: this.currentIndex
+      };
+      preservePausedBlob = true;
+    }
+
     // Synchronously invalidate all in-flight fetches, retries, and wake checks
     this.isPaused = true;
     this.playbackEpoch++;
@@ -3313,7 +3734,7 @@ class FenrirTTSEngine {
       return;
     }
 
-    this.cancelSpeechInternal(false, true);
+    this.cancelSpeechInternal(false, true, preservePausedBlob);
     FenrirMediaSession.endChapterTransition(false);
 
     if (this.status === 'paused') {
@@ -3325,12 +3746,13 @@ class FenrirTTSEngine {
   }
 
   stop(): void {
+    this.pausedResumeSnapshot = null;
     this.isPaused = true;
     this.playbackEpoch++;
     this.lastPauseHandledAt = Date.now();
     this.clearWakeCheckCallbacks();
     this.finishPreview();
-    this.cancelSpeechInternal(false, true);
+    this.cancelSpeechInternal(false, true, false);
     FenrirMediaSession.endChapterTransition(false);
     if (this.status === 'stopped') {
       FenrirMediaSession.setPlaybackState('none');
@@ -3523,6 +3945,8 @@ class FenrirTTSEngine {
 
   setVoice(voiceURI: string): string {
     this.voiceURI = voiceURI || '';
+    this.pausedResumeSnapshot = null;
+    this.canonicalBatchesCache = null;
     try {
       if (this.voiceURI) localStorage.setItem(VOICE_STORAGE_KEY, this.voiceURI);
       else localStorage.removeItem(VOICE_STORAGE_KEY);
@@ -3543,6 +3967,8 @@ class FenrirTTSEngine {
       return this.pitchProfile;
     }
     this.pitchProfile = profileId;
+    this.pausedResumeSnapshot = null;
+    this.canonicalBatchesCache = null;
     try {
       localStorage.setItem(PITCH_STORAGE_KEY, profileId);
     } catch {
@@ -3559,6 +3985,8 @@ class FenrirTTSEngine {
 
   setDialogueSeparationEnabled(enabled: boolean): boolean {
     this.dialogueSeparationEnabled = Boolean(enabled);
+    this.pausedResumeSnapshot = null;
+    this.canonicalBatchesCache = null;
     try {
       localStorage.setItem(DIALOGUE_SEP_KEY, this.dialogueSeparationEnabled ? 'true' : 'false');
     } catch {
@@ -3575,6 +4003,8 @@ class FenrirTTSEngine {
 
   setDialogueVoiceURI(voiceURI: string): string {
     this.dialogueVoiceURI = voiceURI || 'auto';
+    this.pausedResumeSnapshot = null;
+    this.canonicalBatchesCache = null;
     try {
       localStorage.setItem(DIALOGUE_VOICE_KEY, this.dialogueVoiceURI);
     } catch {
