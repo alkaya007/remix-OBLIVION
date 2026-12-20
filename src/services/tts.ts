@@ -6,6 +6,7 @@ import {
   touchBookActivity
 } from './db';
 import { FenrirMediaSession } from './mediaSession';
+import { buildAudioCacheKey, getCachedAudioBlob, putCachedAudioBlob } from './offlineAudioCache';
 import { applyPronunciationRules, hasSpeakableSpeechText, sanitizeSpeechText } from './pronunciation';
 
 const RATE_STORAGE_KEY = 'fenrir_tts_rate';
@@ -1965,14 +1966,17 @@ class FenrirTTSEngine {
     return -1;
   }
 
-  private base64ToWavUrl(base64: string, mimeType: string): string {
+  private base64ToAudioBlob(base64: string, mimeType: string): Blob {
     const binaryString = atob(base64);
     const bytes = new Uint8Array(binaryString.length);
     for (let i = 0; i < binaryString.length; i++) {
       bytes[i] = binaryString.charCodeAt(i);
     }
-    const blob = new Blob([bytes], { type: mimeType || 'audio/wav' });
-    return URL.createObjectURL(blob);
+    return new Blob([bytes], { type: mimeType || 'audio/wav' });
+  }
+
+  private base64ToWavUrl(base64: string, mimeType: string): string {
+    return URL.createObjectURL(this.base64ToAudioBlob(base64, mimeType));
   }
 
   private setCacheEntry(key: string, blobUrl: string): void {
@@ -2174,7 +2178,25 @@ class FenrirTTSEngine {
       }
     }
 
+    const persistentCacheUrl = buildAudioCacheKey({
+      voice: voiceName,
+      pitch: voiceName === FREE_CLOUD_VOICE_ID ? '' : this.pitchProfile,
+      rate: 1,
+      text
+    });
+
     const fetchPromise = (async () => {
+      try {
+        const cachedBlob = await getCachedAudioBlob(persistentCacheUrl);
+        if (cachedBlob && cachedBlob.size > 0) {
+          const cachedBlobUrl = URL.createObjectURL(cachedBlob);
+          this.setCacheEntry(cacheKey, cachedBlobUrl);
+          return cachedBlobUrl;
+        }
+      } catch {
+        // Ignore persistent cache errors and fall back to live network fetch
+      }
+
       if (voiceName === FREE_CLOUD_VOICE_ID) {
         const res = await apiFetch('/api/tts/free', {
           method: 'POST',
@@ -2201,6 +2223,7 @@ class FenrirTTSEngine {
             : new Blob([rawBlob], { type: 'audio/mpeg' });
         const blobUrl = URL.createObjectURL(mp3Blob);
         this.setCacheEntry(cacheKey, blobUrl);
+        void putCachedAudioBlob(persistentCacheUrl, mp3Blob).catch(() => {});
         return blobUrl;
       }
 
@@ -2225,8 +2248,10 @@ class FenrirTTSEngine {
         throw new Error(payload.error || 'Seslendirme verisi alınamadı.');
       }
 
-      const blobUrl = this.base64ToWavUrl(payload.audioBase64, payload.mimeType || 'audio/wav');
+      const wavBlob = this.base64ToAudioBlob(payload.audioBase64, payload.mimeType || 'audio/wav');
+      const blobUrl = URL.createObjectURL(wavBlob);
       this.setCacheEntry(cacheKey, blobUrl);
+      void putCachedAudioBlob(persistentCacheUrl, wavBlob).catch(() => {});
       return blobUrl;
     })();
 

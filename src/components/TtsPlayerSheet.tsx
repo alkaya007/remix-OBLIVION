@@ -6,6 +6,8 @@ import {
   BookOpen,
   ChevronDown,
   ChevronUp,
+  CloudDownload,
+  HardDrive,
   Headphones,
   Moon,
   MoreHorizontal,
@@ -19,9 +21,23 @@ import {
   Sliders,
   Smartphone,
   Square,
+  Trash2,
   Volume2,
   X
 } from 'lucide-react';
+import { getGlobalTtsSnapshot } from '../services/globalTts';
+import {
+  clearOfflineAudioCache,
+  getOfflineAudioStats,
+  getOfflineDownloadSnapshot,
+  isCloudVoiceForOfflineCache,
+  startOfflineChaptersDownload,
+  stopOfflineChaptersDownload,
+  subscribeOfflineAudioCache,
+  subscribeOfflineDownload,
+  type OfflineAudioStats,
+  type OfflineDownloadProgress
+} from '../services/offlineAudioCache';
 import {
   getShakeSettings,
   requestDeviceMotionPermissionIfNeeded,
@@ -239,6 +255,114 @@ export function TtsPlayerSheet({
     const updated = saveShakeSettings({ sensitivity });
     setShakeSettings(updated);
   };
+
+  const [offlineChapterCount, setOfflineChapterCount] = useState<5 | 10 | 25>(10);
+  const [offlineStats, setOfflineStats] = useState<OfflineAudioStats>(() =>
+    getOfflineAudioStats(getGlobalTtsSnapshot().session?.bookId)
+  );
+  const [offlineDownload, setOfflineDownload] = useState<OfflineDownloadProgress>(() =>
+    getOfflineDownloadSnapshot()
+  );
+  const [clearingAudioCache, setClearingAudioCache] = useState(false);
+  const [offlineNotice, setOfflineNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!optionsOpen) return;
+    const syncStats = () => {
+      const activeBookId = getGlobalTtsSnapshot().session?.bookId ?? null;
+      setOfflineStats(getOfflineAudioStats(activeBookId));
+    };
+    syncStats();
+    setOfflineDownload(getOfflineDownloadSnapshot());
+    const unsubCache = subscribeOfflineAudioCache(syncStats);
+    const unsubDl = subscribeOfflineDownload(() => {
+      setOfflineDownload(getOfflineDownloadSnapshot());
+      syncStats();
+    });
+    return () => {
+      unsubCache();
+      unsubDl();
+    };
+  }, [optionsOpen]);
+
+  const isCloudVoiceSelected = isCloudVoiceForOfflineCache(ttsVoiceURI);
+
+  const handleStartOfflineDownload = () => {
+    setOfflineNotice(null);
+    const snap = getGlobalTtsSnapshot();
+    const session = snap.session;
+    if (!session || !session.chaptersList || session.chaptersList.length === 0) {
+      setOfflineNotice('Önce bir kitabın bölümünü sesli oynatıcıda açın.');
+      return;
+    }
+    if (!isCloudVoiceForOfflineCache(ttsVoiceURI)) {
+      setOfflineNotice('Çevrimdışı ses hazırlamak için Bulut veya Yapay Zeka sesi seçmelisiniz.');
+      return;
+    }
+    startOfflineChaptersDownload({
+      bookId: session.bookId,
+      chapters: session.chaptersList,
+      startChapterIndex: Math.max(0, session.chapterIndex),
+      maxCount: offlineChapterCount,
+      voiceSettings: {
+        voiceURI: ttsVoiceURI,
+        pitchProfile: ttsPitch,
+        dialogueSeparation,
+        dialogueVoiceURI
+      }
+    });
+  };
+
+  const handleStopOfflineDownload = () => {
+    stopOfflineChaptersDownload();
+  };
+
+  const handleClearOfflineAudioCache = async () => {
+    if (clearingAudioCache) return;
+    setClearingAudioCache(true);
+    setOfflineNotice(null);
+    try {
+      if (offlineDownload.running) {
+        stopOfflineChaptersDownload();
+      }
+      await clearOfflineAudioCache();
+      const activeBookId = getGlobalTtsSnapshot().session?.bookId ?? null;
+      setOfflineStats(getOfflineAudioStats(activeBookId));
+      setOfflineNotice('Ses önbelleği temizlendi.');
+    } finally {
+      setClearingAudioCache(false);
+    }
+  };
+
+  const offlineUsedMb = offlineStats.totalBytes / (1024 * 1024);
+  const offlineMaxMb = Math.round(offlineStats.maxBytes / (1024 * 1024));
+  const offlineUsedMbLabel =
+    offlineUsedMb < 0.05
+      ? '0 MB'
+      : offlineUsedMb < 10
+        ? `${offlineUsedMb.toFixed(1)} MB`
+        : `${Math.round(offlineUsedMb)} MB`;
+  const offlineUsagePct = Math.min(
+    100,
+    Math.max(0, (offlineStats.totalBytes / Math.max(1, offlineStats.maxBytes)) * 100)
+  );
+  const offlineDownloadPct =
+    offlineDownload.totalChapters > 0
+      ? Math.min(
+          100,
+          Math.max(
+            2,
+            Math.round(
+              ((offlineDownload.completedChapters +
+                (offlineDownload.totalChunksInChapter > 0
+                  ? offlineDownload.currentChunk / offlineDownload.totalChunksInChapter
+                  : 0)) /
+                offlineDownload.totalChapters) *
+                100
+            )
+          )
+        )
+      : 0;
 
   const safeTotal = Math.max(1, totalSentences);
   const activeIdx =
@@ -1334,6 +1458,153 @@ export function TtsPlayerSheet({
                 </button>
               )}
             </div>
+
+            {/* Offline Audio Cache & Up-to-25 Chapter Pre-download (4-Theme Compliant) */}
+            {offlineStats.supported && (
+              <div className="space-y-2">
+                <div className="text-xs font-semibold text-[#94A3B8] cream:text-[#5B5046] neon-green:text-[#8AA696] flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5">
+                    <CloudDownload className="w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676]" />
+                    Çevrimdışı Ses Önbelleği
+                  </span>
+                  <span className="text-[11px] font-medium text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696]">
+                    Maks. {offlineMaxMb} MB
+                  </span>
+                </div>
+
+                <div className="p-3 rounded-xl border bg-[#09080E] border-[#2A2442] cream:bg-[#F3EDE2] cream:border-[#E2D8C8] neon-green:bg-[#0A110E] neon-green:border-[#00E676]/25 space-y-2.5">
+                  <div className="text-[11px] leading-snug text-[#94A3B8] cream:text-[#5B5046] neon-green:text-[#8AA696]">
+                    Dinlediğiniz bulut sesleri otomatik önbelleğe alınır. Mevcut bölümden itibaren
+                    seçtiğiniz kadar bölümü önceden hazırlayıp internetsiz dinleyebilirsiniz.
+                  </div>
+
+                  {/* Storage Status Row */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="inline-flex items-center gap-1.5 font-medium text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] min-w-0 truncate">
+                        <HardDrive className="w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0" />
+                        <span className="truncate">
+                          Hazır: {offlineStats.readyChapters} bölüm · ~{offlineUsedMbLabel} /{' '}
+                          {offlineMaxMb} MB
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        disabled={
+                          clearingAudioCache ||
+                          (offlineStats.totalBytes === 0 && offlineStats.readyChapters === 0)
+                        }
+                        onClick={() => void handleClearOfflineAudioCache()}
+                        className="shrink-0 px-2.5 py-1 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1 transition-colors disabled:opacity-40 disabled:cursor-not-allowed bg-[#12101E] hover:bg-[#1E1A30] border-[#2A2442] text-[#FDA4AF] cream:bg-[#FFFFFF] cream:hover:bg-[#FEE2E2] cream:border-[#E2D8C8] cream:text-[#B91C1C] neon-green:bg-[#0E1713] neon-green:hover:bg-[#1B2B23] neon-green:border-[#00E676]/25 neon-green:text-[#FCA5A5]"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        Önbelleği Temizle
+                      </button>
+                    </div>
+
+                    <div className="w-full h-1.5 rounded-full overflow-hidden bg-[#1E1A33] cream:bg-[#E2D8C8] neon-green:bg-[#162820]">
+                      <div
+                        className="h-full rounded-full transition-all duration-300 bg-[#8B5CF6] cream:bg-[#7C3AED] neon-green:bg-[#00E676]"
+                        style={{ width: `${offlineUsagePct}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Chapter Count Selector (5 / 10 / 25) */}
+                  <div className="space-y-1.5 pt-1 border-t border-[#2A2442]/60 cream:border-[#E2D8C8] neon-green:border-[#00E676]/20">
+                    <div className="text-[11px] font-medium text-[#94A3B8] cream:text-[#5B5046] neon-green:text-[#8AA696]">
+                      Önceden Hazırlanacak Bölüm Sayısı
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {([5, 10, 25] as const).map((count) => {
+                        const active = offlineChapterCount === count;
+                        return (
+                          <button
+                            key={count}
+                            type="button"
+                            disabled={offlineDownload.running}
+                            onClick={() => setOfflineChapterCount(count)}
+                            className={`min-h-[34px] px-2 py-1 rounded-xl border text-[11px] font-semibold transition-colors disabled:opacity-55 ${
+                              active
+                                ? 'bg-[#8B5CF6] border-[#8B5CF6] text-white cream:bg-[#7C3AED] cream:border-[#7C3AED] cream:text-white neon-green:bg-[#00E676] neon-green:border-[#00E676] neon-green:text-[#04130B]'
+                                : 'bg-[#12101E] border-[#2A2442] text-[#CBD5E1] hover:border-[#8B5CF6]/55 cream:bg-[#FFFFFF] cream:border-[#E2D8C8] cream:text-[#3A3028] cream:hover:border-[#7C3AED]/55 neon-green:bg-[#0E1713] neon-green:border-[#00E676]/20 neon-green:text-[#A7F3D0]/85 neon-green:hover:border-[#00E676]/55'
+                            }`}
+                          >
+                            {count} Bölüm
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Live Download Progress OR Start CTA */}
+                  {offlineDownload.running ? (
+                    <div className="p-2.5 rounded-xl border bg-[#12101E] border-[#8B5CF6]/40 cream:bg-[#FFFFFF] cream:border-[#7C3AED]/35 neon-green:bg-[#0E1713] neon-green:border-[#00E676]/35 space-y-2">
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] truncate">
+                          {offlineDownload.statusMessage ||
+                            `Bölüm ${offlineDownload.currentChapterNumber}/${offlineDownload.totalChapters}`}
+                        </span>
+                        <span className="font-mono text-[11px] font-semibold text-[#C4B5FD] cream:text-[#6D28D9] neon-green:text-[#00E676] shrink-0">
+                          %{offlineDownloadPct}
+                        </span>
+                      </div>
+
+                      {offlineDownload.currentChapterTitle && (
+                        <div className="text-[10px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] truncate">
+                          {offlineDownload.currentChapterTitle}
+                        </div>
+                      )}
+
+                      <div className="w-full h-1.5 rounded-full overflow-hidden bg-[#231E3A] cream:bg-[#EAE0D0] neon-green:bg-[#162820]">
+                        <div
+                          className="h-full rounded-full transition-all duration-300 bg-[#A855F7] cream:bg-[#7C3AED] neon-green:bg-[#00E676]"
+                          style={{ width: `${offlineDownloadPct}%` }}
+                        />
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={handleStopOfflineDownload}
+                        className="w-full min-h-[36px] px-3 py-1.5 rounded-lg border text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors bg-[#3B1726] hover:bg-[#4C1D32] border-[#FB7185]/45 text-[#FFE4E6] cream:bg-[#FEE2E2] cream:hover:bg-[#FECACA] cream:border-[#DC2626]/40 cream:text-[#991B1B] neon-green:bg-[#231418] neon-green:hover:bg-[#311A20] neon-green:border-[#FB7185]/45 neon-green:text-[#FECDD3]"
+                      >
+                        <Square className="w-3 h-3 fill-current" />
+                        Durdur
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={!isCloudVoiceSelected}
+                      onClick={handleStartOfflineDownload}
+                      className="w-full min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-45 disabled:cursor-not-allowed bg-[#8B5CF6] hover:bg-[#7C3AED] text-white cream:bg-[#7C3AED] cream:hover:bg-[#6D28D9] cream:text-white neon-green:bg-[#00E676] neon-green:hover:bg-[#00C853] neon-green:text-[#04130B]"
+                    >
+                      <CloudDownload className="w-3.5 h-3.5" />
+                      Çevrimdışı Ses Hazırla ({offlineChapterCount} Bölüm)
+                    </button>
+                  )}
+
+                  {!isCloudVoiceSelected && !offlineDownload.running && (
+                    <div className="text-[11px] leading-snug text-[#FCD34D] cream:text-[#92400E] neon-green:text-[#FDE68A]">
+                      Not: Çevrimdışı ses önbelleği yalnızca Bulut veya Yapay Zeka sesi seçiliyken
+                      kullanılabilir.
+                    </div>
+                  )}
+
+                  {(offlineNotice || offlineDownload.error || (!offlineDownload.running && offlineDownload.statusMessage)) && (
+                    <div
+                      className={`text-[11px] leading-snug px-2.5 py-1.5 rounded-lg border ${
+                        offlineDownload.error
+                          ? 'bg-[#3B1726]/70 border-[#FB7185]/35 text-[#FFE4E6] cream:bg-[#FEE2E2] cream:border-[#DC2626]/30 cream:text-[#991B1B] neon-green:bg-[#231418] neon-green:border-[#FB7185]/35 neon-green:text-[#FECDD3]'
+                          : 'bg-[#12101E] border-[#2A2442] text-[#CBD5E1] cream:bg-[#FFFFFF] cream:border-[#E2D8C8] cream:text-[#3A3028] neon-green:bg-[#0E1713] neon-green:border-[#00E676]/25 neon-green:text-[#C8F5DC]'
+                      }`}
+                    >
+                      {offlineDownload.error || offlineNotice || offlineDownload.statusMessage}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
 
             {/* Pronunciation Rules */}
             <button
