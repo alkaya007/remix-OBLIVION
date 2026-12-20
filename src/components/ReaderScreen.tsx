@@ -14,6 +14,7 @@ import {
   Loader2,
   Moon,
   RefreshCw,
+  Rows2,
   Search,
   SlidersHorizontal,
   Sparkles,
@@ -110,6 +111,54 @@ interface ReaderScreenProps {
 }
 
 const FONT_FAMILY_KEY = 'fenrir_reader_font_family';
+const PARALLEL_TRANSLATE_VIEW_KEY = 'oblivion_parallel_translate_view';
+
+const PARALLEL_BLOCK_BASE_CLASS =
+  'mt-2 mb-[1.35rem] pl-3 border-l-2 opacity-70 leading-[1.65] font-normal select-text break-words';
+
+const PARALLEL_BLOCK_THEME_CLASSES: Record<AppTheme, string> = {
+  oblivion: 'text-[#94A3B8] border-[#8B5CF6]/55',
+  oled: 'text-[#94A3B8] border-[#A855F7]/50',
+  cream: 'text-[#6B6056] border-[#7C3AED]/45',
+  'neon-green': 'text-[#8AA696] border-[#00E676]/50'
+};
+
+function normalizeComparableText(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+function extractParagraphTextsFromHtml(rawHtml: string): string[] {
+  if (!rawHtml || !rawHtml.trim() || typeof document === 'undefined') return [];
+
+  const sanitized = sanitizeChapterHtml(rawHtml, {
+    allowInternalImageRefs: false,
+    allowLocalBlobUrls: false
+  });
+  const template = document.createElement('template');
+  template.innerHTML = sanitized;
+
+  const candidates = Array.from(
+    template.content.querySelectorAll<HTMLElement>('p, h1, h2, h3, h4, li, blockquote')
+  ).filter((node) => {
+    if (node.parentElement?.closest('blockquote, li') && node.tagName === 'P') {
+      return false;
+    }
+    return (node.textContent || '').trim().length > 0;
+  });
+
+  if (candidates.length > 0) {
+    return candidates
+      .map((node) => normalizeComparableText(node.textContent || ''))
+      .filter((t) => t.length > 0);
+  }
+
+  const plainText = (template.content.textContent || '').trim();
+  if (!plainText) return [];
+  return plainText
+    .split(/\r?\n+/)
+    .map((line) => normalizeComparableText(line))
+    .filter((line) => line.length > 0);
+}
 
 function formatEstimatedTime(minutesExact: number, remainingWords: number): string {
   if (remainingWords <= 0) return 'Bölüm sonu';
@@ -206,6 +255,10 @@ export function ReaderScreen({
   const [chapterTitle, setChapterTitle] = useState('');
   const [chapterHtml, setChapterHtml] = useState('');
   const [chapterHasOriginal, setChapterHasOriginal] = useState(false);
+  const [currentChapterMetaIndex, setCurrentChapterMetaIndex] = useState<number | null>(null);
+  const [chapterLoadNonce, setChapterLoadNonce] = useState(0);
+  const [chapterOriginalContent, setChapterOriginalContent] = useState<string | null>(null);
+  const [chapterOriginalLoading, setChapterOriginalLoading] = useState(false);
   const [chapterIsPermanentlyTranslated, setChapterIsPermanentlyTranslated] = useState(false);
   const [retranslatingChapter, setRetranslatingChapter] = useState(false);
   const [retranslateStatusText, setRetranslateStatusText] = useState<string | null>(null);
@@ -217,6 +270,13 @@ export function ReaderScreen({
   const [instantTranslateEnabled, setInstantTranslateEnabledState] = useState<boolean>(() =>
     isInstantTranslateEnabled()
   );
+  const [parallelViewEnabled, setParallelViewEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(PARALLEL_TRANSLATE_VIEW_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [viewOriginalWhileInstantOn, setViewOriginalWhileInstantOn] = useState(false);
   const [instantStatus, setInstantStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>(
     'idle'
@@ -632,9 +692,21 @@ export function ReaderScreen({
     const container = contentRef.current;
     if (!container) return;
 
+    // Ensure any visual-only parallel original blocks are excluded before extracting pure TTS/highlight paragraphs
+    container.querySelectorAll('[data-oblivion-parallel-original="true"]').forEach((node) => {
+      node.remove();
+    });
+    container.querySelectorAll<HTMLElement>('[data-parallel-tightened="true"]').forEach((node) => {
+      node.style.removeProperty('margin-bottom');
+      delete node.dataset.parallelTightened;
+    });
+
     const candidates = Array.from(
       container.querySelectorAll<HTMLElement>('p, h1, h2, h3, h4, li, blockquote')
     ).filter((node) => {
+      if (node.hasAttribute('data-oblivion-parallel-original')) {
+        return false;
+      }
       if (node.parentElement?.closest('blockquote, li') && node.tagName === 'P') {
         return false;
       }
@@ -817,6 +889,10 @@ export function ReaderScreen({
       }
 
       setCurrentChapterIndex(chapterIndex);
+      setCurrentChapterMetaIndex(chapterMeta.index);
+      setChapterLoadNonce((n) => n + 1);
+      setChapterOriginalContent(null);
+      setChapterOriginalLoading(false);
       setChapterTitle(chapterData.title);
       setChapterHasOriginal(Boolean(chapterData.hasOriginalContent));
       setChapterIsPermanentlyTranslated(isPermTranslated);
@@ -841,6 +917,90 @@ export function ReaderScreen({
 
   const renderedChapterHtml =
     showInstantTranslation && instantHtml ? instantHtml : chapterHtml;
+
+  const renderedChapterHtmlObj = useMemo(
+    () => ({ __html: renderedChapterHtml }),
+    [renderedChapterHtml]
+  );
+
+  const shouldComputeParallel = parallelViewEnabled || translateMenuOpen;
+  const needsSavedOriginal =
+    shouldComputeParallel &&
+    chapterHasOriginal &&
+    currentChapterMetaIndex !== null &&
+    (chapterIsPermanentlyTranslated || forcedOriginalInstantActive);
+
+  // Lazily fetch saved original chapter text (read-only) when parallel view is enabled or translation menu is opened
+  useEffect(() => {
+    if (!needsSavedOriginal || currentChapterMetaIndex === null) {
+      setChapterOriginalLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setChapterOriginalLoading(true);
+
+    void FenrirDB.getChapterOriginal(book.id, currentChapterMetaIndex)
+      .then((record) => {
+        if (cancelled || unmountedRef.current) return;
+        const raw = typeof record?.originalContent === 'string' ? record.originalContent : '';
+        setChapterOriginalContent(raw.trim() ? raw : null);
+      })
+      .catch(() => {
+        if (cancelled || unmountedRef.current) return;
+        setChapterOriginalContent(null);
+      })
+      .finally(() => {
+        if (cancelled || unmountedRef.current) return;
+        setChapterOriginalLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [book.id, chapterLoadNonce, currentChapterMetaIndex, needsSavedOriginal]);
+
+  const parallelOriginalHtml = useMemo<string | null>(() => {
+    if (!shouldComputeParallel || !renderedChapterHtml) return null;
+    if (showInstantTranslation) {
+      if (forcedOriginalInstantActive) {
+        return chapterOriginalContent;
+      }
+      return chapterHtml || null;
+    }
+    if (chapterIsPermanentlyTranslated && chapterHasOriginal) {
+      return chapterOriginalContent;
+    }
+    return null;
+  }, [
+    chapterHasOriginal,
+    chapterHtml,
+    chapterIsPermanentlyTranslated,
+    chapterOriginalContent,
+    forcedOriginalInstantActive,
+    renderedChapterHtml,
+    shouldComputeParallel,
+    showInstantTranslation
+  ]);
+
+  const originalParagraphsForParallel = useMemo<string[]>(() => {
+    if (!parallelOriginalHtml) return [];
+    return extractParagraphTextsFromHtml(parallelOriginalHtml);
+  }, [parallelOriginalHtml]);
+
+  const hasParallelTranslationPair = useMemo<boolean>(() => {
+    if (!originalParagraphsForParallel.length || !renderedChapterHtml) return false;
+    const displayedParagraphs = extractParagraphTextsFromHtml(renderedChapterHtml);
+    const maxLen = Math.min(displayedParagraphs.length, originalParagraphsForParallel.length);
+    for (let i = 0; i < maxLen; i++) {
+      const orig = normalizeComparableText(originalParagraphsForParallel[i]);
+      const disp = normalizeComparableText(displayedParagraphs[i]);
+      if (orig && orig !== disp) {
+        return true;
+      }
+    }
+    return false;
+  }, [originalParagraphsForParallel, renderedChapterHtml]);
 
   const currentRenderTranslationMode: 'default' | 'instant' | 'forced-original' =
     showInstantTranslation
@@ -1120,6 +1280,72 @@ export function ReaderScreen({
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [renderedChapterHtml]);
+
+  // Visual-only Parallel Translation View injection (TR + Original stacked).
+  // Completely isolated from chapter.content, TTS paragraphTextsRef, word stats, and long-press highlight/quote picker.
+  useEffect(() => {
+    const container = contentRef.current;
+    if (!container) return;
+
+    const cleanupParallelBlocks = () => {
+      container.querySelectorAll('[data-oblivion-parallel-original="true"]').forEach((node) => {
+        node.remove();
+      });
+      container.querySelectorAll<HTMLElement>('[data-parallel-tightened="true"]').forEach((node) => {
+        node.style.removeProperty('margin-bottom');
+        delete node.dataset.parallelTightened;
+      });
+    };
+
+    cleanupParallelBlocks();
+
+    if (
+      !parallelViewEnabled ||
+      !hasParallelTranslationPair ||
+      originalParagraphsForParallel.length === 0
+    ) {
+      return cleanupParallelBlocks;
+    }
+
+    const elements = paragraphElementsRef.current;
+    const trTexts = paragraphTextsRef.current;
+    const maxLen = Math.min(elements.length, originalParagraphsForParallel.length);
+    const themeClasses = PARALLEL_BLOCK_THEME_CLASSES[readerTheme];
+
+    for (let i = 0; i < maxLen; i++) {
+      const el = elements[i];
+      if (!el || el === container || !container.contains(el)) continue;
+
+      const origText = originalParagraphsForParallel[i];
+      if (!origText) continue;
+
+      const trText = trTexts[i] || '';
+      if (normalizeComparableText(origText) === normalizeComparableText(trText)) {
+        continue;
+      }
+
+      const isListItem = el.tagName === 'LI';
+      const origNode = document.createElement(isListItem ? 'li' : 'div');
+      origNode.setAttribute('data-oblivion-parallel-original', 'true');
+      origNode.setAttribute('aria-label', 'Orijinal metin');
+      origNode.className = `${PARALLEL_BLOCK_BASE_CLASS} ${isListItem ? 'list-none ' : ''}${themeClasses}`;
+      origNode.style.fontSize = '0.84em';
+      origNode.style.textIndent = '0';
+      origNode.textContent = origText;
+
+      el.dataset.parallelTightened = 'true';
+      el.style.marginBottom = isListItem ? '0.25rem' : '0.35rem';
+      el.insertAdjacentElement('afterend', origNode);
+    }
+
+    return cleanupParallelBlocks;
+  }, [
+    hasParallelTranslationPair,
+    originalParagraphsForParallel,
+    parallelViewEnabled,
+    readerTheme,
+    renderedChapterHtml
+  ]);
 
   useEffect(() => {
     applySavedHighlightsToDom(currentChapterIndex, highlights);
@@ -1690,6 +1916,18 @@ export function ReaderScreen({
     }
   };
 
+  const handleToggleParallelView = () => {
+    setParallelViewEnabled((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(PARALLEL_TRANSLATE_VIEW_KEY, next ? 'true' : 'false');
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
+
   const handleToggleForcedOriginalInstant = () => {
     const chapterMeta = chaptersListRef.current[currentChapterIndexRef.current];
     if (!chapterMeta) return;
@@ -2179,6 +2417,7 @@ export function ReaderScreen({
     if (e.button !== 0) return;
     const target = e.target as HTMLElement;
     if (target.closest('a')) return;
+    if (target.closest('[data-oblivion-parallel-original="true"]')) return;
     const pNode = target.closest<HTMLElement>('[data-paragraph-index]');
     if (!pNode) return;
     const pIdx = Number(pNode.dataset.paragraphIndex);
@@ -2330,12 +2569,20 @@ export function ReaderScreen({
             aria-haspopup="menu"
             aria-label="Çeviri menüsü"
             title={
-              instantTranslateEnabled || forcedOriginalInstantActive
-                ? 'Çeviri Menüsü · Anlık Çeviri Açık'
+              instantTranslateEnabled || forcedOriginalInstantActive || parallelViewEnabled
+                ? `Çeviri Menüsü${
+                    instantTranslateEnabled || forcedOriginalInstantActive
+                      ? ' · Anlık Çeviri Açık'
+                      : ''
+                  }${parallelViewEnabled ? ' · Paralel Görünüm Açık' : ''}`
                 : 'Çeviri Menüsü'
             }
             className={`relative min-h-[40px] px-2 sm:px-2.5 rounded-full inline-flex items-center justify-center gap-1.5 text-xs font-medium transition-colors ${
-              instantTranslateEnabled || forcedOriginalInstantActive || translateMenuOpen || retranslatingChapter
+              instantTranslateEnabled ||
+              forcedOriginalInstantActive ||
+              parallelViewEnabled ||
+              translateMenuOpen ||
+              retranslatingChapter
                 ? 'text-[#E9D5FF] bg-[#8B5CF6]/25 border border-[#8B5CF6]/55 shadow-[0_0_10px_rgba(139,92,246,0.28)]'
                 : 'text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#1A172B] border border-transparent'
             }`}
@@ -2449,7 +2696,7 @@ export function ReaderScreen({
             <div
               role="menu"
               aria-label="Çeviri Menüsü"
-              className="fixed right-2 sm:right-4 top-[calc(56px+var(--safe-top)+6px)] w-[min(304px,calc(100vw-16px))] rounded-2xl bg-[#12101E]/96 backdrop-blur-xl border border-[#2A2442] shadow-[0_14px_40px_rgba(0,0,0,0.72)] p-2 z-40 space-y-1.5"
+              className="fixed right-2 sm:right-4 top-[calc(56px+var(--safe-top)+6px)] w-[min(304px,calc(100vw-16px))] max-h-[calc(100dvh-76px-var(--safe-top))] overflow-y-auto rounded-2xl bg-[#12101E]/96 cream:bg-[#FBF7F0]/98 neon-green:bg-[#0E1713]/96 backdrop-blur-xl border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/28 shadow-[0_14px_40px_rgba(0,0,0,0.72)] cream:shadow-[0_14px_34px_rgba(36,30,26,0.16)] p-2 z-40 space-y-1.5"
             >
               <div className="px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">
                 Çeviri
@@ -2490,7 +2737,57 @@ export function ReaderScreen({
                 </span>
               </button>
 
-              {/* 2. Orijinalden Anlık Çevir (Bu Bölüm) — only when permanently translated & original exists */}
+              {/* 2. Paralel Görünüm (TR + Orijinal) — persistent localStorage toggle */}
+              <div className="space-y-1">
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={parallelViewEnabled}
+                  onClick={handleToggleParallelView}
+                  className={`w-full px-2.5 py-2.5 rounded-xl flex items-start justify-between gap-3 text-left transition-colors ${
+                    parallelViewEnabled
+                      ? 'bg-[#8B5CF6]/20 cream:bg-[#7C3AED]/14 neon-green:bg-[#00E676]/14 border border-[#8B5CF6]/50 cream:border-[#7C3AED]/45 neon-green:border-[#00E676]/50 text-[#F3E8FF] cream:text-[#241E1A] neon-green:text-[#E8F3EC]'
+                      : 'border border-transparent text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] hover:bg-[#1A172B] cream:hover:bg-[#EAE0D0] neon-green:hover:bg-[#13201A]'
+                  }`}
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex items-center gap-2 text-xs font-semibold">
+                      <Rows2
+                        className="w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0"
+                        aria-hidden="true"
+                      />
+                      <span>Paralel Görünüm (TR + Orijinal)</span>
+                    </div>
+                    <p className="text-[11px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] leading-snug">
+                      Her Türkçe paragrafın altında orijinal metni gösterir
+                    </p>
+                  </div>
+                  <span
+                    aria-hidden="true"
+                    className={`mt-0.5 relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                      parallelViewEnabled
+                        ? 'bg-[#8B5CF6] cream:bg-[#7C3AED] neon-green:bg-[#00E676]'
+                        : 'bg-[#2A2442] cream:bg-[#D6CAB8] neon-green:bg-[#182B22]'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3.5 w-3.5 rounded-full shadow-sm transition-transform ${
+                        parallelViewEnabled
+                          ? 'translate-x-[18px] bg-white neon-green:bg-[#04130B]'
+                          : 'translate-x-[3px] bg-white neon-green:bg-[#8AA696]'
+                      }`}
+                    />
+                  </span>
+                </button>
+
+                {!hasParallelTranslationPair && !chapterOriginalLoading && (
+                  <p className="px-2.5 text-[11px] leading-snug text-[#94A3B8]/80 cream:text-[#6B6056]/85 neon-green:text-[#8AA696]/80">
+                    Bu bölümde karşılaştırılacak orijinal çeviri çifti bulunmuyor.
+                  </p>
+                )}
+              </div>
+
+              {/* 3. Orijinalden Anlık Çevir (Bu Bölüm) — only when permanently translated & original exists */}
               {chapterIsPermanentlyTranslated && chapterHasOriginal && (
                 <button
                   type="button"
@@ -2998,9 +3295,7 @@ export function ReaderScreen({
           onPointerUp={cancelLongPress}
           onPointerCancel={cancelLongPress}
           className={`reader-content ${useSerif ? 'font-reader-serif' : 'font-reader-sans'}`}
-          dangerouslySetInnerHTML={{
-            __html: renderedChapterHtml
-          }}
+          dangerouslySetInnerHTML={renderedChapterHtmlObj}
         />
 
         {/* Bölüm Sonu "Sıradaki Bölüm" / Kitap Sonu Kartı */}
