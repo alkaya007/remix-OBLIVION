@@ -60,7 +60,8 @@ class MediaSessionManager {
   private lastMetadata: MediaSessionMetadataInput | null = null;
   private lastAppliedMetadataSignature: string | null = null;
   private lastPositionState: MediaSessionPositionInput | null = null;
-  private lastAvrcpPlayPauseAt = 0;
+  private lastAvrcpAction: 'play' | 'pause' | null = null;
+  private lastAvrcpActionAt = 0;
 
   private startTickTimer(): void {
     if (typeof window === 'undefined' || this.tickTimerId !== null) return;
@@ -208,21 +209,31 @@ class MediaSessionManager {
 
     // Always keep core AVRCP / lock-screen handlers registered (never set to null)
     // so Android Bluetooth headsets never lose command routing during transitions, pauses, or wake checks.
-    // 250ms AVRCP bounce protection prevents single-tap headsets from firing duplicate play/pause toggles.
+    // Only deduplicate identical repeated actions within 120ms; NEVER block the first 'play' after 'pause'.
     bind('play', () => {
       const now = Date.now();
-      if (now - this.lastAvrcpPlayPauseAt < 250) {
+      if (
+        this.currentPlaybackState === 'playing' &&
+        this.lastAvrcpAction === 'play' &&
+        now - this.lastAvrcpActionAt < 120
+      ) {
         return;
       }
-      this.lastAvrcpPlayPauseAt = now;
+      this.lastAvrcpAction = 'play';
+      this.lastAvrcpActionAt = now;
       this.handlers.onPlay?.();
     });
     bind('pause', () => {
       const now = Date.now();
-      if (now - this.lastAvrcpPlayPauseAt < 250) {
+      if (
+        this.currentPlaybackState === 'paused' &&
+        this.lastAvrcpAction === 'pause' &&
+        now - this.lastAvrcpActionAt < 120
+      ) {
         return;
       }
-      this.lastAvrcpPlayPauseAt = now;
+      this.lastAvrcpAction = 'pause';
+      this.lastAvrcpActionAt = now;
       this.handlers.onPause?.();
     });
     bind('stop', () => {

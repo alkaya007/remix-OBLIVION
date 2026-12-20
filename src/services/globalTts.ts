@@ -340,7 +340,11 @@ class GlobalTtsController {
           return;
         }
         const now = Date.now();
-        if (this.session?.status === 'paused' && now - this.lastPauseCommandAt < 300) {
+        if (
+          this.session?.status === 'paused' &&
+          !FenrirTTS.isEffectivelyPlaying() &&
+          now - this.lastPauseCommandAt < 120
+        ) {
           return;
         }
         this.lastPauseCommandAt = now;
@@ -1440,7 +1444,9 @@ class GlobalTtsController {
     if (this.session.status === 'playing' && FenrirTTS.isEffectivelyPlaying()) {
       return;
     }
-    if (now - this.lastPlayCommandAt < 250) {
+    // Only deduplicate rapid duplicate 'play' commands while already transitioning into playing;
+    // NEVER block the first 'play' signal arriving while paused or stopped.
+    if (this.session.status === 'playing' && now - this.lastPlayCommandAt < 120) {
       return;
     }
     const currentMeta = this.session.chaptersList[this.session.chapterIndex];
@@ -1458,7 +1464,6 @@ class GlobalTtsController {
     this.playbackEpoch++;
 
     FenrirTTS.setActiveBookId(this.session.bookId);
-    this.updateMediaSessionMetadata(this.session);
 
     // Ensure FenrirTTS currently holds this session's exact sentences & paragraph mapping
     if (FenrirTTS.getSentences() !== this.session.sentences) {
@@ -1468,12 +1473,16 @@ class GlobalTtsController {
       );
     }
 
-    // Fast path: resume directly from preserved paused <audio> if ready, otherwise safe canonical replay
+    // CRITICAL: invoke FenrirTTS.resume() SYNCHRONOUSLY BEFORE metadata/UI updates so Android Chrome
+    // consumes the Bluetooth AVRCP user-activation gesture directly inside audio.play() on the first tap.
     FenrirTTS.resume(this.session.currentSentenceIndex);
+
     this.session = {
       ...this.session,
       status: 'playing'
     };
+    this.updateMediaSessionMetadata(this.session);
+    FenrirMediaSession.setPlaybackState('playing');
     this.emit();
   }
 
@@ -1486,7 +1495,7 @@ class GlobalTtsController {
     if (
       this.session?.status === 'paused' &&
       !FenrirTTS.isEffectivelyPlaying() &&
-      now - this.lastPauseCommandAt < 250
+      now - this.lastPauseCommandAt < 120
     ) {
       return;
     }

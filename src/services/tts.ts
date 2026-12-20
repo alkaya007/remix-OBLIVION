@@ -840,6 +840,9 @@ class FenrirTTSEngine {
   private internalSrcSwapTimer: number | null = null;
   private lastAudioSrcSwapAt = 0;
   private expectedAudioPause = false;
+  private isResuming = false;
+  private resumeGuardToken = 0;
+  private resumeGuardTimer: number | null = null;
   private lastPauseHandledAt = 0;
   private lastPlayHandledAt = 0;
   private isApplyingAudioRate = false;
@@ -1056,6 +1059,35 @@ class FenrirTTSEngine {
       this.internalSrcSwapTimer = null;
     }
     this.isInternalSrcSwap = false;
+  }
+
+  private beginResumeGuard(durationMs = 650): number {
+    const token = ++this.resumeGuardToken;
+    this.isResuming = true;
+    if (this.resumeGuardTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.resumeGuardTimer);
+      this.resumeGuardTimer = null;
+    }
+    if (typeof window !== 'undefined') {
+      this.resumeGuardTimer = window.setTimeout(() => {
+        if (this.resumeGuardToken === token) {
+          this.resumeGuardTimer = null;
+          this.isResuming = false;
+        }
+      }, durationMs);
+    }
+    return token;
+  }
+
+  private endResumeGuard(token?: number): void {
+    if (token !== undefined && token !== this.resumeGuardToken) {
+      return;
+    }
+    if (this.resumeGuardTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.resumeGuardTimer);
+      this.resumeGuardTimer = null;
+    }
+    this.isResuming = false;
   }
 
   private syncWakeCheckProgressFromAudio(audio: HTMLAudioElement): void {
@@ -1446,7 +1478,7 @@ class FenrirTTSEngine {
 
       // OS / Bluetooth directly triggered DOM play while engine was paused/stopped
       const now = Date.now();
-      if (now - this.lastPlayHandledAt < 250) return;
+      if (now - this.lastPlayHandledAt < 120) return;
       this.lastPlayHandledAt = now;
 
       // If <audio> already holds our preserved paused speech blob, let it continue playing
@@ -1458,8 +1490,8 @@ class FenrirTTSEngine {
         audio.readyState >= 1
       ) {
         this.isPaused = false;
-        this.playbackEpoch++;
-        if (this.tryInstantResumeFromPausedSnapshot(this.currentIndex)) {
+        const epoch = ++this.playbackEpoch;
+        if (this.tryInstantResumeFromPausedSnapshot(this.currentIndex, epoch)) {
           this.callbacks.onExternalPlay?.();
           return;
         }
@@ -1486,18 +1518,18 @@ class FenrirTTSEngine {
 
     audio.addEventListener('playing', () => {
       if (this.isPaused && this.audioMode !== 'preview') {
-        // Distinguish a late play() settling right after synchronous pause() (<250ms)
+        // Distinguish a late play() settling right after synchronous pause() (<120ms)
         // from a genuine OS/Bluetooth headset resume directly on <audio>.
         const sincePauseMs = Date.now() - this.lastPauseHandledAt;
         if (
-          sincePauseMs > 250 &&
+          sincePauseMs > 120 &&
           this.pausedResumeSnapshot &&
           audio.src === this.pausedResumeSnapshot.url &&
           audio.readyState >= 1
         ) {
           this.isPaused = false;
-          this.playbackEpoch++;
-          if (this.tryInstantResumeFromPausedSnapshot(this.currentIndex)) {
+          const epoch = ++this.playbackEpoch;
+          if (this.tryInstantResumeFromPausedSnapshot(this.currentIndex, epoch)) {
             this.callbacks.onExternalPlay?.();
             return;
           }
@@ -1569,10 +1601,12 @@ class FenrirTTSEngine {
     });
 
     audio.addEventListener('pause', () => {
-      // Ignore our own pause(), src-swap transient pauses, preview pauses, and natural track-end pauses
+      // Ignore our own pause(), src-swap transient pauses, active Bluetooth resume handshake ghost pauses,
+      // preview pauses, and natural track-end pauses.
       if (
         this.expectedAudioPause ||
         this.isInternalSrcSwap ||
+        this.isResuming ||
         this.audioMode === 'idle' ||
         this.audioMode === 'preview' ||
         audio.ended
@@ -1583,7 +1617,7 @@ class FenrirTTSEngine {
 
       // Genuine external OS / Bluetooth headset pause directly on <audio>
       const now = Date.now();
-      if (now - this.lastPauseHandledAt < 250) return;
+      if (now - this.lastPauseHandledAt < 120) return;
       this.lastPauseHandledAt = now;
 
       if (this.audioMode === 'wake_check' && this.wakeCheckBridgeActive) {
@@ -2760,9 +2794,8 @@ class FenrirTTSEngine {
       if (err instanceof DOMException && err.name === 'AbortError' && !audio.paused) {
         return;
       }
-      await new Promise<void>((resolve) =>
-        window.setTimeout(resolve, this.scaleDelayByRate(180, 40))
-      );
+      // Automatic 150ms retry for Bluetooth audio focus wake-up delays (AbortError / NotAllowedError)
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 150));
       if (
         epoch !== this.playbackEpoch ||
         this.isPaused ||
@@ -2770,6 +2803,9 @@ class FenrirTTSEngine {
         this.status !== 'playing'
       ) {
         throw new DOMException('Playback aborted', 'AbortError');
+      }
+      if (!audio.paused) {
+        return;
       }
       await audio.play();
       if (epoch !== this.playbackEpoch || this.isPaused) {
@@ -3499,7 +3535,95 @@ class FenrirTTSEngine {
     return this.activeAbortController !== null || this.isInternalSrcSwap;
   }
 
-  private tryInstantResumeFromPausedSnapshot(targetSentenceIndex: number): boolean {
+  private attachResumePlayRecovery(
+    audio: HTMLAudioElement,
+    playPromise: Promise<void> | undefined | null,
+    playbackId: string,
+    epoch: number,
+    swapToken?: number
+  ): void {
+    const finishSuccess = () => {
+      if (swapToken !== undefined) {
+        this.endInternalSrcSwap(swapToken);
+      }
+      if (epoch !== this.playbackEpoch || this.isPaused) {
+        this.pausePersistentAudioToIdle(Boolean(this.pausedResumeSnapshot));
+        return;
+      }
+      if (playbackId === this.activePlaybackId && this.status === 'playing') {
+        if (this.audioMode === 'speech') {
+          this.applyAudioRate(audio, this.rate);
+        }
+        this.enforceNavigatorPlayingState();
+      }
+    };
+
+    if (!playPromise || typeof playPromise.then !== 'function') {
+      finishSuccess();
+      return;
+    }
+
+    void playPromise
+      .then(finishSuccess)
+      .catch(() => {
+        if (swapToken !== undefined) {
+          this.endInternalSrcSwap(swapToken);
+        }
+        if (epoch !== this.playbackEpoch || this.isPaused || playbackId !== this.activePlaybackId) {
+          return;
+        }
+        if (!audio.paused) {
+          finishSuccess();
+          return;
+        }
+        // First tap rejected (e.g. Bluetooth audio focus wake-up AbortError / NotAllowedError):
+        // Automatically retry audio.play() once after 150ms without forcing a 2nd headset press.
+        if (typeof window === 'undefined') {
+          return;
+        }
+        window.setTimeout(() => {
+          if (epoch !== this.playbackEpoch || this.isPaused || playbackId !== this.activePlaybackId) {
+            return;
+          }
+          if (!audio.paused) {
+            finishSuccess();
+            return;
+          }
+          this.beginResumeGuard(650);
+          const retryPromise = audio.play();
+          if (retryPromise && typeof retryPromise.then === 'function') {
+            void retryPromise
+              .then(finishSuccess)
+              .catch(() => {
+                if (
+                  epoch !== this.playbackEpoch ||
+                  this.isPaused ||
+                  playbackId !== this.activePlaybackId
+                ) {
+                  return;
+                }
+                if (!audio.paused) {
+                  finishSuccess();
+                  return;
+                }
+                // Automatic retry also failed: cleanly reload & play currentIndex from Cache API / TTS
+                this.pausedResumeSnapshot = null;
+                this.endResumeGuard();
+                this.playbackEpoch++;
+                const hadActiveSynth = this.cancelSpeechInternal(true);
+                this.speakCurrent(hadActiveSynth);
+              });
+          } else {
+            finishSuccess();
+          }
+        }, 150);
+      });
+  }
+
+  private tryInstantResumeFromPausedSnapshot(
+    targetSentenceIndex: number,
+    epoch = this.playbackEpoch
+  ): boolean {
     const snap = this.pausedResumeSnapshot;
     if (!snap) return false;
     if (!isPersistentAudioVoiceId(this.voiceURI)) {
@@ -3519,7 +3643,8 @@ class FenrirTTSEngine {
       return false;
     }
 
-    // Clear any stale transition/loading locks before resuming
+    // Protect initial Bluetooth resume window against delayed/ghost Android <audio> pause events
+    this.beginResumeGuard(650);
     this.endInternalSrcSwap();
     this.expectedAudioPause = false;
     if (this.activeAbortController) {
@@ -3527,10 +3652,9 @@ class FenrirTTSEngine {
       this.activeAbortController = null;
     }
 
-    // Consume snapshot and resume the already-loaded audio element with zero network or blob reload
+    // Consume snapshot and prepare the already-loaded single <audio> element synchronously
     this.pausedResumeSnapshot = null;
     const playbackId = `pb_${Date.now()}_${++this.playbackCounter}`;
-    const epoch = this.playbackEpoch;
     this.activePlaybackId = playbackId;
 
     this.audioMode = 'speech';
@@ -3549,19 +3673,7 @@ class FenrirTTSEngine {
       audio.loop = false;
       audio.volume = this.computeEffectiveAudioVolume(snap.voiceName);
       this.applyAudioRate(audio, this.rate);
-      if (targetSentenceIndex === snap.sentenceIndex) {
-        if (
-          Number.isFinite(snap.time) &&
-          snap.time >= 0 &&
-          Math.abs((audio.currentTime || 0) - snap.time) > 0.35
-        ) {
-          const maxTime =
-            Number.isFinite(audio.duration) && audio.duration > 0.2
-              ? audio.duration - 0.1
-              : snap.time;
-          audio.currentTime = Math.min(maxTime, snap.time);
-        }
-      } else if (Number.isFinite(audio.duration) && audio.duration > 0.5) {
+      if (targetSentenceIndex !== snap.sentenceIndex && Number.isFinite(audio.duration) && audio.duration > 0.5) {
         const targetSlice =
           snap.batchSlices.find((s) => s.sentence.index === targetSentenceIndex) ||
           snap.batchSlices.find((s) => s.sentence.index >= targetSentenceIndex);
@@ -3571,9 +3683,32 @@ class FenrirTTSEngine {
             Math.min(audio.duration - 0.15, targetSlice.startFrac * audio.duration)
           );
         }
+      } else if (
+        Number.isFinite(snap.time) &&
+        snap.time > 0.5 &&
+        (audio.currentTime || 0) < 0.1
+      ) {
+        const maxTime =
+          Number.isFinite(audio.duration) && audio.duration > 0.2
+            ? audio.duration - 0.1
+            : snap.time;
+        audio.currentTime = Math.min(maxTime, snap.time);
       }
     } catch {
       // Ignore property restore issues
+    }
+
+    // CRITICAL: Call audio.play() SYNCHRONOUSLY FIRST (zero awaits, zero setTimeout, zero UI/prefetch work)
+    // so Android Chrome consumes the Bluetooth AVRCP user-activation gesture on the very first press.
+    const playPromise = audio.paused ? audio.play() : null;
+
+    // Immediately sync MediaSession to 'playing'
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      try {
+        navigator.mediaSession.playbackState = 'playing';
+      } catch {
+        // Ignore
+      }
     }
 
     const activeSentence = this.sentences[targetSentenceIndex] ?? this.activeAudioSentence;
@@ -3584,54 +3719,102 @@ class FenrirTTSEngine {
     }
     this.prefetchNextAiSegments(snap.batchEndIndex);
 
-    // If audio is already actively playing (e.g., native Android Bluetooth play event), just sync state
-    if (!audio.paused) {
-      this.applyAudioRate(audio, this.rate);
-      this.enforceNavigatorPlayingState();
-      return true;
-    }
-
-    void this.playAudioWithRetry(audio, playbackId, epoch)
-      .then(() => {
-        if (
-          epoch === this.playbackEpoch &&
-          !this.isPaused &&
-          playbackId === this.activePlaybackId &&
-          this.status === 'playing'
-        ) {
-          if (this.audioMode === 'speech') {
-            this.applyAudioRate(audio, this.rate);
-          }
-          this.enforceNavigatorPlayingState();
-        }
-      })
-      .catch((err: unknown) => {
-        if (epoch !== this.playbackEpoch || this.isPaused || playbackId !== this.activePlaybackId) {
-          return;
-        }
-        if (err instanceof DOMException && err.name === 'AbortError') return;
-        // Never silently give up on stale hardware/audio error: replay current sentence cleanly from cache/TTS
-        this.pausedResumeSnapshot = null;
-        this.playbackEpoch++;
-        const hadActiveSynth = this.cancelSpeechInternal(true);
-        this.speakCurrent(hadActiveSynth);
-      });
-
+    this.attachResumePlayRecovery(audio, playPromise, playbackId, epoch);
     return true;
   }
 
   /**
-   * Reliable resume flow after pause() or Bluetooth AVRCP play:
-   * 1. Clears any stuck transition/loading guards
-   * 2. Resumes existing loaded <audio> directly when ready (readyState >= 1/2)
-   * 3. Falls back cleanly to replaying currentIndex from Cache API / TTS if needed
+   * Synchronous fast-path when pausedResumeSnapshot was cleared (e.g. after a seek or external reset)
+   * but the canonical audio batch for targetSentenceIndex is already cached in memory.
+   */
+  private tryInstantResumeFromMemoryCache(
+    targetSentenceIndex: number,
+    epoch: number
+  ): boolean {
+    if (!isPersistentAudioVoiceId(this.voiceURI) || this.sentences.length === 0) {
+      return false;
+    }
+    const nextIdx = this.findNextNonEmptyIndex(targetSentenceIndex);
+    if (nextIdx === -1) return false;
+
+    const { batch, initialSeekFraction } = this.getCanonicalAiBatchForSentence(nextIdx);
+    const cachedUrl = this.getCachedAiAudioUrl(batch.cacheKey);
+    if (!cachedUrl) return false;
+
+    const audio = this.ensurePersistentAudio();
+    if (!audio) return false;
+
+    this.beginResumeGuard(650);
+    if (this.activeAbortController) {
+      this.activeAbortController.abort();
+      this.activeAbortController = null;
+    }
+
+    this.currentIndex = nextIdx;
+    this.sentenceRetryCount = 0;
+    const playbackId = `pb_${Date.now()}_${++this.playbackCounter}`;
+    this.activePlaybackId = playbackId;
+
+    const swapToken = this.swapPersistentAudioSource(
+      audio,
+      cachedUrl,
+      {
+        mode: 'speech',
+        loop: false,
+        playbackRate: this.rate,
+        volume: this.computeEffectiveAudioVolume(batch.voiceName),
+        playbackId,
+        epoch,
+        sentence: batch.sentences[0],
+        cacheKey: batch.cacheKey,
+        batchEndIndex: batch.endIndex,
+        batchStartParagraphIndex: batch.startParagraphIndex,
+        batchEndParagraphIndex: batch.endParagraphIndex,
+        batchSlices: batch.slices
+      },
+      true
+    );
+
+    if (initialSeekFraction > 0.005) {
+      this.applyInitialAudioSeekFraction(audio, initialSeekFraction, playbackId, epoch);
+    }
+    this.applyAudioRate(audio, this.rate);
+
+    // Synchronous audio.play() immediately inside the Bluetooth play gesture
+    const playPromise = audio.play();
+
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      try {
+        navigator.mediaSession.playbackState = 'playing';
+      } catch {
+        // Ignore
+      }
+    }
+
+    this.emitState('playing');
+    this.enforceNavigatorPlayingState();
+    const activeSentence = this.sentences[nextIdx] ?? batch.sentences[0];
+    if (activeSentence) {
+      this.emitSentenceProgress(activeSentence, true);
+    }
+    this.prefetchNextAiSegments(batch.endIndex);
+
+    this.attachResumePlayRecovery(audio, playPromise, playbackId, epoch, swapToken);
+    return true;
+  }
+
+  /**
+   * Single-tap Bluetooth-safe resume flow:
+   * 1. Calls audio.play() SYNCHRONOUSLY before any async/UI work on the preserved single <audio> element
+   * 2. Guards against ghost Android Bluetooth onpause events via isResuming
+   * 3. Automatically retries audio.play() once after 150ms on rejection, then falls back to Cache API / TTS
    */
   resume(sentenceIndex?: number): void {
     this.finishPreview();
     this.endInternalSrcSwap();
     this.expectedAudioPause = false;
     this.isPaused = false;
-    this.playbackEpoch++;
+    const epoch = ++this.playbackEpoch;
     this.lastPlayHandledAt = Date.now();
     this.clearWakeCheckCallbacks();
     if (typeof sentenceIndex === 'number' && !Number.isNaN(sentenceIndex)) {
@@ -3640,18 +3823,40 @@ class FenrirTTSEngine {
         Math.min(Math.max(0, this.sentences.length - 1), Math.floor(sentenceIndex))
       );
     }
+
+    // Path 1: Resume directly on preserved paused <audio> with zero awaits / zero src reload
+    if (this.tryInstantResumeFromPausedSnapshot(this.currentIndex, epoch)) {
+      if (this.activeBookId) {
+        touchBookActivity(this.activeBookId);
+      }
+      void this.snapshotAudioOutputs();
+      return;
+    }
+
+    // Path 2: Resume directly from in-memory Blob URL cache synchronously on the single <audio>
+    this.pausedResumeSnapshot = null;
+    if (this.tryInstantResumeFromMemoryCache(this.currentIndex, epoch)) {
+      if (this.activeBookId) {
+        touchBookActivity(this.activeBookId);
+      }
+      void this.snapshotAudioOutputs();
+      return;
+    }
+
+    // Path 3: Audio needs Cache API or network load — unlock single <audio> synchronously with dither bridge
+    this.beginResumeGuard(650);
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      try {
+        navigator.mediaSession.playbackState = 'playing';
+      } catch {
+        // Ignore
+      }
+    }
+    this.primePlayback();
     if (this.activeBookId) {
       touchBookActivity(this.activeBookId);
     }
     void this.snapshotAudioOutputs();
-    FenrirMediaSession.primePlayback();
-
-    if (this.tryInstantResumeFromPausedSnapshot(this.currentIndex)) {
-      return;
-    }
-
-    this.pausedResumeSnapshot = null;
-    this.primePlayback();
     const hadActiveSynth = this.cancelSpeechInternal(true);
     this.speakCurrent(hadActiveSynth);
   }
@@ -3669,7 +3874,7 @@ class FenrirTTSEngine {
   play(paragraphs?: string[], startParagraphIndex?: number): void {
     this.finishPreview();
     this.isPaused = false;
-    this.playbackEpoch++;
+    const epoch = ++this.playbackEpoch;
     this.lastPlayHandledAt = Date.now();
     this.clearWakeCheckCallbacks();
     if (paragraphs !== undefined) {
@@ -3679,16 +3884,29 @@ class FenrirTTSEngine {
     } else if (typeof startParagraphIndex === 'number' && !Number.isNaN(startParagraphIndex)) {
       this.currentIndex = this.getSentenceIndexForParagraph(startParagraphIndex);
     }
-    if (this.activeBookId) {
-      touchBookActivity(this.activeBookId);
-    }
-    void this.snapshotAudioOutputs();
 
-    if (paragraphs === undefined && this.tryInstantResumeFromPausedSnapshot(this.currentIndex)) {
+    if (paragraphs === undefined && this.tryInstantResumeFromPausedSnapshot(this.currentIndex, epoch)) {
+      if (this.activeBookId) {
+        touchBookActivity(this.activeBookId);
+      }
+      void this.snapshotAudioOutputs();
       return;
     }
 
     this.pausedResumeSnapshot = null;
+    if (paragraphs === undefined && this.tryInstantResumeFromMemoryCache(this.currentIndex, epoch)) {
+      if (this.activeBookId) {
+        touchBookActivity(this.activeBookId);
+      }
+      void this.snapshotAudioOutputs();
+      return;
+    }
+
+    this.beginResumeGuard(650);
+    if (this.activeBookId) {
+      touchBookActivity(this.activeBookId);
+    }
+    void this.snapshotAudioOutputs();
     this.primePlayback();
     const hadActiveSynth = this.cancelSpeechInternal(true);
     this.speakCurrent(hadActiveSynth);
@@ -3811,13 +4029,15 @@ class FenrirTTSEngine {
       this.isPaused &&
       this.status === 'paused' &&
       !this.isEffectivelyPlaying() &&
-      now - this.lastPauseHandledAt < 250
+      now - this.lastPauseHandledAt < 120
     ) {
       return;
     }
     this.lastPauseHandledAt = now;
+    this.endResumeGuard();
 
-    // Preserve active speech audio blob & exact timestamp so Play resumes instantly offline & via headset
+    // Preserve active speech audio blob & exact timestamp on the single persistent <audio>
+    // so headset Play resumes directly in 1 tap without recreating <audio>
     const preservePausedBlob = this.capturePausedResumeSnapshot();
 
     // Synchronously invalidate all in-flight fetches, retries, and wake checks
@@ -3842,6 +4062,7 @@ class FenrirTTSEngine {
   }
 
   stop(): void {
+    this.endResumeGuard();
     this.pausedResumeSnapshot = null;
     this.isPaused = true;
     this.playbackEpoch++;

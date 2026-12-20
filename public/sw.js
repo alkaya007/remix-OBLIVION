@@ -1,17 +1,46 @@
-const APP_SHELL_CACHE = 'oblivion-app-shell-v1';
+const APP_SHELL_CACHE = 'oblivion-app-shell-v2';
 const CORE_SHELL_URLS = ['/', '/index.html', '/manifest.json'];
 const STATIC_ASSET_EXT_RE = /\.(?:js|mjs|css|png|jpg|jpeg|svg|ico|webp|woff|woff2|json)$/i;
+const ASSET_TAG_RE = /<(?:script|link)\b[^>]*(?:src|href)=["'](\/assets\/[^"']+|\/registerSW\.js)["'][^>]*>/gi;
 
-async function safeCacheUrl(cache, rawUrl) {
-  try {
-    const request = new Request(rawUrl, { cache: 'reload' });
-    const response = await fetch(request);
-    if (response && response.ok && response.type === 'basic') {
-      await cache.put(rawUrl, response.clone());
-    }
-  } catch {
-    // Tek bir dosya başarısız olsa bile SW kurulumu asla kırılmasın
+async function cloneCleanResponse(response) {
+  if (!response || !response.ok) return null;
+  if (!response.redirected) {
+    return response.clone();
   }
+  const body = await response.clone().arrayBuffer();
+  const headers = new Headers(response.headers);
+  return new Response(body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers
+  });
+}
+
+async function fetchAndCacheSingle(cache, rawUrl) {
+  const response = await fetch(new Request(rawUrl, { cache: 'reload' }));
+  if (!response || !response.ok) {
+    throw new Error(`HTTP ${response ? response.status : 0} for ${rawUrl}`);
+  }
+  const clean = await cloneCleanResponse(response);
+  if (clean) {
+    await cache.put(rawUrl, clean);
+  }
+  return response;
+}
+
+function extractAssetUrlsFromHtml(htmlText) {
+  const urls = new Set();
+  if (!htmlText) return [];
+  let match;
+  ASSET_TAG_RE.lastIndex = 0;
+  while ((match = ASSET_TAG_RE.exec(htmlText)) !== null) {
+    const assetUrl = match[1];
+    if (assetUrl && assetUrl.startsWith('/')) {
+      urls.add(assetUrl);
+    }
+  }
+  return Array.from(urls);
 }
 
 self.addEventListener('install', (event) => {
@@ -19,9 +48,37 @@ self.addEventListener('install', (event) => {
     (async () => {
       try {
         const cache = await caches.open(APP_SHELL_CACHE);
-        await Promise.all(CORE_SHELL_URLS.map((url) => safeCacheUrl(cache, url)));
+
+        // Kritik dosyaları atomik olmayan şekilde ayrı ayrı önbelleğe al (cache.addAll kullanma)
+        const results = await Promise.allSettled(
+          CORE_SHELL_URLS.map((url) => fetchAndCacheSingle(cache, url))
+        );
+
+        // /index.html başarıyla çekildiyse içindeki /assets/* JS ve CSS paketlerini ayıklayıp önbelleğe ekle
+        const htmlResult = results[1];
+        const rootResult = results[0];
+        const htmlResponse =
+          htmlResult && htmlResult.status === 'fulfilled'
+            ? htmlResult.value
+            : rootResult && rootResult.status === 'fulfilled'
+              ? rootResult.value
+              : null;
+
+        if (htmlResponse) {
+          try {
+            const htmlText = await htmlResponse.clone().text();
+            const assetUrls = extractAssetUrlsFromHtml(htmlText);
+            if (assetUrls.length > 0) {
+              await Promise.allSettled(
+                assetUrls.map((assetUrl) => fetchAndCacheSingle(cache, assetUrl))
+              );
+            }
+          } catch {
+            // HTML ayrıştırma hatası SW kurulumunu bozmasın
+          }
+        }
       } catch {
-        // Kurulum hata toleranslı devam etsin
+        // Kurulum hata toleranslı tamamlanır
       }
       await self.skipWaiting();
     })()
@@ -33,7 +90,7 @@ self.addEventListener('activate', (event) => {
     (async () => {
       try {
         const keys = await caches.keys();
-        await Promise.all(
+        await Promise.allSettled(
           keys
             .filter((key) => key.startsWith('oblivion-app-shell-') && key !== APP_SHELL_CACHE)
             .map((key) => caches.delete(key))
@@ -57,36 +114,41 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Dış kaynak, /api/*, Vite dev yolları ve SW betiklerine dokunma
+  // Dış kaynak, /api/*, Vite dev yolları ve SW betiklerine kesinlikle dokunma
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/api/')) return;
   if (url.pathname.startsWith('/@')) return;
   if (url.pathname === '/sw.js' || url.pathname === '/sw-dev.js') return;
 
-  // 1) Sayfa gezinmesi (uçak modunda sıfırdan açılış / SPA yönlendirme): Network-First + Cache Fallback
-  if (request.mode === 'navigate') {
+  const acceptHeader = request.headers ? request.headers.get('accept') || '' : '';
+  const isHtmlNavigation =
+    request.mode === 'navigate' || acceptHeader.includes('text/html');
+
+  // 1) Sayfa gezinmesi / HTML açılışı: Network-First + ignoreSearch:true Cache Fallback
+  if (isHtmlNavigation) {
     event.respondWith(
       (async () => {
-        const cache = await caches.open(APP_SHELL_CACHE);
         try {
           const networkResponse = await fetch(request);
-          if (networkResponse && networkResponse.ok && networkResponse.type === 'basic') {
+          if (networkResponse && networkResponse.ok) {
             try {
-              await cache.put(request, networkResponse.clone());
-              await cache.put('/index.html', networkResponse.clone());
-              if (url.pathname === '/') {
-                await cache.put('/', networkResponse.clone());
-              }
+              const cache = await caches.open(APP_SHELL_CACHE);
+              const cleanForReq = await cloneCleanResponse(networkResponse);
+              const cleanForIndex = await cloneCleanResponse(networkResponse);
+              const cleanForRoot = await cloneCleanResponse(networkResponse);
+              if (cleanForReq) await cache.put(request, cleanForReq);
+              if (cleanForIndex) await cache.put('/index.html', cleanForIndex);
+              if (cleanForRoot) await cache.put('/', cleanForRoot);
             } catch {
-              // Kota veya depolama hatalarını sessizce yoksay
+              // Kota hatalarını sessizce yoksay
             }
           }
           return networkResponse;
         } catch {
           const cachedFallback =
-            (await cache.match(request, { ignoreSearch: true })) ||
-            (await cache.match('/index.html')) ||
-            (await cache.match('/'));
+            (await caches.match(request, { ignoreSearch: true })) ||
+            (await caches.match('/index.html', { ignoreSearch: true })) ||
+            (await caches.match('/', { ignoreSearch: true }));
           if (cachedFallback) {
             return cachedFallback;
           }
@@ -101,21 +163,27 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 2) Statik arayüz dosyaları (/assets/*, JS, CSS, ikonlar, fontlar, manifest): Stale-While-Revalidate
+  // 2) Statik arayüz dosyaları (/assets/*, JS, CSS, ikonlar, fontlar, manifest):
+  //    ignoreSearch:true ile önbellekten anında döndür + arka planda güncelle
   const isStaticUiAsset =
     url.pathname.startsWith('/assets/') || STATIC_ASSET_EXT_RE.test(url.pathname);
   if (!isStaticUiAsset) return;
 
   event.respondWith(
     (async () => {
-      const cache = await caches.open(APP_SHELL_CACHE);
-      const cachedResponse = await cache.match(request);
+      const cachedResponse =
+        (await caches.match(request, { ignoreSearch: true })) ||
+        (await caches.match(url.pathname, { ignoreSearch: true }));
 
       const networkFetchPromise = fetch(request)
         .then(async (networkResponse) => {
-          if (networkResponse && networkResponse.ok && networkResponse.type === 'basic') {
+          if (networkResponse && networkResponse.ok) {
             try {
-              await cache.put(request, networkResponse.clone());
+              const cache = await caches.open(APP_SHELL_CACHE);
+              const clean = await cloneCleanResponse(networkResponse);
+              if (clean) {
+                await cache.put(request, clean);
+              }
             } catch {
               // Kota hatalarını sessizce yoksay
             }
