@@ -39,8 +39,89 @@ function pwaDevHeadersPlugin(): Plugin {
             return;
           }
         }
+        if (cleanPath === '/sw-assets.json') {
+          const distManifestPath = path.resolve(__dirname, 'dist/sw-assets.json');
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          if (fs.existsSync(distManifestPath)) {
+            res.end(fs.readFileSync(distManifestPath));
+          } else {
+            res.end(
+              JSON.stringify([
+                '/',
+                '/index.html',
+                '/manifest.json',
+                '/favicon.ico',
+                '/favicon.png',
+                '/icon-192.png',
+                '/icon-512.png',
+                '/icon-maskable-512.png',
+                '/apple-touch-icon.png'
+              ])
+            );
+          }
+          return;
+        }
         next();
       });
+    }
+  };
+}
+
+function collectDistFilesRecursive(baseDir: string, currentDir: string, out: Set<string>): void {
+  const entries = fs.readdirSync(currentDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const fullPath = path.join(currentDir, entry.name);
+    if (entry.isDirectory()) {
+      collectDistFilesRecursive(baseDir, fullPath, out);
+      continue;
+    }
+    if (!entry.isFile()) continue;
+
+    const relPosix = path.relative(baseDir, fullPath).split(path.sep).join('/');
+    if (!relPosix) continue;
+    if (
+      relPosix === 'sw.js' ||
+      relPosix === 'sw-dev.js' ||
+      relPosix === 'sw-assets.json' ||
+      relPosix === 'registerSW.js' ||
+      relPosix.endsWith('.map')
+    ) {
+      continue;
+    }
+    out.add(`/${relPosix}`);
+  }
+}
+
+function emitSwAssetsManifestPlugin(): Plugin {
+  const writeManifest = () => {
+    const distDir = path.resolve(__dirname, 'dist');
+    if (!fs.existsSync(distDir)) return;
+
+    const urls = new Set<string>(['/', '/index.html']);
+    collectDistFilesRecursive(distDir, distDir, urls);
+
+    const sortedUrls = Array.from(urls).sort((a, b) => {
+      if (a === '/') return -1;
+      if (b === '/') return 1;
+      if (a === '/index.html') return -1;
+      if (b === '/index.html') return 1;
+      return a.localeCompare(b);
+    });
+
+    const outputPath = path.join(distDir, 'sw-assets.json');
+    fs.writeFileSync(outputPath, `${JSON.stringify(sortedUrls, null, 2)}\n`, 'utf-8');
+  };
+
+  return {
+    name: 'oblivion-emit-sw-assets-manifest',
+    apply: 'build',
+    writeBundle(): void {
+      writeManifest();
+    },
+    closeBundle(error?: Error): void {
+      if (error) return;
+      writeManifest();
     }
   };
 }
@@ -68,7 +149,8 @@ export default defineConfig(() => {
             fs.cpSync(srcAssets, distAssets, { recursive: true, force: true });
           }
         }
-      }
+      },
+      emitSwAssetsManifestPlugin()
     ],
     resolve: {
       alias: {

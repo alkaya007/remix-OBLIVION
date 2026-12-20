@@ -1982,6 +1982,13 @@ async function startServer() {
       res.sendFile(path.join(distPath, 'sw.js'));
     });
 
+    // Explicit build-generated offline precache manifest route
+    app.get('/sw-assets.json', (_req, res) => {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.sendFile(path.join(distPath, 'sw-assets.json'));
+    });
+
     // Explicit Web App Manifest route with standard MIME type
     app.get(['/manifest.json', '/manifest.webmanifest'], (_req, res) => {
       res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
@@ -1997,6 +2004,9 @@ async function startServer() {
             res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
             res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
             res.setHeader('Service-Worker-Allowed', '/');
+          } else if (base === 'sw-assets.json') {
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
           } else if (base === 'manifest.json' || base === 'manifest.webmanifest') {
             res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
             res.setHeader('Cache-Control', 'no-cache');
@@ -2006,7 +2016,14 @@ async function startServer() {
         },
       })
     );
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res) => {
+      if (
+        req.path.startsWith('/assets/') ||
+        /\.(?:js|mjs|css|map|woff|woff2|png|jpg|jpeg|svg|ico|webp)$/i.test(req.path)
+      ) {
+        res.status(404).end();
+        return;
+      }
       res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distPath, 'index.html'));
     });

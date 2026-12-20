@@ -22,6 +22,10 @@ const PRELOAD_RELOAD_COOLDOWN_MS = 30_000;
 
 if (typeof window !== 'undefined') {
   window.addEventListener('vite:preloadError', (event) => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      event.preventDefault();
+      return;
+    }
     try {
       const lastReloadAt = Number(
         window.sessionStorage.getItem(PRELOAD_RELOAD_GUARD_KEY) || '0'
@@ -40,17 +44,19 @@ if (typeof window !== 'undefined') {
     window.location.reload();
   });
 
-  void requestPersistentStorage().then((granted) => {
-    if (!granted) {
-      window.addEventListener(
-        'pointerdown',
-        () => {
-          void requestPersistentStorage();
-        },
-        { once: true, passive: true }
-      );
-    }
-  });
+  void requestPersistentStorage()
+    .then((granted) => {
+      if (!granted) {
+        window.addEventListener(
+          'pointerdown',
+          () => {
+            void requestPersistentStorage().catch(() => false);
+          },
+          { once: true, passive: true }
+        );
+      }
+    })
+    .catch(() => false);
 }
 
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
@@ -93,4 +99,8 @@ function RootApp() {
   );
 }
 
-createRoot(document.getElementById('root')!).render(<RootApp />);
+const rootEl = document.getElementById('root');
+if (rootEl) {
+  (window as unknown as { __oblivionAppMounted?: boolean }).__oblivionAppMounted = true;
+  createRoot(rootEl).render(<RootApp />);
+}

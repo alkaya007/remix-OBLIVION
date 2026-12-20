@@ -1,5 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
-import { AlertTriangle, Home, RotateCcw } from 'lucide-react';
+import { AlertTriangle, Home, RefreshCw, RotateCcw } from 'lucide-react';
 import { resetAllAppSettings } from '../utils/resetSettings';
 
 export interface ErrorBoundaryProps {
@@ -48,6 +48,23 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
       });
     }
   }
+
+  private handleRetry = (): void => {
+    this.setState(
+      {
+        hasError: false,
+        errorMessage: '',
+        errorName: ''
+      },
+      () => {
+        if (this.props.onReturnToLibrary) {
+          this.props.onReturnToLibrary();
+        } else if (typeof window !== 'undefined') {
+          window.location.reload();
+        }
+      }
+    );
+  };
 
   private handleReturnToLibrary = (): void => {
     this.setState(
@@ -111,24 +128,35 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
           {this.state.errorMessage || 'Bilinmeyen hata'}
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+        <div className="space-y-2 pt-1">
           <button
             type="button"
-            onClick={this.handleReturnToLibrary}
-            className="min-h-[44px] px-4 py-2 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] text-white text-xs font-semibold inline-flex items-center justify-center gap-2 shadow-[0_0_16px_rgba(139,92,246,0.3)] transition-all"
+            onClick={this.handleRetry}
+            className="min-h-[44px] w-full px-4 py-2 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] text-white text-xs font-semibold inline-flex items-center justify-center gap-2 shadow-[0_0_16px_rgba(139,92,246,0.3)] transition-all"
           >
-            <Home className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span>Kütüphaneye Dön</span>
+            <RefreshCw className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>Yeniden Dene</span>
           </button>
 
-          <button
-            type="button"
-            onClick={this.handleResetSettings}
-            className="min-h-[44px] px-4 py-2 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] cream:bg-[#FFFFFF] cream:hover:bg-[#EFE7D9] border border-[#2A2442] cream:border-[#D8CCB8] text-[#E2E8F0] cream:text-[#241E1A] text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors"
-          >
-            <RotateCcw className="w-4 h-4 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0" aria-hidden="true" />
-            <span>Ayarları Sıfırla</span>
-          </button>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={this.handleReturnToLibrary}
+              className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] cream:bg-[#FFFFFF] cream:hover:bg-[#EFE7D9] neon-green:bg-[#13201A] neon-green:hover:bg-[#192B23] border border-[#2A2442] cream:border-[#D8CCB8] neon-green:border-[#00E676]/25 text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+            >
+              <Home className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>Kütüphaneye Dön</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={this.handleResetSettings}
+              className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] cream:bg-[#FFFFFF] cream:hover:bg-[#EFE7D9] neon-green:bg-[#13201A] neon-green:hover:bg-[#192B23] border border-[#2A2442] cream:border-[#D8CCB8] neon-green:border-[#00E676]/25 text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+            >
+              <RotateCcw className="w-4 h-4 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0" aria-hidden="true" />
+              <span>Ayarları Sıfırla</span>
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -147,7 +175,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     }
 
     return (
-      <div className="min-h-dvh w-full bg-[#09080E] text-[#E2E8F0] flex items-center justify-center p-4">
+      <div className="min-h-dvh w-full bg-[#09080E] cream:bg-[#FBF7F0] neon-green:bg-[#070C0A] text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] flex items-center justify-center p-4">
         {card}
       </div>
     );

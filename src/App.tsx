@@ -412,22 +412,37 @@ export default function App() {
   }, [showToast]);
 
   useEffect(() => {
-    void FenrirDB.requestPersistentStorage();
-    void initializeDownloadQueue();
-    void loadLibrary().then((list) => {
-      if (!startupRadarTriggeredRef.current && loadAutoRadarOnStartupEnabled()) {
-        startupRadarTriggeredRef.current = true;
-        void runUpdateRadarScan({
-          books: list,
-          onBookUpdated: () => {
-            void loadLibrary();
-          }
-        });
-      }
-    });
-    void checkRecapAvailability().then((available) => {
-      setRecapServerAvailable(available);
-    });
+    const isOfflineStartup =
+      typeof navigator !== 'undefined' && navigator.onLine === false;
+
+    void FenrirDB.requestPersistentStorage().catch(() => false);
+    void initializeDownloadQueue().catch(() => {});
+    void loadLibrary()
+      .then((list) => {
+        if (
+          !isOfflineStartup &&
+          !startupRadarTriggeredRef.current &&
+          loadAutoRadarOnStartupEnabled()
+        ) {
+          startupRadarTriggeredRef.current = true;
+          void runUpdateRadarScan({
+            books: list,
+            onBookUpdated: () => {
+              void loadLibrary();
+            }
+          }).catch(() => {});
+        }
+      })
+      .catch(() => {});
+
+    if (!isOfflineStartup) {
+      void checkRecapAvailability()
+        .then((available) => {
+          setRecapServerAvailable(available);
+        })
+        .catch(() => {});
+    }
+
     const shareResolution = consumeShareTargetFromLocation();
     if (shareResolution.sharedUrl) {
       setScreen('library');
@@ -441,9 +456,12 @@ export default function App() {
       setAccessPinModalOpen(open);
     });
     const unsubKeyPool = subscribeLocalKeyPool(() => {
-      void checkRecapAvailability().then((available) => {
-        setRecapServerAvailable(available);
-      });
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      void checkRecapAvailability()
+        .then((available) => {
+          setRecapServerAvailable(available);
+        })
+        .catch(() => {});
     });
     const unsubProgress = FenrirDB.subscribeReadingProgressChanges((bookId, progress) => {
       if (!progress) return;
