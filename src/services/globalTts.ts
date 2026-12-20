@@ -434,7 +434,12 @@ class GlobalTtsController {
           return;
         }
         this.seekToSeconds(seekTimeSec);
-      }
+      },
+      isCurrentlyPlaying: () =>
+        Boolean(
+          this.wakeCheckActive ||
+            (this.session?.status === 'playing' && FenrirTTS.isEffectivelyPlaying())
+        )
     });
 
     subscribeNotificationPanelCommands((cmd) => {

@@ -1973,11 +1973,34 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
+
+    // Explicit Service Worker route BEFORE express.static and SPA catch-all
+    app.get('/sw.js', (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.setHeader('Service-Worker-Allowed', '/');
+      res.sendFile(path.join(distPath, 'sw.js'));
+    });
+
+    // Explicit Web App Manifest route with standard MIME type
+    app.get(['/manifest.json', '/manifest.webmanifest'], (_req, res) => {
+      res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(path.join(distPath, 'manifest.json'));
+    });
+
     app.use(
       express.static(distPath, {
         setHeaders(res, filePath) {
           const base = path.basename(filePath);
-          if (base === 'sw.js' || base === 'index.html') {
+          if (base === 'sw.js') {
+            res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+            res.setHeader('Service-Worker-Allowed', '/');
+          } else if (base === 'manifest.json' || base === 'manifest.webmanifest') {
+            res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache');
+          } else if (base === 'index.html') {
             res.setHeader('Cache-Control', 'no-cache');
           }
         },

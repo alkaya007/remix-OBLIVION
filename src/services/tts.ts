@@ -1061,7 +1061,7 @@ class FenrirTTSEngine {
     this.isInternalSrcSwap = false;
   }
 
-  private beginResumeGuard(durationMs = 650): number {
+  private beginResumeGuard(durationMs = 600): number {
     const token = ++this.resumeGuardToken;
     this.isResuming = true;
     if (this.resumeGuardTimer !== null && typeof window !== 'undefined') {
@@ -2794,8 +2794,8 @@ class FenrirTTSEngine {
       if (err instanceof DOMException && err.name === 'AbortError' && !audio.paused) {
         return;
       }
-      // Automatic 150ms retry for Bluetooth audio focus wake-up delays (AbortError / NotAllowedError)
-      await new Promise<void>((resolve) => window.setTimeout(resolve, 150));
+      // Automatic 120ms retry for Bluetooth audio focus wake-up delays (AbortError / NotAllowedError)
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 120));
       if (
         epoch !== this.playbackEpoch ||
         this.isPaused ||
@@ -3577,7 +3577,7 @@ class FenrirTTSEngine {
           return;
         }
         // First tap rejected (e.g. Bluetooth audio focus wake-up AbortError / NotAllowedError):
-        // Automatically retry audio.play() once after 150ms without forcing a 2nd headset press.
+        // Automatically retry audio.play() once after 120ms without forcing a 2nd headset press.
         if (typeof window === 'undefined') {
           return;
         }
@@ -3589,7 +3589,7 @@ class FenrirTTSEngine {
             finishSuccess();
             return;
           }
-          this.beginResumeGuard(650);
+          this.beginResumeGuard(600);
           const retryPromise = audio.play();
           if (retryPromise && typeof retryPromise.then === 'function') {
             void retryPromise
@@ -3616,7 +3616,7 @@ class FenrirTTSEngine {
           } else {
             finishSuccess();
           }
-        }, 150);
+        }, 120);
       });
   }
 
@@ -3643,8 +3643,8 @@ class FenrirTTSEngine {
       return false;
     }
 
-    // Protect initial Bluetooth resume window against delayed/ghost Android <audio> pause events
-    this.beginResumeGuard(650);
+    // Protect initial Bluetooth resume window (600ms) against delayed/ghost Android <audio> pause events
+    this.beginResumeGuard(600);
     this.endInternalSrcSwap();
     this.expectedAudioPause = false;
     if (this.activeAbortController) {
@@ -3698,11 +3698,7 @@ class FenrirTTSEngine {
       // Ignore property restore issues
     }
 
-    // CRITICAL: Call audio.play() SYNCHRONOUSLY FIRST (zero awaits, zero setTimeout, zero UI/prefetch work)
-    // so Android Chrome consumes the Bluetooth AVRCP user-activation gesture on the very first press.
-    const playPromise = audio.paused ? audio.play() : null;
-
-    // Immediately sync MediaSession to 'playing'
+    // Immediately sync MediaSession to 'playing' and call audio.play() SYNCHRONOUSLY (zero awaits)
     if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
       try {
         navigator.mediaSession.playbackState = 'playing';
@@ -3710,6 +3706,7 @@ class FenrirTTSEngine {
         // Ignore
       }
     }
+    const playPromise = audio.paused ? audio.play() : null;
 
     const activeSentence = this.sentences[targetSentenceIndex] ?? this.activeAudioSentence;
     this.emitState('playing');
@@ -3744,7 +3741,7 @@ class FenrirTTSEngine {
     const audio = this.ensurePersistentAudio();
     if (!audio) return false;
 
-    this.beginResumeGuard(650);
+    this.beginResumeGuard(600);
     if (this.activeAbortController) {
       this.activeAbortController.abort();
       this.activeAbortController = null;
@@ -3780,9 +3777,6 @@ class FenrirTTSEngine {
     }
     this.applyAudioRate(audio, this.rate);
 
-    // Synchronous audio.play() immediately inside the Bluetooth play gesture
-    const playPromise = audio.play();
-
     if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
       try {
         navigator.mediaSession.playbackState = 'playing';
@@ -3790,6 +3784,8 @@ class FenrirTTSEngine {
         // Ignore
       }
     }
+    // Synchronous audio.play() immediately inside the Bluetooth play gesture
+    const playPromise = audio.play();
 
     this.emitState('playing');
     this.enforceNavigatorPlayingState();
@@ -3806,8 +3802,8 @@ class FenrirTTSEngine {
   /**
    * Single-tap Bluetooth-safe resume flow:
    * 1. Calls audio.play() SYNCHRONOUSLY before any async/UI work on the preserved single <audio> element
-   * 2. Guards against ghost Android Bluetooth onpause events via isResuming
-   * 3. Automatically retries audio.play() once after 150ms on rejection, then falls back to Cache API / TTS
+   * 2. Guards against ghost Android Bluetooth onpause events via isResuming (600ms)
+   * 3. Automatically retries audio.play() once after 120ms on rejection, then falls back to Cache API / TTS
    */
   resume(sentenceIndex?: number): void {
     this.finishPreview();
@@ -3844,7 +3840,7 @@ class FenrirTTSEngine {
     }
 
     // Path 3: Audio needs Cache API or network load — unlock single <audio> synchronously with dither bridge
-    this.beginResumeGuard(650);
+    this.beginResumeGuard(600);
     if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
       try {
         navigator.mediaSession.playbackState = 'playing';
@@ -4024,20 +4020,21 @@ class FenrirTTSEngine {
   }
 
   pause(): void {
-    const now = Date.now();
     if (
       this.isPaused &&
       this.status === 'paused' &&
-      !this.isEffectivelyPlaying() &&
-      now - this.lastPauseHandledAt < 120
+      !this.isEffectivelyPlaying()
     ) {
+      // Already paused: keep preserved <audio> + MediaSession 'paused' untouched
+      FenrirMediaSession.setPlaybackState('paused');
       return;
     }
+    const now = Date.now();
     this.lastPauseHandledAt = now;
     this.endResumeGuard();
 
     // Preserve active speech audio blob & exact timestamp on the single persistent <audio>
-    // so headset Play resumes directly in 1 tap without recreating <audio>
+    // so headset Play resumes directly in 1 tap without recreating <audio> or clearing src
     const preservePausedBlob = this.capturePausedResumeSnapshot();
 
     // Synchronously invalidate all in-flight fetches, retries, and wake checks

@@ -54,29 +54,28 @@ if (typeof window !== 'undefined') {
 }
 
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
-  if (import.meta.env.DEV) {
-    window.addEventListener(
-      'load',
-      () => {
-        void navigator.serviceWorker
-          .register('/sw-dev.js', { scope: '/', updateViaCache: 'none' })
-          .catch(() => {});
-      },
-      { once: true }
-    );
-  } else if (import.meta.env.PROD) {
-    window.addEventListener(
-      'load',
-      () => {
-        void navigator.serviceWorker
-          .register('/sw.js', { scope: '/', updateViaCache: 'none' })
-          .then((reg) => {
-            reg.update().catch(() => {});
-          })
-          .catch(() => {});
-      },
-      { once: true }
-    );
+  const registerAppShellSw = () => {
+    void navigator.serviceWorker
+      .register('/sw.js', { scope: '/', updateViaCache: 'none' })
+      .then((reg) => {
+        (window as unknown as { __oblivionSwRegisterError?: string | null }).__oblivionSwRegisterError = null;
+        void reg.update().catch(() => {});
+      })
+      .catch((err: unknown) => {
+        const reason =
+          err instanceof Error && err.message
+            ? err.message
+            : typeof err === 'string' && err
+              ? err
+              : 'Kayıt başarısız';
+        (window as unknown as { __oblivionSwRegisterError?: string | null }).__oblivionSwRegisterError = reason;
+      });
+  };
+
+  if (document.readyState === 'complete') {
+    registerAppShellSw();
+  } else {
+    window.addEventListener('load', registerAppShellSw, { once: true });
   }
 }
 

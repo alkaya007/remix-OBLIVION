@@ -296,6 +296,7 @@ export function SettingsModal({
     getAllKeyTelemetry()
   );
   const [telemetryNowMs, setTelemetryNowMs] = useState<number>(() => Date.now());
+  const [offlineSwStatus, setOfflineSwStatus] = useState<string>('Çevrimdışı Mod: Bekleniyor');
 
   const fetchPoolStatus = useCallback(async () => {
     try {
@@ -354,7 +355,74 @@ export function SettingsModal({
       setTelemetryMap(getAllKeyTelemetry());
       setTelemetryNowMs(Date.now());
     });
+
+    let swCheckCancelled = false;
+    const inspectOfflineSwStatus = async () => {
+      try {
+        if (typeof window === 'undefined' || !('serviceWorker' in navigator)) {
+          if (!swCheckCancelled) {
+            setOfflineSwStatus('Çevrimdışı Mod: Hata: Tarayıcı desteklemiyor');
+          }
+          return;
+        }
+        const regError = (
+          window as unknown as { __oblivionSwRegisterError?: string | null }
+        ).__oblivionSwRegisterError;
+        if (regError) {
+          if (!swCheckCancelled) {
+            setOfflineSwStatus(`Çevrimdışı Mod: Hata: ${regError.slice(0, 48)}`);
+          }
+          return;
+        }
+
+        const reg =
+          (await navigator.serviceWorker.getRegistration('/')) ||
+          (await navigator.serviceWorker.getRegistration());
+        const isActive = Boolean(reg?.active || navigator.serviceWorker.controller);
+
+        let hasCachedIndex = false;
+        if ('caches' in window) {
+          const hasV3 = await caches.has('oblivion-app-shell-v3');
+          if (hasV3) {
+            const cache = await caches.open('oblivion-app-shell-v3');
+            const matched =
+              (await cache.match('/index.html', { ignoreSearch: true })) ||
+              (await cache.match('/', { ignoreSearch: true }));
+            hasCachedIndex = Boolean(matched);
+          }
+        }
+
+        if (swCheckCancelled) return;
+        if (isActive && hasCachedIndex) {
+          setOfflineSwStatus('Çevrimdışı Mod: Hazır (SW v3)');
+        } else if (reg?.installing || reg?.waiting) {
+          setOfflineSwStatus('Çevrimdışı Mod: Bekleniyor (SW v3 kuruluyor)');
+        } else if (!isActive) {
+          setOfflineSwStatus('Çevrimdışı Mod: Bekleniyor (SW etkin değil)');
+        } else {
+          setOfflineSwStatus('Çevrimdışı Mod: Bekleniyor (önbellek hazırlanıyor)');
+        }
+      } catch (err: unknown) {
+        if (!swCheckCancelled) {
+          const msg = err instanceof Error && err.message ? err.message.slice(0, 48) : 'Kontrol başarısız';
+          setOfflineSwStatus(`Çevrimdışı Mod: Hata: ${msg}`);
+        }
+      }
+    };
+
+    void inspectOfflineSwStatus();
+    const onControllerChange = () => {
+      void inspectOfflineSwStatus();
+    };
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
+    }
+
     return () => {
+      swCheckCancelled = true;
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
+      }
       unsubPool();
       unsubTelemetry();
     };
@@ -1459,6 +1527,10 @@ export function SettingsModal({
                 )}
 
               <PWAInstallButton variant="card" />
+
+              <p className="pt-1 pb-2 text-center text-[11px] text-[#94A3B8]/75 cream:text-[#6B6056]/80 neon-green:text-[#8AA696]/80 truncate">
+                {offlineSwStatus}
+              </p>
             </div>
 
             <div

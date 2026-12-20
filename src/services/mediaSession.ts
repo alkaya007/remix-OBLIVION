@@ -20,6 +20,7 @@ export interface MediaSessionActionHandlers {
   onSeekForward?: (offsetSec?: number) => void;
   onSeekBackward?: (offsetSec?: number) => void;
   onSeekTo?: (seekTimeSec: number) => void;
+  isCurrentlyPlaying?: () => boolean;
 }
 
 interface WakeLockSentinelLike {
@@ -62,6 +63,7 @@ class MediaSessionManager {
   private lastPositionState: MediaSessionPositionInput | null = null;
   private lastAvrcpAction: 'play' | 'pause' | null = null;
   private lastAvrcpActionAt = 0;
+  private lastRealPauseAt = 0;
 
   private startTickTimer(): void {
     if (typeof window === 'undefined' || this.tickTimerId !== null) return;
@@ -209,11 +211,24 @@ class MediaSessionManager {
 
     // Always keep core AVRCP / lock-screen handlers registered (never set to null)
     // so Android Bluetooth headsets never lose command routing during transitions, pauses, or wake checks.
-    // Only deduplicate identical repeated actions within 120ms; NEVER block the first 'play' after 'pause'.
+    // Single-button Bluetooth headsets often send 'pause' instead of 'play' when resuming from pause:
+    // if already paused and >= 500ms has elapsed since the real pause, route directly to onPlay()!
+    const isEffectivelyPlayingNow = (): boolean => {
+      if (this.handlers.isCurrentlyPlaying) {
+        try {
+          return Boolean(this.handlers.isCurrentlyPlaying());
+        } catch {
+          return this.currentPlaybackState === 'playing';
+        }
+      }
+      return this.currentPlaybackState === 'playing';
+    };
+
     bind('play', () => {
       const now = Date.now();
+      const currentlyPlaying = isEffectivelyPlayingNow();
       if (
-        this.currentPlaybackState === 'playing' &&
+        currentlyPlaying &&
         this.lastAvrcpAction === 'play' &&
         now - this.lastAvrcpActionAt < 120
       ) {
@@ -225,13 +240,17 @@ class MediaSessionManager {
     });
     bind('pause', () => {
       const now = Date.now();
-      if (
-        this.currentPlaybackState === 'paused' &&
-        this.lastAvrcpAction === 'pause' &&
-        now - this.lastAvrcpActionAt < 120
-      ) {
+      const currentlyPlaying = isEffectivelyPlayingNow();
+      if (!currentlyPlaying) {
+        // Already paused: if >= 500ms since last real pause, this is a single-button headset toggle-resume!
+        if (now - this.lastRealPauseAt >= 500) {
+          this.lastAvrcpAction = 'play';
+          this.lastAvrcpActionAt = now;
+          this.handlers.onPlay?.();
+        }
         return;
       }
+      this.lastRealPauseAt = now;
       this.lastAvrcpAction = 'pause';
       this.lastAvrcpActionAt = now;
       this.handlers.onPause?.();
@@ -402,17 +421,16 @@ class MediaSessionManager {
 
   updatePositionState(input: MediaSessionPositionInput): void {
     const duration = input.duration;
-    const position = input.position;
+    const rawPosition = input.position;
     if (
       !Number.isFinite(duration) ||
       duration <= 0 ||
-      !Number.isFinite(position) ||
-      position < 0 ||
-      position > duration
+      !Number.isFinite(rawPosition)
     ) {
       return;
     }
 
+    const position = Math.max(0, Math.min(duration, rawPosition));
     const playbackRate =
       typeof input.playbackRate === 'number' &&
       Number.isFinite(input.playbackRate) &&
@@ -480,6 +498,9 @@ class MediaSessionManager {
         void this.acquireWakeLock();
       }
     } else if (state === 'paused') {
+      if (this.currentPlaybackState !== 'paused' || this.lastRealPauseAt === 0) {
+        this.lastRealPauseAt = Date.now();
+      }
       this.transitioningChapter = false;
       this.registerMediaSessionHandlers();
       if (this.lastMetadata) {
