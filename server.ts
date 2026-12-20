@@ -24,6 +24,7 @@ import {
   InstantTranslateError
 } from './server/instantTranslate.ts';
 import {
+  extractGlossaryTermsV2,
   isValidTranslationModelName,
   MAX_CHUNK_CHARS_V2,
   normalizeTranslationModelName,
@@ -1057,6 +1058,10 @@ async function startServer() {
             ? req.body.chapterContext.trim().slice(0, 200)
             : undefined;
         const titleOnly = Boolean(req.body?.titleOnly);
+        const glossaryRules =
+          typeof req.body?.glossaryRules === 'string'
+            ? req.body.glossaryRules.trim().slice(0, 4500)
+            : undefined;
 
         if (!titleOnly && text.length > MAX_CHUNK_CHARS_V2) {
           res.status(413).json({
@@ -1072,6 +1077,7 @@ async function startServer() {
           title,
           style,
           glossary,
+          ...(glossaryRules ? { glossaryRules } : {}),
           apiKey: resolved.apiKey,
           model,
           chapterContext,
@@ -1106,6 +1112,88 @@ async function startServer() {
           code: 'SERVER_ERROR',
           error: 'Çeviri parçası işlenirken beklenmeyen bir sunucu hatası oluştu.',
           detail,
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/v2/translate/extract-glossary',
+    translateRateLimiter,
+    requireOptionalAccessPin,
+    async (req, res) => {
+      try {
+        const resolved = resolveV2TranslationApiKey(req);
+        if (!resolved.apiKey) {
+          res.status(503).json({
+            code: 'NO_API_KEY',
+            error:
+              'Terim taraması için aktif Gemini API anahtarı bulunamadı. Ayarlar > API Yönetimi sekmesinden anahtar ekleyin.',
+            terms: [],
+          });
+          return;
+        }
+
+        const originalText =
+          typeof req.body?.originalText === 'string' ? req.body.originalText.slice(0, 6000) : '';
+        const translatedText =
+          typeof req.body?.translatedText === 'string'
+            ? req.body.translatedText.slice(0, 6000)
+            : undefined;
+        const existingOriginals = Array.isArray(req.body?.existingOriginals)
+          ? req.body.existingOriginals
+              .filter((x: unknown): x is string => typeof x === 'string')
+              .slice(0, 120)
+          : undefined;
+        const rawModel =
+          typeof req.body?.model === 'string' ? req.body.model.trim().slice(0, 100) : undefined;
+        const model =
+          rawModel && rawModel !== 'auto' && isValidTranslationModelName(rawModel)
+            ? normalizeTranslationModelName(rawModel)
+            : undefined;
+
+        if (!originalText.trim()) {
+          res.json({ terms: [], usedModel: 'none', latencyMs: 1 });
+          return;
+        }
+
+        const result = await extractGlossaryTermsV2({
+          apiKey: resolved.apiKey,
+          originalText,
+          translatedText,
+          existingOriginals,
+          model,
+        });
+
+        res.json({
+          terms: result.terms,
+          usedModel: result.usedModel,
+          latencyMs: result.latencyMs,
+        });
+      } catch (err: unknown) {
+        if (err instanceof TranslationServiceError) {
+          if (err.retryAfterSec) {
+            res.setHeader('Retry-After', String(err.retryAfterSec));
+          }
+          res.status(err.httpStatus).json({
+            code: err.code,
+            error: err.message,
+            detail: err.detail,
+            terms: [],
+            ...(err.retryAfterSec ? { retryAfterSec: err.retryAfterSec } : {}),
+            ...(err.isDailyQuota ? { isDailyQuota: true } : {}),
+          });
+          return;
+        }
+        const detail = sanitizeTechnicalDetail(
+          err instanceof Error ? err.message : String(err || 'Unknown error')
+        );
+        console.error('Glossary extract v2 unexpected error:', detail);
+        res.status(500).json({
+          code: 'SERVER_ERROR',
+          error: 'Terim çıkarımı sırasında beklenmeyen bir hata oluştu.',
+          detail,
+          terms: [],
         });
       }
     }

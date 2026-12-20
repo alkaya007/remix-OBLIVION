@@ -30,6 +30,7 @@ export interface TranslateChunkInputV2 {
   title?: string;
   style?: string;
   glossary?: GlossaryRuleV2[];
+  glossaryRules?: string;
   apiKey: string;
   model?: string;
   chapterContext?: string;
@@ -1045,7 +1046,8 @@ function buildSystemInstruction(
   style: TranslationStyleV2,
   glossary: GlossaryRuleV2[],
   withTitleLine: boolean,
-  titleOnly: boolean
+  titleOnly: boolean,
+  glossaryRules?: string
 ): string {
   const parts: string[] = [
     titleOnly
@@ -1064,6 +1066,11 @@ function buildSystemInstruction(
       .map((r) => `${r.find}=${r.replaceWith}`)
       .join(', ');
     parts.push(`Terms: ${compactTerms}`);
+  }
+
+  const trimmedGlossaryRules = typeof glossaryRules === 'string' ? glossaryRules.trim() : '';
+  if (trimmedGlossaryRules) {
+    parts.push(trimmedGlossaryRules);
   }
 
   return parts.join('\n');
@@ -1366,7 +1373,15 @@ export async function translateChunkV2(
   }
 
   const withTitleLine = !titleOnly && cleanTitle.length > 0;
-  const systemInstruction = buildSystemInstruction(style, glossary, withTitleLine, titleOnly);
+  const cleanGlossaryRules =
+    typeof input.glossaryRules === 'string' ? input.glossaryRules.trim().slice(0, 4500) : '';
+  const systemInstruction = buildSystemInstruction(
+    style,
+    glossary,
+    withTitleLine,
+    titleOnly,
+    cleanGlossaryRules || undefined
+  );
 
   const userParts: string[] = [];
   if (cleanContext) {
@@ -1686,3 +1701,272 @@ export async function testTranslationConnectionV2(options: {
     isDailyQuota: exhausted.isDailyQuota,
   };
 }
+
+export type ExtractedGlossaryCategoryV2 = 'character' | 'skill' | 'title' | 'place' | 'other';
+
+export interface ExtractedGlossaryTermV2 {
+  original: string;
+  translated: string;
+  category: ExtractedGlossaryCategoryV2;
+}
+
+export interface ExtractGlossaryInputV2 {
+  apiKey: string;
+  originalText: string;
+  translatedText?: string;
+  existingOriginals?: string[];
+  model?: string;
+}
+
+export interface ExtractGlossaryResultV2 {
+  terms: ExtractedGlossaryTermV2[];
+  usedModel: string;
+  latencyMs: number;
+}
+
+const VALID_GLOSSARY_CATEGORIES_V2 = new Set<ExtractedGlossaryCategoryV2>([
+  'character',
+  'skill',
+  'title',
+  'place',
+  'other',
+]);
+
+function normalizeGlossaryCategoryV2(raw: unknown): ExtractedGlossaryCategoryV2 {
+  const val = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (VALID_GLOSSARY_CATEGORIES_V2.has(val as ExtractedGlossaryCategoryV2)) {
+    return val as ExtractedGlossaryCategoryV2;
+  }
+  if (val.includes('char') || val.includes('karakter') || val.includes('person') || val.includes('name')) {
+    return 'character';
+  }
+  if (val.includes('skill') || val.includes('yetenek') || val.includes('tech') || val.includes('spell') || val.includes('magic')) {
+    return 'skill';
+  }
+  if (val.includes('title') || val.includes('unvan') || val.includes('rank') || val.includes('realm') || val.includes('level')) {
+    return 'title';
+  }
+  if (val.includes('place') || val.includes('mek') || val.includes('loc') || val.includes('sect') || val.includes('clan') || val.includes('guild') || val.includes('world')) {
+    return 'place';
+  }
+  return 'other';
+}
+
+function parseResilientGlossaryJsonV2(rawOutput: string): ExtractedGlossaryTermV2[] {
+  if (!rawOutput || typeof rawOutput !== 'string') return [];
+
+  const cleaned = stripCodeFences(rawOutput).trim();
+  const candidates: string[] = [cleaned];
+  const firstBracket = cleaned.indexOf('[');
+  const lastBracket = cleaned.lastIndexOf(']');
+  if (firstBracket !== -1 && lastBracket > firstBracket) {
+    candidates.push(cleaned.slice(firstBracket, lastBracket + 1));
+  }
+
+  for (const candidate of candidates) {
+    try {
+      const parsed: unknown = JSON.parse(candidate);
+      const arr = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === 'object' && Array.isArray((parsed as { terms?: unknown[] }).terms)
+          ? (parsed as { terms: unknown[] }).terms
+          : null;
+      if (!arr) continue;
+
+      const seen = new Set<string>();
+      const out: ExtractedGlossaryTermV2[] = [];
+      for (const item of arr) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        const original = String(rec.original ?? rec.source ?? rec.term ?? '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 100);
+        const translated = String(rec.translated ?? rec.turkish ?? rec.target ?? '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 120);
+        if (original.length < 2 || translated.length < 1) continue;
+        const key = original.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({
+          original,
+          translated,
+          category: normalizeGlossaryCategoryV2(rec.category),
+        });
+        if (out.length >= 35) break;
+      }
+      return out;
+    } catch {
+      // Try next candidate
+    }
+  }
+  return [];
+}
+
+/**
+ * Completely isolated glossary term extraction helper.
+ * Never alters translation prompts or throws parse failures.
+ */
+export async function extractGlossaryTermsV2(
+  input: ExtractGlossaryInputV2
+): Promise<ExtractGlossaryResultV2> {
+  const startedAt = Date.now();
+  const cleanOriginal = stripHtmlAndNoiseForTranslation(input.originalText || '').slice(0, 4200);
+  const cleanTranslated = input.translatedText
+    ? stripHtmlAndNoiseForTranslation(input.translatedText).slice(0, 4200)
+    : '';
+
+  if (!cleanOriginal) {
+    return { terms: [], usedModel: 'none', latencyMs: 1 };
+  }
+
+  const existingList = Array.isArray(input.existingOriginals)
+    ? input.existingOriginals
+        .map((s) => (typeof s === 'string' ? s.trim() : ''))
+        .filter(Boolean)
+        .slice(0, 100)
+    : [];
+
+  const systemInstruction = [
+    'Sen bir web roman (light novel / fantastik / wuxia / LitRPG) terim sözlüğü çıkarıcısısın.',
+    'Görev: Verilen bölüm metninden yalnızca tekrar edebilecek önemli özel isimleri, yetenek/büyü adlarını, unvan/rütbe/âlem adlarını ve mekân/tarikat/klan adlarını çıkar.',
+    'Sıradan günlük kelimeleri, zamirleri, genel fiilleri veya genel cümleleri ASLA ekleme.',
+    'Sadece geçerli bir JSON dizisi döndür: [{"original":"...","translated":"...","category":"character|skill|title|place|other"}].',
+    'En fazla 25 yüksek kaliteli terim çıkar. Açıklama veya markdown ekleme.',
+  ].join('\n');
+
+  const userParts: string[] = [];
+  if (existingList.length > 0) {
+    userParts.push(
+      `Zaten sözlükte kayıtlı terimler (bunları tekrar etme): ${existingList.join(', ')}`
+    );
+  }
+  if (cleanTranslated) {
+    userParts.push(
+      'Aşağıda bölümün ORİJİNAL metni ve mevcut TÜRKÇE çevirisi verilmiştir. Metinlerde geçen özel isimlerin/terimlerin mevcut Türkçe karşılıklarını doğru şekilde eşleştir:\n\n' +
+        `--- ORİJİNAL ---\n${cleanOriginal}\n\n--- TÜRKÇE ---\n${cleanTranslated}`
+    );
+  } else {
+    userParts.push(
+      'Aşağıdaki ORİJİNAL bölüm metnindeki önemli özel isimleri, yetenekleri, unvanları ve mekân/tarikat adlarını çıkarıp tutarlı Türkçe karşılıklar öner:\n\n' +
+        cleanOriginal
+    );
+  }
+  const userPrompt = userParts.join('\n\n');
+
+  // 1. Primary path: Interactions API (gemini-helium) per modern @google/genai SDK pattern
+  const interactionsAi = new GoogleGenAI({
+    apiKey: input.apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+
+  try {
+    const interaction = await runWithAbortTimeout(25_000, () =>
+      interactionsAi.interactions.create({
+        model: 'gemini-helium',
+        input: userPrompt,
+        system_instruction: systemInstruction,
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                original: { type: 'string' },
+                translated: { type: 'string' },
+                category: {
+                  type: 'string',
+                  enum: ['character', 'skill', 'title', 'place', 'other'],
+                },
+              },
+              required: ['original', 'translated', 'category'],
+            },
+          },
+        },
+      })
+    );
+
+    const rawOutputs = (interaction as { outputs?: Array<{ type?: string; text?: unknown }> })
+      ?.outputs;
+    const textOutputs = Array.isArray(rawOutputs)
+      ? rawOutputs
+          .filter(
+            (o): o is { type: string; text: string } =>
+              Boolean(o) && o.type === 'text' && typeof o.text === 'string'
+          )
+          .map((o) => o.text)
+          .join('\n')
+      : '';
+
+    const terms = parseResilientGlossaryJsonV2(textOutputs);
+    return {
+      terms,
+      usedModel: 'gemini-helium',
+      latencyMs: Math.max(1, Date.now() - startedAt),
+    };
+  } catch (heliumErr) {
+    const classified = classifyGeminiError(heliumErr, 'gemini-helium');
+    if (classified.code === 'INVALID_KEY' || classified.code === 'RATE_LIMIT') {
+      throw classified;
+    }
+    // Otherwise fall through to discovered user-key text models (e.g. if key lacks helium access)
+  }
+
+  // 2. Fallback path: user's discovered Gemini text models (same safe client as translateChunkV2)
+  const discoveredModels = await discoverAvailableTextModels(input.apiKey);
+  const models = buildCandidateModelsForExecution(
+    input.apiKey,
+    discoveredModels,
+    input.model,
+    2
+  );
+  const fallbackAi = new GoogleGenAI({
+    apiKey: input.apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+
+  let lastErr: TranslationServiceError | null = null;
+  for (const model of models) {
+    try {
+      const response = await generateTranslationWithModel({
+        ai: fallbackAi,
+        model,
+        systemInstruction,
+        userContents: userPrompt,
+        timeoutMs: 25_000,
+      });
+      const terms = parseResilientGlossaryJsonV2(response.text || '');
+      return {
+        terms,
+        usedModel: model,
+        latencyMs: Math.max(1, Date.now() - startedAt),
+      };
+    } catch (err) {
+      const classified = classifyGeminiError(err, model);
+      lastErr = classified;
+      if (classified.code === 'MODEL_NOT_FOUND') {
+        markModelNotFound(input.apiKey, model);
+      }
+      if (classified.code === 'INVALID_KEY' || classified.code === 'RATE_LIMIT') {
+        throw classified;
+      }
+    }
+  }
+
+  if (lastErr) {
+    throw lastErr;
+  }
+
+  return {
+    terms: [],
+    usedModel: 'none',
+    latencyMs: Math.max(1, Date.now() - startedAt),
+  };
+}
+

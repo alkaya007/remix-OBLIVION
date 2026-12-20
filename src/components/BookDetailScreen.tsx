@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
+  BookA,
   Bookmark,
   BookOpen,
   Check,
@@ -42,6 +43,8 @@ import type {
 } from '../types';
 import { useBackHistory } from '../utils/backHistory';
 import { useBookCoverState } from '../utils/useBookCoverUrl';
+import { getBookGlossary, subscribeBookGlossary } from '../services/autoGlossary';
+import { AutoGlossaryModal } from './AutoGlossaryModal';
 import { BackgroundDownloadBanner } from './BackgroundDownloadBanner';
 import { BookSearchModal } from './BookSearchModal';
 import { ProgressHistoryModal } from './ProgressHistoryModal';
@@ -200,6 +203,10 @@ export function BookDetailScreen({
   const [searchOpen, setSearchOpen] = useState(false);
   const [historyModalOpen, setHistoryModalOpen] = useState(false);
   const [historyCount, setHistoryCount] = useState(0);
+  const [autoGlossaryOpen, setAutoGlossaryOpen] = useState(false);
+  const [autoGlossaryCount, setAutoGlossaryCount] = useState(
+    () => getBookGlossary(book.id).entries.length
+  );
   const [recapOpen, setRecapOpen] = useState(false);
   const [recapLoading, setRecapLoading] = useState(false);
   const [recapData, setRecapData] = useState<RecapResult | null>(null);
@@ -243,7 +250,19 @@ export function BookDetailScreen({
 
   useBackHistory('detail-search', !isUnderlay && searchOpen, () => setSearchOpen(false));
   useBackHistory('detail-history', !isUnderlay && historyModalOpen, () => setHistoryModalOpen(false));
+  useBackHistory('detail-auto-glossary', !isUnderlay && autoGlossaryOpen, () =>
+    setAutoGlossaryOpen(false)
+  );
   useBackHistory('detail-recap', !isUnderlay && recapOpen, () => setRecapOpen(false));
+
+  useEffect(() => {
+    setAutoGlossaryCount(getBookGlossary(book.id).entries.length);
+    return subscribeBookGlossary((changedBookId) => {
+      if (!changedBookId || changedBookId === book.id) {
+        setAutoGlossaryCount(getBookGlossary(book.id).entries.length);
+      }
+    });
+  }, [book.id]);
 
   useEffect(() => {
     setTitle(book.title);
@@ -456,7 +475,7 @@ export function BookDetailScreen({
   triggerSlideToReaderRef.current = triggerSlideToReader;
   canSwipeToReaderRef.current =
     !isUnderlay && ((book.totalChapters || 0) > 0 || chaptersList.length > 0);
-  isOverlayOpenRef.current = searchOpen || historyModalOpen || recapOpen;
+  isOverlayOpenRef.current = searchOpen || historyModalOpen || recapOpen || autoGlossaryOpen;
 
   // Stuck-proof left-swipe gesture ("a efekti") from Book Details -> Last Read Chapter in Reader
   useEffect(() => {
@@ -1324,6 +1343,23 @@ export function BookDetailScreen({
               onShowToast={onShowToast}
             />
 
+            <button
+              type="button"
+              onClick={() => setAutoGlossaryOpen(true)}
+              className="min-h-[44px] w-full px-4 py-2.5 rounded-xl bg-[#12101E]/85 hover:bg-[#1A172B] border border-[#2A2442] hover:border-[#8B5CF6]/55 cream:bg-[#F3EDE2] cream:hover:bg-[#EBE2D3] cream:border-[#E2D8C8] cream:hover:border-[#7C3AED]/55 neon-green:bg-[#0E1713] neon-green:hover:bg-[#14221C] neon-green:border-[#00E676]/25 neon-green:hover:border-[#00E676]/55 text-sm font-medium text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#ECFDF5] flex items-center justify-between gap-2 transition-colors"
+            >
+              <span className="inline-flex items-center gap-2 min-w-0">
+                <BookA
+                  className="w-4 h-4 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0"
+                  aria-hidden="true"
+                />
+                <span className="truncate">Otomatik Terim Sözlüğü</span>
+              </span>
+              <span className="px-2 py-0.5 rounded-md text-[11px] font-semibold tabular-nums shrink-0 bg-[#8B5CF6]/18 text-[#C4B5FD] cream:bg-[#7C3AED]/12 cream:text-[#6D28D9] neon-green:bg-[#00E676]/14 neon-green:text-[#00E676]">
+                {autoGlossaryCount} terim
+              </span>
+            </button>
+
             {recapAvailable && (
               <button
                 type="button"
@@ -1550,6 +1586,15 @@ export function BookDetailScreen({
           onShowToast?.('Okuma ilerlemesi 1. bölüme sıfırlandı.');
         }}
         onClose={() => setHistoryModalOpen(false)}
+      />
+
+      <AutoGlossaryModal
+        open={autoGlossaryOpen}
+        bookId={book.id}
+        bookTitle={title || book.title}
+        chapters={chaptersList}
+        onClose={() => setAutoGlossaryOpen(false)}
+        onShowToast={onShowToast}
       />
     </section>
   );

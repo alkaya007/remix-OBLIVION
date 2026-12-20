@@ -2,6 +2,12 @@ import type { Book, BookTermRule, ChapterContent, ChapterMeta, TranslationStyleI
 import { apiFetch } from '../utils/apiAuth';
 import { sanitizeChapterHtml } from '../utils/htmlSanitizer';
 import { recordApiTelemetry } from './apiTelemetry';
+import {
+  buildGlossaryPromptBlock,
+  extractGlossaryFromChapter,
+  getBookGlossary,
+  upsertGlossaryEntries
+} from './autoGlossary';
 import { buildAndDownloadBookEpub } from './backgroundScraper';
 import * as FenrirDB from './db';
 import {
@@ -950,6 +956,7 @@ async function postTranslateChunkRequest(params: {
   titleOnly?: boolean;
   style: TranslationStyleId;
   glossary: Array<{ find: string; replaceWith: string }>;
+  glossaryRules?: string;
   apiKey?: string;
   model?: string;
   chapterContext?: string;
@@ -983,6 +990,7 @@ async function postTranslateChunkRequest(params: {
         ...(params.titleOnly ? { titleOnly: true } : {}),
         style: params.style,
         glossary: params.glossary,
+        ...(params.glossaryRules ? { glossaryRules: params.glossaryRules } : {}),
         ...(params.apiKey ? { apiKey: params.apiKey } : {}),
         ...(params.model && params.model !== 'auto' ? { model: params.model } : {}),
         ...(params.chapterContext ? { chapterContext: params.chapterContext } : {})
@@ -1307,7 +1315,35 @@ async function selectActiveApiKeyForAttempt(
   });
 }
 
+function triggerPostTranslationGlossaryExtract(
+  bookId: string,
+  originalHtml: string,
+  translatedHtml: string
+): void {
+  try {
+    const bookGlossary = getBookGlossary(bookId);
+    if (!bookGlossary.autoExtractAfterTranslate) return;
+    void extractGlossaryFromChapter({
+      originalContent: originalHtml,
+      translatedContent: translatedHtml,
+      existingEntries: bookGlossary.entries,
+      throwOnError: false
+    })
+      .then((terms) => {
+        if (terms.length > 0) {
+          upsertGlossaryEntries(bookId, terms);
+        }
+      })
+      .catch(() => {
+        // Fault isolation: background glossary extraction must never affect translation
+      });
+  } catch {
+    // Fault isolation
+  }
+}
+
 async function translateChunkWithRecovery(params: {
+  bookId?: string;
   text: string;
   title?: string;
   titleOnly?: boolean;
@@ -1368,12 +1404,24 @@ async function translateChunkWithRecovery(params: {
 
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     try {
+      let autoGlossaryRules: string | undefined;
+      try {
+        if (params.bookId) {
+          const sourceForMatch = [params.title || '', params.text || ''].filter(Boolean).join('\n');
+          const built = buildGlossaryPromptBlock(params.bookId, sourceForMatch);
+          if (built) autoGlossaryRules = built;
+        }
+      } catch {
+        // Fault isolation: never affect translation
+      }
+
       const res = await postTranslateChunkRequest({
         text: params.text,
         title: params.title,
         titleOnly: params.titleOnly,
         style: params.style,
         glossary: params.glossary,
+        glossaryRules: autoGlossaryRules,
         apiKey: keyEntry?.key,
         model: modelForAttempt,
         chapterContext: params.chapterContext,
@@ -1906,6 +1954,7 @@ async function runTranslationRequest(req: QueuedTranslationRequest): Promise<voi
         });
 
         const chunkResult = await translateChunkWithRecovery({
+          bookId: book.id,
           text: core,
           title: attachTitle,
           style,
@@ -1940,6 +1989,7 @@ async function runTranslationRequest(req: QueuedTranslationRequest): Promise<voi
         try {
           const titleGlossary = filterRelevantGlossaryForChunk(glossary, '', sourceTitle);
           const titleRes = await translateChunkWithRecovery({
+            bookId: book.id,
             text: '',
             title: sourceTitle,
             titleOnly: true,
@@ -1971,6 +2021,8 @@ async function runTranslationRequest(req: QueuedTranslationRequest): Promise<voi
       await FenrirDB.saveTranslatedChapter(book.id, chapterIndex, finalTitle, finalHtml, {
         originalWordCount
       });
+
+      triggerPostTranslationGlossaryExtract(book.id, sourceHtml, finalHtml);
 
       const freshProg = await FenrirDB.getBookTranslationProgress(book.id);
       bookDoneCount = freshProg.translatedCount;
@@ -2680,6 +2732,7 @@ export async function retranslateSingleChapter(
       });
 
       const chunkResult = await translateChunkWithRecovery({
+        bookId: book.id,
         text: core,
         title: attachTitle,
         style,
@@ -2731,6 +2784,7 @@ export async function retranslateSingleChapter(
           statusText: 'Başlık çevriliyor...'
         });
         const titleRes = await translateChunkWithRecovery({
+          bookId: book.id,
           text: '',
           title: sourceTitle,
           titleOnly: true,
@@ -2768,6 +2822,8 @@ export async function retranslateSingleChapter(
     await FenrirDB.saveTranslatedChapter(book.id, chapterIndex, finalTitle, finalHtml, {
       originalWordCount
     });
+
+    triggerPostTranslationGlossaryExtract(book.id, sourceHtml, finalHtml);
 
     emitBookTranslated({ bookId: book.id, chapterIndex });
 
