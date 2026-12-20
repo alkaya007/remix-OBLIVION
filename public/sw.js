@@ -322,7 +322,9 @@ self.addEventListener('install', (event) => {
       } catch {
         // Install completes tolerantly
       }
-      await self.skipWaiting();
+      // Do NOT call self.skipWaiting() automatically:
+      // First-time installs activate immediately; updates stay silently in 'waiting'
+      // until the user taps "Güncelle ve Yenile" or restarts the app cleanly.
     })()
   );
 });
@@ -359,6 +361,10 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('message', (event) => {
   const data = event && event.data;
   if (!data || typeof data !== 'object') return;
+  if (data.type === 'SKIP_WAITING') {
+    void self.skipWaiting();
+    return;
+  }
   if (data.type === 'OBLIVION_ENSURE_APP_SHELL' && Array.isArray(data.urls)) {
     event.waitUntil(
       (async () => {

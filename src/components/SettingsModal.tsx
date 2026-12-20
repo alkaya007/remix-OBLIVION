@@ -297,6 +297,8 @@ export function SettingsModal({
   );
   const [telemetryNowMs, setTelemetryNowMs] = useState<number>(() => Date.now());
   const [offlineSwStatus, setOfflineSwStatus] = useState<string>('Çevrimdışı Mod: Bekleniyor');
+  const [hasWaitingSwUpdate, setHasWaitingSwUpdate] = useState<boolean>(false);
+  const [applyingSwUpdate, setApplyingSwUpdate] = useState<boolean>(false);
 
   const fetchPoolStatus = useCallback(async () => {
     try {
@@ -379,6 +381,7 @@ export function SettingsModal({
           (await navigator.serviceWorker.getRegistration('/')) ||
           (await navigator.serviceWorker.getRegistration());
         const isActive = Boolean(reg?.active || navigator.serviceWorker.controller);
+        const waitingWorker = reg?.waiting || null;
 
         let hasCachedIndex = false;
         let hasCachedBundles = false;
@@ -400,9 +403,16 @@ export function SettingsModal({
         }
 
         if (swCheckCancelled) return;
+        setHasWaitingSwUpdate(Boolean(waitingWorker));
         if (isActive && hasCachedIndex && hasCachedBundles) {
-          setOfflineSwStatus(`Çevrimdışı Mod: Hazır (SW v6 · ${cachedFileCount} dosya)`);
-        } else if (reg?.installing || reg?.waiting) {
+          setOfflineSwStatus(
+            waitingWorker
+              ? `Çevrimdışı Mod: Hazır (SW v6 · ${cachedFileCount} dosya · yeni sürüm hazır)`
+              : `Çevrimdışı Mod: Hazır (SW v6 · ${cachedFileCount} dosya)`
+          );
+        } else if (waitingWorker) {
+          setOfflineSwStatus('Çevrimdışı Mod: Yeni sürüm güncellemeye hazır');
+        } else if (reg?.installing) {
           setOfflineSwStatus('Çevrimdışı Mod: Bekleniyor (SW v6 kuruluyor)');
         } else if (!isActive) {
           setOfflineSwStatus('Çevrimdışı Mod: Bekleniyor (SW etkin değil)');
@@ -425,8 +435,27 @@ export function SettingsModal({
     const onControllerChange = () => {
       void inspectOfflineSwStatus();
     };
+    let trackedReg: ServiceWorkerRegistration | null = null;
+    const onUpdateFound = () => {
+      const installing = trackedReg?.installing;
+      if (!installing) return;
+      installing.addEventListener('statechange', () => {
+        if (installing.state === 'installed' || installing.state === 'activated') {
+          void inspectOfflineSwStatus();
+        }
+      });
+    };
+
     if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
       navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
+      void navigator.serviceWorker
+        .getRegistration('/')
+        .then((reg) => {
+          if (swCheckCancelled || !reg) return;
+          trackedReg = reg;
+          reg.addEventListener('updatefound', onUpdateFound);
+        })
+        .catch(() => {});
     }
 
     return () => {
@@ -434,10 +463,46 @@ export function SettingsModal({
       if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
         navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
       }
+      if (trackedReg) {
+        trackedReg.removeEventListener('updatefound', onUpdateFound);
+      }
       unsubPool();
       unsubTelemetry();
     };
   }, [fetchPoolStatus, fetchStorageOverview, open]);
+
+  const handleApplySwUpdate = useCallback(async () => {
+    if (applyingSwUpdate || typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
+      return;
+    }
+    setApplyingSwUpdate(true);
+    try {
+      const reg =
+        (await navigator.serviceWorker.getRegistration('/')) ||
+        (await navigator.serviceWorker.getRegistration());
+      const waiting = reg?.waiting;
+      if (!waiting) {
+        setHasWaitingSwUpdate(false);
+        setApplyingSwUpdate(false);
+        return;
+      }
+
+      let reloaded = false;
+      const triggerSingleReload = () => {
+        if (reloaded) return;
+        reloaded = true;
+        window.location.reload();
+      };
+
+      navigator.serviceWorker.addEventListener('controllerchange', triggerSingleReload, {
+        once: true
+      });
+      waiting.postMessage({ type: 'SKIP_WAITING' });
+      window.setTimeout(triggerSingleReload, 1500);
+    } catch {
+      setApplyingSwUpdate(false);
+    }
+  }, [applyingSwUpdate]);
 
   // Keep GlobalTts chime toggle synced without violating Rules of Hooks
   useEffect(() => {
@@ -1539,9 +1604,25 @@ export function SettingsModal({
 
               <PWAInstallButton variant="card" />
 
-              <p className="pt-1 pb-2 text-center text-[11px] text-[#94A3B8]/75 cream:text-[#6B6056]/80 neon-green:text-[#8AA696]/80 truncate">
-                {offlineSwStatus}
-              </p>
+              <div className="pt-1 pb-2 flex flex-col items-center gap-2">
+                <p className="text-center text-[11px] text-[#94A3B8]/75 cream:text-[#6B6056]/80 neon-green:text-[#8AA696]/80 truncate max-w-full">
+                  {offlineSwStatus}
+                </p>
+                {hasWaitingSwUpdate && (
+                  <button
+                    type="button"
+                    disabled={applyingSwUpdate}
+                    onClick={() => void handleApplySwUpdate()}
+                    className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shadow-[0_0_14px_rgba(139,92,246,0.28)] transition-all"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 shrink-0 ${applyingSwUpdate ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>{applyingSwUpdate ? 'Güncelleniyor...' : 'Güncelle ve Yenile'}</span>
+                  </button>
+                )}
+              </div>
             </div>
 
             <div

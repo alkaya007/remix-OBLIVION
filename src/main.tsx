@@ -17,31 +17,10 @@ import { requestPersistentStorage } from './services/db';
 import './utils/theme';
 import './index.css';
 
-const PRELOAD_RELOAD_GUARD_KEY = 'oblivion_vite_preload_reload_at';
-const PRELOAD_RELOAD_COOLDOWN_MS = 30_000;
-
 if (typeof window !== 'undefined') {
+  // Never auto-reload the page on preload errors; keep active reading/TTS session undisturbed
   window.addEventListener('vite:preloadError', (event) => {
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      event.preventDefault();
-      return;
-    }
-    try {
-      const lastReloadAt = Number(
-        window.sessionStorage.getItem(PRELOAD_RELOAD_GUARD_KEY) || '0'
-      );
-      if (
-        Number.isFinite(lastReloadAt) &&
-        Date.now() - lastReloadAt < PRELOAD_RELOAD_COOLDOWN_MS
-      ) {
-        return;
-      }
-      window.sessionStorage.setItem(PRELOAD_RELOAD_GUARD_KEY, String(Date.now()));
-    } catch {
-      return;
-    }
     event.preventDefault();
-    window.location.reload();
   });
 
   void requestPersistentStorage()
