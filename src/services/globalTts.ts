@@ -348,6 +348,8 @@ class GlobalTtsController {
         this.chapterLoadCounter++;
         if (this.session) {
           this.session = { ...this.session, status: 'paused' };
+          this.updateMediaSessionMetadata(this.session);
+          FenrirMediaSession.setPlaybackState('paused');
         }
         this.persistCurrentSessionProgress();
         this.emit();
@@ -357,9 +359,15 @@ class GlobalTtsController {
           this.confirmWakeCheckAndContinue();
           return;
         }
-        if (this.session && this.session.status !== 'playing') {
-          this.playOrResume();
+        if (!this.session) return;
+        if (FenrirTTS.isEffectivelyPlaying()) {
+          this.session = { ...this.session, status: 'playing' };
+          this.updateMediaSessionMetadata(this.session);
+          FenrirMediaSession.setPlaybackState('playing');
+          this.emit();
+          return;
         }
+        this.playOrResume();
       }
     });
 
@@ -1428,10 +1436,11 @@ class GlobalTtsController {
     }
     if (!this.session) return;
     const now = Date.now();
-    if (this.session.status === 'playing') {
+    // Only skip if both session AND underlying audio engine are genuinely playing
+    if (this.session.status === 'playing' && FenrirTTS.isEffectivelyPlaying()) {
       return;
     }
-    if (now - this.lastPlayCommandAt < 300) {
+    if (now - this.lastPlayCommandAt < 250) {
       return;
     }
     const currentMeta = this.session.chaptersList[this.session.chapterIndex];
@@ -1448,8 +1457,8 @@ class GlobalTtsController {
     this.lastPlayCommandAt = now;
     this.playbackEpoch++;
 
-    FenrirTTS.primePlayback();
     FenrirTTS.setActiveBookId(this.session.bookId);
+    this.updateMediaSessionMetadata(this.session);
 
     // Ensure FenrirTTS currently holds this session's exact sentences & paragraph mapping
     if (FenrirTTS.getSentences() !== this.session.sentences) {
@@ -1459,7 +1468,13 @@ class GlobalTtsController {
       );
     }
 
-    FenrirTTS.playFromSentence(this.session.currentSentenceIndex);
+    // Fast path: resume directly from preserved paused <audio> if ready, otherwise safe canonical replay
+    FenrirTTS.resume(this.session.currentSentenceIndex);
+    this.session = {
+      ...this.session,
+      status: 'playing'
+    };
+    this.emit();
   }
 
   pause(): void {
@@ -1468,7 +1483,11 @@ class GlobalTtsController {
       return;
     }
     const now = Date.now();
-    if (this.session?.status === 'paused' && now - this.lastPauseCommandAt < 300) {
+    if (
+      this.session?.status === 'paused' &&
+      !FenrirTTS.isEffectivelyPlaying() &&
+      now - this.lastPauseCommandAt < 250
+    ) {
       return;
     }
     this.lastPauseCommandAt = now;
@@ -1482,6 +1501,9 @@ class GlobalTtsController {
         ...this.session,
         status: 'paused'
       };
+      // Keep active MediaSession metadata + 'paused' state (NEVER 'none') so headset Play stays bound
+      this.updateMediaSessionMetadata(this.session);
+      FenrirMediaSession.setPlaybackState('paused');
     }
     this.persistCurrentSessionProgress();
     this.emit();

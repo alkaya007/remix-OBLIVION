@@ -60,6 +60,7 @@ class MediaSessionManager {
   private lastMetadata: MediaSessionMetadataInput | null = null;
   private lastAppliedMetadataSignature: string | null = null;
   private lastPositionState: MediaSessionPositionInput | null = null;
+  private lastAvrcpPlayPauseAt = 0;
 
   private startTickTimer(): void {
     if (typeof window === 'undefined' || this.tickTimerId !== null) return;
@@ -104,14 +105,37 @@ class MediaSessionManager {
         void this.acquireWakeLock();
       }
 
-      if (this.currentPlaybackState !== 'playing' && !this.transitioningChapter) return;
+      if (
+        this.currentPlaybackState !== 'playing' &&
+        this.currentPlaybackState !== 'paused' &&
+        !this.transitioningChapter
+      ) {
+        return;
+      }
 
       this.registerMediaSessionHandlers();
-      this.reinforcePlayingState();
+      if (this.lastMetadata && typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+        if (navigator.mediaSession.metadata === null) {
+          this.updateMetadata(this.lastMetadata);
+        }
+      }
+      if (this.currentPlaybackState === 'playing' || this.transitioningChapter) {
+        this.reinforcePlayingState();
+      } else if (this.currentPlaybackState === 'paused') {
+        if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+          try {
+            navigator.mediaSession.playbackState = 'paused';
+          } catch {
+            // Ignore
+          }
+        }
+      }
       if (this.lastPositionState) {
         this.updatePositionState(this.lastPositionState);
       }
-      this.emitKeepAliveTicks();
+      if (this.currentPlaybackState === 'playing' || this.transitioningChapter) {
+        this.emitKeepAliveTicks();
+      }
     });
   }
 
@@ -183,11 +207,22 @@ class MediaSessionManager {
     };
 
     // Always keep core AVRCP / lock-screen handlers registered (never set to null)
-    // so Android Bluetooth headsets never lose command routing during transitions or wake checks.
+    // so Android Bluetooth headsets never lose command routing during transitions, pauses, or wake checks.
+    // 250ms AVRCP bounce protection prevents single-tap headsets from firing duplicate play/pause toggles.
     bind('play', () => {
+      const now = Date.now();
+      if (now - this.lastAvrcpPlayPauseAt < 250) {
+        return;
+      }
+      this.lastAvrcpPlayPauseAt = now;
       this.handlers.onPlay?.();
     });
     bind('pause', () => {
+      const now = Date.now();
+      if (now - this.lastAvrcpPlayPauseAt < 250) {
+        return;
+      }
+      this.lastAvrcpPlayPauseAt = now;
       this.handlers.onPause?.();
     });
     bind('stop', () => {
@@ -246,10 +281,17 @@ class MediaSessionManager {
     }
   }
 
-  endChapterTransition(stillPlaying: boolean): void {
+  endChapterTransition(
+    stillPlaying: boolean,
+    fallbackState: 'paused' | 'none' = 'none'
+  ): void {
     this.transitioningChapter = false;
-    if (!stillPlaying && this.currentPlaybackState !== 'paused') {
-      this.setPlaybackState('none');
+    if (!stillPlaying) {
+      if (fallbackState === 'paused' || this.currentPlaybackState === 'paused') {
+        this.setPlaybackState('paused');
+      } else {
+        this.setPlaybackState('none');
+      }
     }
   }
 
@@ -429,12 +471,18 @@ class MediaSessionManager {
     } else if (state === 'paused') {
       this.transitioningChapter = false;
       this.registerMediaSessionHandlers();
+      if (this.lastMetadata) {
+        this.updateMetadata(this.lastMetadata);
+      }
       if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
         try {
           navigator.mediaSession.playbackState = 'paused';
         } catch {
           // Ignore
         }
+      }
+      if (this.lastPositionState) {
+        this.updatePositionState(this.lastPositionState);
       }
       this.stopTickTimer();
       this.releaseWakeLock();

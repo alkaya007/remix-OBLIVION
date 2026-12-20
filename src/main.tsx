@@ -11,7 +11,6 @@ import '@fontsource/plus-jakarta-sans/600.css';
 import '@fontsource/plus-jakarta-sans/700.css';
 import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { requestPersistentStorage } from './services/db';
@@ -65,10 +64,16 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
       },
       { once: true }
     );
-  } else {
-    registerSW({
-      immediate: true
-    });
+  } else if (import.meta.env.PROD) {
+    window.addEventListener(
+      'load',
+      () => {
+        void navigator.serviceWorker
+          .register('/sw.js', { scope: '/', updateViaCache: 'none' })
+          .catch(() => {});
+      },
+      { once: true }
+    );
   }
 }
 
