@@ -35,12 +35,15 @@
           }
         } catch (e) {}
 
-        function showBootError(msg) {
+        var pendingTimer = null;
+
+        function showBootErrorNow(msg) {
           if (window.__OBLIVION_BOOTED__ || window.__oblivionAppMounted) return;
           var root = document.getElementById('root');
           if (!root || root.childNodes.length > 0) return;
           var wrap = document.createElement('div');
           wrap.setAttribute('role', 'alert');
+          wrap.setAttribute('data-oblivion-boot-error', '1');
           wrap.style.cssText = 'min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;font-family:system-ui,-apple-system,sans-serif;background:#09080E;color:#E2E8F0;';
           var card = document.createElement('div');
           card.style.cssText = 'max-width:420px;width:100%;background:#12101E;border:1px solid rgba(239,68,68,0.45);border-radius:16px;padding:20px;box-sizing:border-box;';
@@ -49,7 +52,8 @@
           h.textContent = 'Uygulama Başlatılamadı';
           var p = document.createElement('div');
           p.style.cssText = 'font-size:12px;line-height:1.5;color:#FCA5A5;background:#09080E;border:1px solid #2A2442;border-radius:10px;padding:10px;margin-bottom:14px;word-break:break-word;font-family:monospace;';
-          p.textContent = String(msg || 'Kritik uygulama betiği yüklenemedi.');
+          var netTag = (typeof navigator !== 'undefined' && navigator.onLine === false) ? ' [Çevrimdışı]' : '';
+          p.textContent = String(msg || 'Ana uygulama betiği yüklenemedi.') + netTag;
           var btn = document.createElement('button');
           btn.type = 'button';
           btn.style.cssText = 'width:100%;min-height:42px;border:none;border-radius:12px;background:#8B5CF6;color:#FFFFFF;font-weight:600;font-size:13px;cursor:pointer;';
@@ -62,24 +66,50 @@
           root.appendChild(wrap);
         }
 
+        function scheduleBootError(msg) {
+          if (window.__OBLIVION_BOOTED__ || window.__oblivionAppMounted) return;
+          if (pendingTimer) return;
+          pendingTimer = window.setTimeout(function () {
+            pendingTimer = null;
+            showBootErrorNow(msg);
+          }, 250);
+        }
+
+        function isCriticalAppScript(target) {
+          if (!target || !target.tagName) return false;
+          if (String(target.tagName).toUpperCase() !== 'SCRIPT') return false;
+          var attrSrc = (target.getAttribute && target.getAttribute('src')) || '';
+          var resolvedSrc = target.src || attrSrc;
+          if (!resolvedSrc) return false;
+          try {
+            var parsed = new URL(resolvedSrc, window.location.href);
+            if (parsed.origin !== window.location.origin) return false;
+            return (
+              target.type === 'module' ||
+              parsed.pathname.indexOf('/assets/') === 0 ||
+              parsed.pathname.indexOf('/src/') === 0
+            );
+          } catch (e) {
+            return target.type === 'module';
+          }
+        }
+
         function onBootError(ev) {
           if (window.__OBLIVION_BOOTED__ || window.__oblivionAppMounted) return;
           var target = ev && ev.target;
           if (target && target !== window && target.tagName) {
-            var tag = String(target.tagName).toUpperCase();
-            // Yalnızca kritik SCRIPT yükleme hatalarını yakala; IMG, AUDIO, VIDEO, LINK (icon/manifest) yoksay
-            if (tag !== 'SCRIPT') return;
+            // Kritik olmayan tüm kaynakları (IMG, AUDIO, VIDEO, LINK icon/manifest/font/CSS, harici script) yoksay
+            if (!isCriticalAppScript(target)) return;
             var rawUrl =
-              (target.getAttribute && (target.getAttribute('src') || target.getAttribute('href'))) ||
+              (target.getAttribute && target.getAttribute('src')) ||
               target.src ||
-              target.href ||
-              window.location.href;
-            showBootError(tag + ': ' + rawUrl);
+              window.location.pathname;
+            scheduleBootError('SCRIPT yüklenemedi: ' + rawUrl);
             return;
           }
           if (ev && ev.message) {
             var loc = ev.filename ? ' (' + ev.filename + (ev.lineno ? ':' + ev.lineno : '') + ')' : '';
-            showBootError(ev.message + loc);
+            scheduleBootError('JS Hatası: ' + ev.message + loc);
           }
         }
 
@@ -87,7 +117,7 @@
           if (window.__OBLIVION_BOOTED__ || window.__oblivionAppMounted) return;
           var r = ev && ev.reason;
           var detail = r && r.message ? r.message : String(r || 'Başlatma hatası');
-          showBootError(detail);
+          scheduleBootError('Başlatma Hatası: ' + detail);
         }
 
         window.addEventListener('error', onBootError, true);
@@ -96,6 +126,10 @@
         window.__oblivionDisableBootErrorHandler = function () {
           window.__OBLIVION_BOOTED__ = true;
           window.__oblivionAppMounted = true;
+          if (pendingTimer) {
+            window.clearTimeout(pendingTimer);
+            pendingTimer = null;
+          }
           window.removeEventListener('error', onBootError, true);
           window.removeEventListener('unhandledrejection', onBootRejection);
         };

@@ -60,12 +60,41 @@ if (typeof window !== 'undefined') {
 }
 
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
+  const syncLiveShellAssetsToSw = () => {
+    if (navigator.onLine === false) return;
+    try {
+      const urls = new Set<string>(['/', '/index.html', '/manifest.json']);
+      document.querySelectorAll<HTMLScriptElement>('script[src]').forEach((el) => {
+        const src = el.getAttribute('src');
+        if (src) urls.add(src);
+      });
+      document.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"][href]').forEach((el) => {
+        const href = el.getAttribute('href');
+        if (href) urls.add(href);
+      });
+      void navigator.serviceWorker.ready
+        .then((reg) => {
+          const worker = reg.active || navigator.serviceWorker.controller;
+          worker?.postMessage({
+            type: 'OBLIVION_ENSURE_APP_SHELL',
+            urls: Array.from(urls)
+          });
+        })
+        .catch(() => {});
+    } catch {
+      // Non-fatal
+    }
+  };
+
   const registerAppShellSw = () => {
     void navigator.serviceWorker
       .register('/sw.js', { scope: '/', updateViaCache: 'none' })
       .then((reg) => {
         (window as unknown as { __oblivionSwRegisterError?: string | null }).__oblivionSwRegisterError = null;
-        void reg.update().catch(() => {});
+        if (navigator.onLine !== false) {
+          void reg.update().catch(() => {});
+          syncLiveShellAssetsToSw();
+        }
       })
       .catch((err: unknown) => {
         const reason =
@@ -77,6 +106,8 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
         (window as unknown as { __oblivionSwRegisterError?: string | null }).__oblivionSwRegisterError = reason;
       });
   };
+
+  navigator.serviceWorker.addEventListener('controllerchange', syncLiveShellAssetsToSw);
 
   if (document.readyState === 'complete') {
     registerAppShellSw();
@@ -109,5 +140,6 @@ if (rootEl) {
   bootWin.__OBLIVION_BOOTED__ = true;
   bootWin.__oblivionAppMounted = true;
   bootWin.__oblivionDisableBootErrorHandler?.();
+  rootEl.querySelectorAll('[data-oblivion-boot-error="1"]').forEach((el) => el.remove());
   createRoot(rootEl).render(<RootApp />);
 }

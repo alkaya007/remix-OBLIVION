@@ -1,4 +1,4 @@
-const APP_SHELL_CACHE = 'oblivion-app-shell-v5';
+const APP_SHELL_CACHE = 'oblivion-app-shell-v6';
 const SW_ASSETS_MANIFEST_URL = '/sw-assets.json';
 const STATIC_ASSET_EXT_RE = /\.(?:js|mjs|css|png|jpg|jpeg|svg|ico|webp|woff|woff2|json)$/i;
 const CORE_ASSET_EXT_RE = /\.(?:js|mjs|css)$/i;
@@ -356,6 +356,34 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+self.addEventListener('message', (event) => {
+  const data = event && event.data;
+  if (!data || typeof data !== 'object') return;
+  if (data.type === 'OBLIVION_ENSURE_APP_SHELL' && Array.isArray(data.urls)) {
+    event.waitUntil(
+      (async () => {
+        try {
+          const cache = await caches.open(APP_SHELL_CACHE);
+          const missing = [];
+          for (const rawUrl of data.urls) {
+            const normalized = normalizeLocalAssetUrl(rawUrl);
+            if (!normalized) continue;
+            const hit = await cache.match(normalized, MATCH_OPTIONS);
+            if (!hit) missing.push(normalized);
+          }
+          if (missing.length > 0) {
+            await Promise.allSettled(
+              missing.map((pathname) => fetchAndStoreSingle(cache, pathname))
+            );
+          }
+        } catch {
+          // Non-fatal proactive cache sync
+        }
+      })()
+    );
+  }
+});
+
 self.addEventListener('fetch', (event) => {
   const request = event.request;
   if (!request || request.method !== 'GET') return;
@@ -419,11 +447,22 @@ self.addEventListener('fetch', (event) => {
     request.mode === 'navigate' ||
     (request.destination === 'document' && acceptHeader.includes('text/html'));
 
-  // 1) Page navigation / cold start: Network-First (with timeout) + APP_SHELL_CACHE fallback
+  // 1) Page navigation / cold start: instant cached fallback when offline, Network-First when online
   if (isHtmlNavigation) {
     event.respondWith(
       (async () => {
         const cache = await caches.open(APP_SHELL_CACHE);
+        const matchCachedShell = async () =>
+          (await cache.match('/index.html', MATCH_OPTIONS)) ||
+          (await cache.match('/', MATCH_OPTIONS)) ||
+          (await cache.match(request, MATCH_OPTIONS)) ||
+          (await caches.match('/index.html', MATCH_OPTIONS));
+
+        if (self.navigator && self.navigator.onLine === false) {
+          const instantOffline = await matchCachedShell();
+          if (instantOffline) return instantOffline;
+        }
+
         try {
           const networkResponse = await fetchWithTimeout(request, NAV_FETCH_TIMEOUT_MS);
           if (isValidHtmlResponse(networkResponse)) {
@@ -444,16 +483,10 @@ self.addEventListener('fetch', (event) => {
             );
             return networkResponse;
           }
-          const cachedOnBadStatus =
-            (await cache.match('/index.html')) ||
-            (await cache.match('/')) ||
-            (await cache.match(request, MATCH_OPTIONS));
+          const cachedOnBadStatus = await matchCachedShell();
           return cachedOnBadStatus || networkResponse;
         } catch {
-          const cachedFallback =
-            (await cache.match('/index.html')) ||
-            (await cache.match('/')) ||
-            (await cache.match(request, MATCH_OPTIONS));
+          const cachedFallback = await matchCachedShell();
           if (cachedFallback) {
             return cachedFallback;
           }
@@ -469,7 +502,7 @@ self.addEventListener('fetch', (event) => {
   }
 
   // 2) Same-origin static assets (/assets/*, JS, CSS, fonts, icons, manifest):
-  //    Match pure url.pathname FIRST to bypass crossorigin/cors request-mode mismatches
+  //    Match pure url.pathname FIRST with ignoreSearch + ignoreVary to bypass crossorigin/cors mismatches
   const isStaticUiAsset =
     url.pathname.startsWith('/assets/') || STATIC_ASSET_EXT_RE.test(url.pathname);
   if (!isStaticUiAsset) return;
@@ -482,7 +515,7 @@ self.addEventListener('fetch', (event) => {
     (async () => {
       const cache = await caches.open(APP_SHELL_CACHE);
       const hit =
-        (await cache.match(url.pathname)) ||
+        (await cache.match(url.pathname, MATCH_OPTIONS)) ||
         (await cache.match(request, MATCH_OPTIONS));
 
       if (hit) {
