@@ -299,6 +299,7 @@ export function SettingsModal({
   const [offlineSwStatus, setOfflineSwStatus] = useState<string>('Çevrimdışı Mod: Bekleniyor');
   const [hasWaitingSwUpdate, setHasWaitingSwUpdate] = useState<boolean>(false);
   const [applyingSwUpdate, setApplyingSwUpdate] = useState<boolean>(false);
+  const [refreshingApp, setRefreshingApp] = useState<boolean>(false);
 
   const fetchPoolStatus = useCallback(async () => {
     try {
@@ -503,6 +504,55 @@ export function SettingsModal({
       setApplyingSwUpdate(false);
     }
   }, [applyingSwUpdate]);
+
+  const handleManualAppRefresh = useCallback(async () => {
+    if (refreshingApp || applyingSwUpdate) return;
+    setRefreshingApp(true);
+
+    let reloaded = false;
+    const triggerSingleReload = () => {
+      if (reloaded) return;
+      reloaded = true;
+      window.location.reload();
+    };
+
+    try {
+      const isOnline = typeof navigator !== 'undefined' ? navigator.onLine !== false : true;
+      if (isOnline && typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        const reg =
+          (await navigator.serviceWorker.getRegistration('/')) ||
+          (await navigator.serviceWorker.getRegistration());
+
+        if (reg?.waiting) {
+          navigator.serviceWorker.addEventListener('controllerchange', triggerSingleReload, {
+            once: true
+          });
+          reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+          window.setTimeout(triggerSingleReload, 1200);
+          return;
+        }
+
+        if (reg) {
+          await Promise.race([
+            reg.update().catch(() => {}),
+            new Promise<void>((resolve) => window.setTimeout(resolve, 1500))
+          ]);
+          if (reg.waiting) {
+            navigator.serviceWorker.addEventListener('controllerchange', triggerSingleReload, {
+              once: true
+            });
+            reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+            window.setTimeout(triggerSingleReload, 1200);
+            return;
+          }
+        }
+      }
+    } catch {
+      // Offline or restricted SW context: safely reload from cached app shell without touching stored data
+    }
+
+    triggerSingleReload();
+  }, [applyingSwUpdate, refreshingApp]);
 
   // Keep GlobalTts chime toggle synced without violating Rules of Hooks
   useEffect(() => {
@@ -1604,24 +1654,48 @@ export function SettingsModal({
 
               <PWAInstallButton variant="card" />
 
-              <div className="pt-1 pb-2 flex flex-col items-center gap-2">
+              <div className="pt-1 pb-2 flex flex-col items-center gap-2.5">
                 <p className="text-center text-[11px] text-[#94A3B8]/75 cream:text-[#6B6056]/80 neon-green:text-[#8AA696]/80 truncate max-w-full">
                   {offlineSwStatus}
                 </p>
-                {hasWaitingSwUpdate && (
+                <div className="flex flex-wrap items-center justify-center gap-2 w-full">
+                  {hasWaitingSwUpdate && (
+                    <button
+                      type="button"
+                      disabled={applyingSwUpdate || refreshingApp}
+                      onClick={() => void handleApplySwUpdate()}
+                      className="min-h-[44px] px-4 py-2 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] neon-green:from-[#00E676] neon-green:to-[#2DD4BF] neon-green:text-[#04130B] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shadow-[0_0_14px_rgba(139,92,246,0.28)] transition-all"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 shrink-0 ${applyingSwUpdate ? 'animate-spin' : ''}`}
+                        aria-hidden="true"
+                      />
+                      <span>{applyingSwUpdate ? 'Güncelleniyor...' : 'Güncelle ve Yenile'}</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
-                    disabled={applyingSwUpdate}
-                    onClick={() => void handleApplySwUpdate()}
-                    className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shadow-[0_0_14px_rgba(139,92,246,0.28)] transition-all"
+                    disabled={refreshingApp || applyingSwUpdate}
+                    onClick={() => void handleManualAppRefresh()}
+                    className={`min-h-[44px] px-4 py-2 rounded-xl border text-xs font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-60 transition-colors ${
+                      isOledTheme
+                        ? 'bg-[#08070D] hover:bg-[#12101E] border-[#2A2442] text-[#E2E8F0]'
+                        : 'bg-[#12101E] hover:bg-[#1A172B] border-[#2A2442] text-[#E2E8F0] cream:bg-[#FFFFFF] cream:hover:bg-[#EFE7DA] cream:border-[#D8CCB8] cream:text-[#241E1A] neon-green:bg-[#0E1713] neon-green:hover:bg-[#13201A] neon-green:border-[#00E676]/30 neon-green:text-[#E8F3EC]'
+                    }`}
                   >
                     <RefreshCw
-                      className={`w-3.5 h-3.5 shrink-0 ${applyingSwUpdate ? 'animate-spin' : ''}`}
+                      className={`w-3.5 h-3.5 shrink-0 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] ${
+                        refreshingApp ? 'animate-spin' : ''
+                      }`}
                       aria-hidden="true"
                     />
-                    <span>{applyingSwUpdate ? 'Güncelleniyor...' : 'Güncelle ve Yenile'}</span>
+                    <span>{refreshingApp ? 'Yenileniyor...' : 'Uygulamayı Yenile'}</span>
                   </button>
-                )}
+                </div>
+                <p className="text-center text-[10.5px] text-[#64748B] cream:text-[#8C7F73] neon-green:text-[#8AA696]/75 max-w-[320px] leading-snug">
+                  Yalnızca arayüzü yeniler; kitaplarınız, ayarlarınız, istatistikleriniz ve çevrimdışı ses önbelleğiniz korunur.
+                </p>
               </div>
             </div>
 

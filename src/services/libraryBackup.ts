@@ -10,6 +10,16 @@ import {
   getLocalGeminiRawKeys,
   importLocalGeminiKeysFromBackup
 } from './localKeyPool';
+import {
+  exportReadingStatsBackup,
+  importReadingStatsBackup,
+  type ReadingStatsBackupPayload
+} from './readingStats';
+import {
+  exportAllBookGlossaries,
+  importAllBookGlossaries,
+  type BookGlossary
+} from './autoGlossary';
 import type {
   Book,
   BookProgressHistoryRecord,
@@ -58,6 +68,8 @@ export interface ParsedLibraryBackup {
   progressHistory?: BookProgressHistoryRecord[];
   pronunciationRules?: PronunciationRule[];
   romanNumeralsEnabled?: boolean;
+  readingStats?: ReadingStatsBackupPayload;
+  autoGlossaries?: Record<string, BookGlossary>;
   encryptedCredentials?: EncryptedCredentialsEnvelope;
 }
 
@@ -127,13 +139,17 @@ export async function exportLibraryBackupBlob(
     FenrirDB.exportAllProgressData()
   ]);
   const parts: string[] = [];
+  const readingStatsBackup = exportReadingStatsBackup();
+  const autoGlossariesBackup = exportAllBookGlossaries();
   const headerMeta: Record<string, unknown> = {
     type: 'fenrir-library-backup',
     appName: 'OBLIVION',
-    version: 2,
+    version: 3,
     exportedAt: new Date().toISOString(),
     pronunciationRules: loadPronunciationRules(),
     romanNumeralsEnabled: loadRomanNumeralsEnabled(),
+    readingStats: readingStatsBackup,
+    autoGlossaries: autoGlossariesBackup,
     readingProgress: progressExport.readingProgress,
     progressHistory: progressExport.progressHistory
   };
@@ -501,6 +517,16 @@ export async function parseLibraryBackupFile(file: File): Promise<ParsedLibraryB
       : undefined,
     romanNumeralsEnabled:
       typeof obj.romanNumeralsEnabled === 'boolean' ? obj.romanNumeralsEnabled : undefined,
+    readingStats:
+      obj.readingStats && typeof obj.readingStats === 'object' && !Array.isArray(obj.readingStats)
+        ? (obj.readingStats as ReadingStatsBackupPayload)
+        : undefined,
+    autoGlossaries:
+      obj.autoGlossaries &&
+      typeof obj.autoGlossaries === 'object' &&
+      !Array.isArray(obj.autoGlossaries)
+        ? (obj.autoGlossaries as Record<string, BookGlossary>)
+        : undefined,
     encryptedCredentials: isEncryptedCredentialsEnvelope(obj.encryptedCredentials)
       ? obj.encryptedCredentials
       : undefined
@@ -593,6 +619,8 @@ export async function applyLibraryBackupRestore(
   addedCount: number;
   updatedCount: number;
   skippedCount: number;
+  restoredStatsDays: number;
+  restoredGlossaryBooks: number;
 }> {
   const analysis = analyzeBackupConflicts(backup, existingBooks);
   const totalWork =
@@ -667,5 +695,17 @@ export async function applyLibraryBackupRestore(
     saveRomanNumeralsEnabled(backup.romanNumeralsEnabled);
   }
 
-  return { addedCount, updatedCount, skippedCount };
+  let restoredStatsDays = 0;
+  if (backup.readingStats) {
+    const statsRes = importReadingStatsBackup(backup.readingStats);
+    restoredStatsDays = statsRes.restoredDays;
+  }
+
+  let restoredGlossaryBooks = 0;
+  if (backup.autoGlossaries) {
+    const glossaryRes = importAllBookGlossaries(backup.autoGlossaries);
+    restoredGlossaryBooks = glossaryRes.restoredBooks;
+  }
+
+  return { addedCount, updatedCount, skippedCount, restoredStatsDays, restoredGlossaryBooks };
 }

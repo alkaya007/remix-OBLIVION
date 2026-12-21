@@ -322,6 +322,12 @@ export function LibraryBackupModal({
       if (summary.addedCount > 0) parts.push(`${summary.addedCount} yeni kitap eklendi`);
       if (summary.updatedCount > 0) parts.push(`${summary.updatedCount} kitap güncellendi`);
       if (summary.skippedCount > 0) parts.push(`${summary.skippedCount} mevcut kitap korundu`);
+      if (summary.restoredStatsDays > 0) {
+        parts.push(`${summary.restoredStatsDays} günlük okuma istatistiği geri yüklendi`);
+      }
+      if (summary.restoredGlossaryBooks > 0) {
+        parts.push(`${summary.restoredGlossaryBooks} terim sözlüğü geri yüklendi`);
+      }
 
       onShowToast(parts.join(', ') || 'Geri yükleme tamamlandı.');
       setParsedBackup(null);
@@ -382,8 +388,9 @@ export function LibraryBackupModal({
                 Tam Kütüphane Yedeği Al
               </h3>
               <p className="text-xs text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] leading-relaxed">
-                Tüm kitapları, bölümleri, kapakları, notları, yer imlerini, kaldığınız yerleri ve
-                terim sözlüklerini tek bir JSON yedeğine aktarın.
+                Tüm kitapları, bölümleri, kapakları, notları, yer imlerini, kaldığınız yerleri,
+                okuma istatistiklerini, telaffuz kurallarını ve terim sözlüklerini tek bir JSON
+                yedeğine aktarın.
               </p>
             </div>
 
@@ -629,6 +636,22 @@ export function LibraryBackupModal({
                       {conflictAnalysis.newEntries.length} yeni kitap ·{' '}
                       {conflictAnalysis.conflictEntries.length} mevcut kitapla eşleşiyor
                     </div>
+                    {(() => {
+                      const statsDaysCount = parsedBackup.readingStats?.days
+                        ? Object.keys(parsedBackup.readingStats.days).length
+                        : 0;
+                      const glossaryCount = parsedBackup.autoGlossaries
+                        ? Object.keys(parsedBackup.autoGlossaries).length
+                        : 0;
+                      if (statsDaysCount === 0 && glossaryCount === 0) return null;
+                      return (
+                        <div className="text-[#C4B5FD] cream:text-[#6D28D9] neon-green:text-[#2DD4BF] tabular-nums">
+                          {statsDaysCount > 0 ? `Okuma istatistikleri: ${statsDaysCount} gün` : ''}
+                          {statsDaysCount > 0 && glossaryCount > 0 ? ' · ' : ''}
+                          {glossaryCount > 0 ? `Otomatik sözlük: ${glossaryCount} kitap` : ''}
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   {parsedBackup.encryptedCredentials && (

@@ -40,7 +40,14 @@ import {
 import { FenrirTTS } from './services/tts';
 import { parseEpubFile } from './services/parsers/epubParser';
 import { parseTxtFile } from './services/parsers/txtParser';
-import { parseBookmarkletJsonPackage } from './services/packageImporter';
+import {
+  commitStagedImportToLibrary,
+  parseBookmarkletJsonPackage,
+  parseBookmarkletPayloadObject,
+  parseFileToStagedImport,
+  type ImportedPackageResult,
+  type StagedImportPackage
+} from './services/packageImporter';
 import {
   checkRecapAvailability,
   loadRecapSettingEnabled
@@ -74,6 +81,7 @@ import {
   type ReaderJumpTarget
 } from './components/ReaderScreen';
 import { ConfirmModal } from './components/ConfirmModal';
+import { ImportChapterConfirmModal } from './components/ImportChapterConfirmModal';
 import { LibraryBackupModal } from './components/LibraryBackupModal';
 import { ReadingStatsModal } from './components/ReadingStatsModal';
 import { MobileBottomTabBar, type MainTab } from './components/MainTabBar';
@@ -216,6 +224,14 @@ export default function App() {
   );
 
   const startupRadarTriggeredRef = useRef(false);
+  const [stagedImport, setStagedImport] = useState<{
+    staged: StagedImportPackage;
+    autoTranslate?: boolean;
+    translationStyle?: TranslationStyleId;
+    autoDownloadTranslatedEpub?: boolean;
+    onCommitted?: (result: ImportedPackageResult) => void;
+  } | null>(null);
+  const [committingStagedImport, setCommittingStagedImport] = useState(false);
   const [readerDetailUnderlayOpen, setReaderDetailUnderlayOpen] = useState(false);
   const readerUnderlayRef = useRef<HTMLDivElement>(null);
   const readerUnderlayScrimRef = useRef<HTMLDivElement>(null);
@@ -742,6 +758,26 @@ export default function App() {
       const importWarnings: string[] = [];
       let lastError: string | null = null;
 
+      // Route single .json bookmarklet/package files through the Quick Confirmation Modal
+      // so the user can append to an existing book or edit the book title before saving.
+      if (files.length === 1 && files[0].name.toLowerCase().endsWith('.json')) {
+        setLoadingMessage(`Paket hazırlanıyor: ${files[0].name}`);
+        try {
+          const staged = await parseFileToStagedImport(files[0]);
+          setStagedImport({
+            staged,
+            autoTranslate: autoTranslateOnImport,
+            translationStyle: importTranslationStyle,
+            autoDownloadTranslatedEpub: autoDownloadTranslatedEpubOnImport
+          });
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : 'Paket dosyası okunamadı.', true);
+        } finally {
+          setLoadingMessage(null);
+        }
+        return;
+      }
+
       setLoadingMessage(files.length > 1 ? `${files.length} kitap işleniyor...` : 'Kitap hazırlanıyor...');
 
       try {
@@ -817,6 +853,180 @@ export default function App() {
       importTranslationStyle,
       loadLibrary,
       showToast
+    ]
+  );
+
+  // Bookmarklet safe postMessage bridge (?bm_import=1) — zero URL length truncation
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    let isBmImport = false;
+    try {
+      const currentUrl = new URL(window.location.href);
+      if (currentUrl.searchParams.get('bm_import') === '1') {
+        isBmImport = true;
+        currentUrl.searchParams.delete('bm_import');
+        const cleanUrl = `${currentUrl.pathname}${currentUrl.search}${currentUrl.hash}` || '/';
+        window.history.replaceState(window.history.state, '', cleanUrl);
+      }
+    } catch {
+      // Ignore URL parse error
+    }
+
+    const handleBookmarkletMessage = (event: MessageEvent) => {
+      if (!event.data || typeof event.data !== 'object') return;
+      const msg = event.data as { type?: unknown; payload?: unknown };
+      if (msg.type !== 'OBLIVION_BM_PAYLOAD') return;
+      if (window.opener && event.source !== window.opener) return;
+
+      try {
+        const staged = parseBookmarkletPayloadObject(msg.payload, 'Web Romanı', 'bookmarklet');
+        if (event.source && typeof (event.source as Window).postMessage === 'function') {
+          try {
+            (event.source as Window).postMessage(
+              { type: 'OBLIVION_BM_ACK' },
+              event.origin && event.origin !== 'null' ? event.origin : '*'
+            );
+          } catch {
+            // Ignore cross-origin ack errors
+          }
+        }
+        setScreen('library');
+        setStagedImport({
+          staged,
+          autoTranslate: autoTranslateOnImport,
+          translationStyle: importTranslationStyle,
+          autoDownloadTranslatedEpub: autoDownloadTranslatedEpubOnImport
+        });
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Yer iminden gelen bölüm verisi okunamadı.',
+          true
+        );
+      }
+    };
+
+    window.addEventListener('message', handleBookmarkletMessage);
+
+    if (isBmImport && window.opener) {
+      const pingOpener = () => {
+        try {
+          (window.opener as Window).postMessage({ type: 'OBLIVION_BM_READY' }, '*');
+        } catch {
+          // Ignore opener postMessage error
+        }
+      };
+      pingOpener();
+      const t1 = window.setTimeout(pingOpener, 400);
+      const t2 = window.setTimeout(pingOpener, 1200);
+      return () => {
+        window.clearTimeout(t1);
+        window.clearTimeout(t2);
+        window.removeEventListener('message', handleBookmarkletMessage);
+      };
+    }
+
+    return () => {
+      window.removeEventListener('message', handleBookmarkletMessage);
+    };
+  }, [
+    autoDownloadTranslatedEpubOnImport,
+    autoTranslateOnImport,
+    importTranslationStyle,
+    showToast
+  ]);
+
+  const handleStageImportPackage = useCallback(
+    (
+      staged: StagedImportPackage,
+      options?: {
+        autoTranslate?: boolean;
+        translationStyle?: TranslationStyleId;
+        autoDownloadTranslatedEpub?: boolean;
+        onCommitted?: (result: ImportedPackageResult) => void;
+      }
+    ) => {
+      setStagedImport({
+        staged,
+        autoTranslate: options?.autoTranslate,
+        translationStyle: options?.translationStyle,
+        autoDownloadTranslatedEpub: options?.autoDownloadTranslatedEpub,
+        onCommitted: options?.onCommitted
+      });
+    },
+    []
+  );
+
+  const handleConfirmStagedImport = useCallback(
+    async (decision: {
+      targetBookId: string | null;
+      bookTitle: string;
+      singleChapterTitle?: string;
+      renameExistingBook: boolean;
+    }) => {
+      if (!stagedImport || committingStagedImport) return;
+      setCommittingStagedImport(true);
+      try {
+        const result = await commitStagedImportToLibrary({
+          staged: stagedImport.staged,
+          targetBookId: decision.targetBookId,
+          bookTitle: decision.bookTitle,
+          singleChapterTitle: decision.singleChapterTitle,
+          renameExistingBook: decision.renameExistingBook
+        });
+
+        await loadLibrary();
+        if (detailBook?.id === result.bookId) {
+          const refreshed = await FenrirDB.getBook(result.bookId);
+          if (refreshed) setDetailBook(refreshed);
+        }
+
+        stagedImport.onCommitted?.({
+          bookId: result.bookId,
+          title: result.title,
+          chapterCount: result.isNewBook ? result.addedCount : result.addedCount + result.updatedCount
+        });
+
+        if (result.isNewBook) {
+          showToast(`"${result.title}" (${result.addedCount} bölüm) kütüphaneye eklendi.`);
+        } else {
+          const msgParts: string[] = [];
+          if (result.addedCount > 0) msgParts.push(`${result.addedCount} yeni bölüm eklendi`);
+          if (result.updatedCount > 0) msgParts.push(`${result.updatedCount} eksik bölüm onarıldı`);
+          if (result.skippedCount > 0) msgParts.push(`${result.skippedCount} mükerrer atlandı`);
+          showToast(
+            msgParts.length > 0
+              ? `"${result.title}": ${msgParts.join(', ')}.`
+              : `"${result.title}" kitabında tüm bölümler zaten mevcut.`
+          );
+        }
+
+        if (stagedImport.autoTranslate && (result.addedCount > 0 || result.updatedCount > 0)) {
+          startBookTranslation(
+            result.bookId,
+            stagedImport.translationStyle || importTranslationStyle,
+            {
+              autoDownloadTranslatedEpub: Boolean(stagedImport.autoDownloadTranslatedEpub)
+            }
+          );
+        }
+
+        setStagedImport(null);
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Bölümler kaydedilirken hata oluştu.',
+          true
+        );
+      } finally {
+        setCommittingStagedImport(false);
+      }
+    },
+    [
+      committingStagedImport,
+      detailBook?.id,
+      importTranslationStyle,
+      loadLibrary,
+      showToast,
+      stagedImport
     ]
   );
 
@@ -1602,6 +1812,7 @@ export default function App() {
               }}
               onLibraryRefresh={() => void loadLibrary()}
               onShowToast={showToast}
+              onStageImportPackage={handleStageImportPackage}
               sharedTarget={sharedTarget}
             />
           }
@@ -1902,6 +2113,18 @@ export default function App() {
         destructive
         onConfirm={() => void handleConfirmDelete()}
         onCancel={() => setDeleteTarget(null)}
+      />
+
+      {/* Quick Import Confirmation Modal (Bookmarklet / Package / HTML -> Append or Create New) */}
+      <ImportChapterConfirmModal
+        open={Boolean(stagedImport)}
+        staged={stagedImport?.staged || null}
+        existingBooks={books}
+        saving={committingStagedImport}
+        onConfirm={(decision) => void handleConfirmStagedImport(decision)}
+        onCancel={() => {
+          if (!committingStagedImport) setStagedImport(null);
+        }}
       />
 
       {/* Append Chapters Choice Modal */}

@@ -457,3 +457,148 @@ export function getStatsSummary(weeksCount = 16): ReadingStatsSummary {
     monthLabels
   };
 }
+
+export interface ReadingStatsBackupPayload {
+  version: 1;
+  days: Record<string, DailyActivity>;
+  seen?: {
+    date: string;
+    keys: string[];
+  } | null;
+}
+
+export function exportReadingStatsBackup(): ReadingStatsBackupPayload {
+  const store = loadReadingStatsStore();
+  const daysCopy: Record<string, DailyActivity> = {};
+  for (const [dateKey, rec] of Object.entries(store.days)) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) continue;
+    daysCopy[dateKey] = {
+      date: dateKey,
+      chaptersRead: Math.max(0, Math.floor(rec.chaptersRead || 0)),
+      readingSeconds: Math.max(0, Math.floor(rec.readingSeconds || 0)),
+      listeningSeconds: Math.max(0, Math.floor(rec.listeningSeconds || 0))
+    };
+  }
+
+  let seenPayload: { date: string; keys: string[] } | null = null;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const rawSeen = window.localStorage.getItem(SEEN_CHAPTERS_STORAGE_KEY);
+      if (rawSeen) {
+        const parsed = JSON.parse(rawSeen) as { date?: unknown; keys?: unknown };
+        if (
+          typeof parsed?.date === 'string' &&
+          /^\d{4}-\d{2}-\d{2}$/.test(parsed.date) &&
+          Array.isArray(parsed.keys)
+        ) {
+          seenPayload = {
+            date: parsed.date,
+            keys: parsed.keys
+              .filter((k): k is string => typeof k === 'string' && k.length > 0)
+              .slice(-500)
+          };
+        }
+      }
+    }
+  } catch {
+    // Ignore seen storage read error
+  }
+
+  return {
+    version: 1,
+    days: daysCopy,
+    seen: seenPayload
+  };
+}
+
+export function importReadingStatsBackup(raw: unknown): {
+  restoredDays: number;
+  totalDays: number;
+} {
+  if (!raw || typeof raw !== 'object') {
+    return { restoredDays: 0, totalDays: Object.keys(loadReadingStatsStore().days).length };
+  }
+
+  const obj = raw as Record<string, unknown>;
+  const rawDays =
+    obj.days && typeof obj.days === 'object' && !Array.isArray(obj.days)
+      ? (obj.days as Record<string, unknown>)
+      : !Array.isArray(raw)
+        ? obj
+        : null;
+
+  const existingStore = loadReadingStatsStore();
+  let restoredDays = 0;
+
+  if (rawDays) {
+    for (const [dateKey, val] of Object.entries(rawDays)) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) continue;
+      const incoming = sanitizeDailyActivity(dateKey, val);
+      if (!incoming) continue;
+      if (
+        incoming.chaptersRead === 0 &&
+        incoming.readingSeconds === 0 &&
+        incoming.listeningSeconds === 0
+      ) {
+        continue;
+      }
+
+      const prev = existingStore.days[dateKey];
+      if (!prev) {
+        existingStore.days[dateKey] = incoming;
+        restoredDays++;
+      } else {
+        const merged: DailyActivity = {
+          date: dateKey,
+          chaptersRead: Math.max(prev.chaptersRead || 0, incoming.chaptersRead),
+          readingSeconds: Math.max(prev.readingSeconds || 0, incoming.readingSeconds),
+          listeningSeconds: Math.max(prev.listeningSeconds || 0, incoming.listeningSeconds)
+        };
+        if (
+          merged.chaptersRead !== prev.chaptersRead ||
+          merged.readingSeconds !== prev.readingSeconds ||
+          merged.listeningSeconds !== prev.listeningSeconds
+        ) {
+          existingStore.days[dateKey] = merged;
+          restoredDays++;
+        }
+      }
+    }
+  }
+
+  if (restoredDays > 0) {
+    saveReadingStatsStore(existingStore);
+  }
+
+  // Restore today's seen deduplication keys if present
+  const rawSeen = obj.seen as { date?: unknown; keys?: unknown } | null | undefined;
+  if (
+    rawSeen &&
+    typeof rawSeen === 'object' &&
+    typeof rawSeen.date === 'string' &&
+    /^\d{4}-\d{2}-\d{2}$/.test(rawSeen.date) &&
+    Array.isArray(rawSeen.keys)
+  ) {
+    const todayKey = getLocalDateKey();
+    if (rawSeen.date === todayKey) {
+      const seenSet = loadDailySeenSet(todayKey);
+      let addedSeen = false;
+      for (const item of rawSeen.keys) {
+        if (typeof item === 'string' && item && !seenSet.has(item)) {
+          seenSet.add(item);
+          addedSeen = true;
+        }
+      }
+      if (addedSeen) {
+        persistDailySeenSet(todayKey, seenSet);
+      }
+    }
+  }
+
+  emitStatsChanged();
+  return {
+    restoredDays,
+    totalDays: Object.keys(existingStore.days).length
+  };
+}
+

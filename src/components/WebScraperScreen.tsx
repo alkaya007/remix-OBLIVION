@@ -30,10 +30,17 @@ import {
 } from '../services/backgroundScraper';
 import type { TranslationJob } from '../services/translationEngine';
 import {
+  extractSingleChapterFromHtml,
   generateNovelBookmarklet,
   openOblivionDownloaderOverlay
 } from '../services/bookmarkletGenerator';
-import { importBookOrPackageFile, type ImportedPackageResult } from '../services/packageImporter';
+import {
+  buildStagedImportFromExtractedChapter,
+  importBookOrPackageFile,
+  parseFileToStagedImport,
+  type ImportedPackageResult,
+  type StagedImportPackage
+} from '../services/packageImporter';
 import {
   fetchRawHtmlSource,
   InspectApiError,
@@ -77,6 +84,15 @@ interface WebScraperScreenProps {
   onOpenBookEditor: (bookId: string) => void;
   onLibraryRefresh: () => void;
   onShowToast: (message: string, isError?: boolean) => void;
+  onStageImportPackage?: (
+    staged: StagedImportPackage,
+    options?: {
+      autoTranslate?: boolean;
+      translationStyle?: TranslationStyleId;
+      autoDownloadTranslatedEpub?: boolean;
+      onCommitted?: (result: ImportedPackageResult) => void;
+    }
+  ) => void;
   sharedTarget?: { url: string; nonce: number } | null;
 }
 
@@ -101,6 +117,7 @@ export function WebScraperScreen({
   onOpenBookEditor,
   onLibraryRefresh,
   onShowToast,
+  onStageImportPackage,
   sharedTarget
 }: WebScraperScreenProps) {
   const initialDraft = useMemo(() => getInspectorDraft(), []);
@@ -166,7 +183,8 @@ export function WebScraperScreen({
     return {
       startChapter: Number.isFinite(startNum) && startNum >= 1 ? startNum : 1,
       endChapter: Number.isFinite(endNum) && endNum >= 1 ? endNum : null,
-      delayMs: Number.isFinite(delayNum) && delayNum >= 100 ? delayNum : 450
+      delayMs: Number.isFinite(delayNum) && delayNum >= 100 ? delayNum : 450,
+      appOrigin: typeof window !== 'undefined' ? window.location.origin : ''
     };
   }, [bmDelayMs, bmRangeEnd, bmRangeStart]);
 
@@ -582,8 +600,32 @@ export function WebScraperScreen({
     setBlockedPromptError(null);
     try {
       const data = await inspectNovelHtml(htmlInput, urlInput);
+      if (data.links.length === 0 && onStageImportPackage) {
+        const extracted = extractSingleChapterFromHtml(htmlInput, urlInput);
+        if (extracted.charCount >= 100) {
+          onStageImportPackage(buildStagedImportFromExtractedChapter(extracted), {
+            autoTranslate,
+            translationStyle,
+            autoDownloadTranslatedEpub,
+            onCommitted: (result) => setImportedPackageResult(result)
+          });
+          return;
+        }
+      }
       applyInspectResult(data);
     } catch (err) {
+      if (onStageImportPackage) {
+        const extracted = extractSingleChapterFromHtml(htmlInput, urlInput);
+        if (extracted.charCount >= 100) {
+          onStageImportPackage(buildStagedImportFromExtractedChapter(extracted), {
+            autoTranslate,
+            translationStyle,
+            autoDownloadTranslatedEpub,
+            onCommitted: (result) => setImportedPackageResult(result)
+          });
+          return;
+        }
+      }
       onShowToast(
         err instanceof Error ? err.message : 'HTML kaynağı ayrıştırılırken hata oluştu.',
         true
@@ -647,14 +689,24 @@ export function WebScraperScreen({
 
     setImportingPackage(true);
     try {
-      const result = await importBookOrPackageFile(file);
-      setImportedPackageResult(result);
-      onLibraryRefresh();
-      onShowToast(`"${result.title}" (${result.chapterCount} bölüm) kütüphaneye aktarıldı.`);
-      if (autoTranslate) {
-        onStartBookTranslation(result.bookId, translationStyle, {
-          autoDownloadTranslatedEpub
+      if (onStageImportPackage) {
+        const staged = await parseFileToStagedImport(file);
+        onStageImportPackage(staged, {
+          autoTranslate,
+          translationStyle,
+          autoDownloadTranslatedEpub,
+          onCommitted: (result) => setImportedPackageResult(result)
         });
+      } else {
+        const result = await importBookOrPackageFile(file);
+        setImportedPackageResult(result);
+        onLibraryRefresh();
+        onShowToast(`"${result.title}" (${result.chapterCount} bölüm) kütüphaneye aktarıldı.`);
+        if (autoTranslate) {
+          onStartBookTranslation(result.bookId, translationStyle, {
+            autoDownloadTranslatedEpub
+          });
+        }
       }
     } catch (err) {
       onShowToast(
@@ -1371,6 +1423,10 @@ export function WebScraperScreen({
 
               {/* Generated Single-Line Bookmarklet Box */}
               <div className="space-y-2.5">
+                <div className="rounded-xl bg-[#8B5CF6]/12 cream:bg-[#EDE9FE] neon-green:bg-[#00E676]/10 border border-[#8B5CF6]/35 cream:border-[#C4B5FD] neon-green:border-[#00E676]/30 px-3 py-2 text-xs font-medium text-[#DDD6FE] cream:text-[#5B21B6] neon-green:text-[#A7F3D0]">
+                  Yer imi güncellendi — eski yer iminizi silip yenisini kaydedin
+                </div>
+
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <span className="text-xs font-semibold text-[#CBD5E1]">

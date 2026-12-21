@@ -654,3 +654,75 @@ export async function extractGlossaryFromChapter(
     return [];
   }
 }
+
+export function exportAllBookGlossaries(): Record<string, BookGlossary> {
+  const rawStore = readAllStore();
+  const clean: Record<string, BookGlossary> = {};
+  for (const [bookId, rawGlossary] of Object.entries(rawStore)) {
+    if (!bookId || typeof bookId !== 'string') continue;
+    const sanitized = sanitizeBookGlossary(rawGlossary);
+    if (
+      sanitized.entries.length > 0 ||
+      sanitized.autoExtractAfterTranslate ||
+      sanitized.enabled === false
+    ) {
+      clean[bookId] = sanitized;
+    }
+  }
+  return clean;
+}
+
+export function importAllBookGlossaries(raw: unknown): { restoredBooks: number } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { restoredBooks: 0 };
+  }
+  const existingStore = readAllStore();
+  let restoredBooks = 0;
+  const changedIds: string[] = [];
+
+  for (const [bookId, rawGlossary] of Object.entries(raw as Record<string, unknown>)) {
+    if (!bookId || typeof bookId !== 'string') continue;
+    const incoming = sanitizeBookGlossary(rawGlossary);
+    const current = existingStore[bookId] ? sanitizeBookGlossary(existingStore[bookId]) : null;
+
+    if (!current) {
+      existingStore[bookId] = incoming;
+      restoredBooks++;
+      changedIds.push(bookId);
+      continue;
+    }
+
+    const byKey = new Map<string, GlossaryEntry>();
+    for (const entry of current.entries) {
+      byKey.set(entry.original.toLowerCase(), entry);
+    }
+    let mergedAny = false;
+    for (const entry of incoming.entries) {
+      const key = entry.original.toLowerCase();
+      if (!byKey.has(key) && byKey.size < MAX_ENTRIES_PER_BOOK) {
+        byKey.set(key, entry);
+        mergedAny = true;
+      }
+    }
+
+    if (mergedAny) {
+      existingStore[bookId] = {
+        enabled: current.enabled,
+        autoExtractAfterTranslate: current.autoExtractAfterTranslate,
+        entries: Array.from(byKey.values())
+      };
+      restoredBooks++;
+      changedIds.push(bookId);
+    }
+  }
+
+  if (changedIds.length > 0) {
+    writeAllStore(existingStore);
+    for (const id of changedIds) {
+      emitGlossaryChange(id);
+    }
+  }
+
+  return { restoredBooks };
+}
+
