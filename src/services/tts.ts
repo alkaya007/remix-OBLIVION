@@ -545,7 +545,7 @@ const MAX_CACHE_ENTRIES = 16;
 const PREFETCH_BATCH_DEPTH = 10;
 const PREFETCH_CONCURRENCY = 2;
 const AI_FETCH_TIMEOUT_MS = 15_000;
-const AI_FETCH_MAX_RETRIES = 2;
+const AI_FETCH_MAX_RETRIES = 1;
 const BRIDGE_DELAY_MS = 300;
 const BLOCK_TARGET_MIN_CHARS = 1400;
 const BLOCK_TARGET_MAX_CHARS = 1800;
@@ -786,6 +786,36 @@ class AiFetchTimeoutError extends Error {
   }
 }
 
+class TtsHttpError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'TtsHttpError';
+    this.status = status;
+  }
+}
+
+function isRetryableTtsNetworkOrTimeoutError(err: unknown): boolean {
+  if (err instanceof AiFetchTimeoutError) return true;
+  if (err instanceof TtsHttpError) return false;
+  if (err instanceof DOMException && err.name === 'AbortError') return false;
+  if (err instanceof TypeError) return true;
+  if (err instanceof Error) {
+    const msg = err.message.toLowerCase();
+    return (
+      msg.includes('failed to fetch') ||
+      msg.includes('network') ||
+      msg.includes('load failed') ||
+      msg.includes('timeout') ||
+      msg.includes('timed out') ||
+      msg.includes('connection') ||
+      msg.includes('econnreset')
+    );
+  }
+  return false;
+}
+
 class FenrirTTSEngine {
   private sentences: SpeechSentence[] = [];
   private cumulativeBaseSec: number[] = [];
@@ -863,7 +893,14 @@ class FenrirTTSEngine {
   private activeAbortController: AbortController | null = null;
   private prefetchAbortController: AbortController | null = null;
   private audioCache = new Map<string, string>();
-  private pendingFetches = new Map<string, Promise<string>>();
+  private pendingFetches = new Map<
+    string,
+    {
+      promise: Promise<string>;
+      controller: AbortController;
+      waiters: number;
+    }
+  >();
   private prefetchQueue: AiSpeechBatch[] = [];
   private activePrefetchCount = 0;
   private pausedResumeSnapshot: {
@@ -2283,19 +2320,6 @@ class FenrirTTSEngine {
     return -1;
   }
 
-  private base64ToAudioBlob(base64: string, mimeType: string): Blob {
-    const binaryString = atob(base64);
-    const bytes = new Uint8Array(binaryString.length);
-    for (let i = 0; i < binaryString.length; i++) {
-      bytes[i] = binaryString.charCodeAt(i);
-    }
-    return new Blob([bytes], { type: mimeType || 'audio/wav' });
-  }
-
-  private base64ToWavUrl(base64: string, mimeType: string): string {
-    return URL.createObjectURL(this.base64ToAudioBlob(base64, mimeType));
-  }
-
   private setCacheEntry(key: string, blobUrl: string): void {
     if (this.audioCache.has(key)) {
       const existing = this.audioCache.get(key);
@@ -2457,140 +2481,200 @@ class FenrirTTSEngine {
       return cachedUrl;
     }
 
-    const existingPromise = this.pendingFetches.get(cacheKey);
-    if (existingPromise) {
-      try {
-        return await existingPromise;
-      } catch (err) {
-        if (!(err instanceof DOMException && err.name === 'AbortError' && !signal?.aborted)) {
-          throw err;
-        }
-      }
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
     }
 
-    const persistentCacheUrl = buildAudioCacheKey({
-      voice: voiceName,
-      pitch: voiceName === FREE_CLOUD_VOICE_ID ? '' : this.pitchProfile,
-      text
-    });
-    const textFallbackCacheUrl = buildTextFallbackAudioCacheKey(text);
+    let entry = this.pendingFetches.get(cacheKey);
+    if (!entry) {
+      const sharedController = new AbortController();
+      const persistentCacheUrl = buildAudioCacheKey({
+        voice: voiceName,
+        pitch: voiceName === FREE_CLOUD_VOICE_ID ? '' : this.pitchProfile,
+        text
+      });
+      const textFallbackCacheUrl = buildTextFallbackAudioCacheKey(text);
 
-    const fetchPromise = (async () => {
-      // 1. Check exact rate-independent Cache API key first
-      try {
-        const cachedBlob = await getCachedAudioBlob(persistentCacheUrl);
-        if (cachedBlob && cachedBlob.size > 0) {
-          const cachedBlobUrl = URL.createObjectURL(cachedBlob);
-          this.setCacheEntry(cacheKey, cachedBlobUrl);
-          return cachedBlobUrl;
-        }
-      } catch {
-        // Ignore persistent cache errors and continue
-      }
-
-      // 2. If explicitly offline, immediately try text-only fallback key before attempting network
-      const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
-      if (isOffline) {
+      const fetchPromise = (async () => {
+        // 1. Check exact rate-independent Cache API key first
         try {
-          const fallbackBlob = await getCachedAudioBlobByFallback(textFallbackCacheUrl);
-          if (fallbackBlob && fallbackBlob.size > 0) {
-            const fallbackBlobUrl = URL.createObjectURL(fallbackBlob);
-            this.setCacheEntry(cacheKey, fallbackBlobUrl);
-            return fallbackBlobUrl;
+          const cachedBlob = await getCachedAudioBlob(persistentCacheUrl);
+          if (cachedBlob && cachedBlob.size > 0) {
+            const cachedBlobUrl = URL.createObjectURL(cachedBlob);
+            this.setCacheEntry(cacheKey, cachedBlobUrl);
+            return cachedBlobUrl;
           }
         } catch {
-          // Continue to standard flow
+          // Ignore persistent cache errors and continue
         }
-      }
 
-      try {
-        if (voiceName === FREE_CLOUD_VOICE_ID) {
-          const res = await apiFetch('/api/tts/free', {
+        // 2. If explicitly offline, immediately try text-only fallback key before attempting network
+        const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+        if (isOffline) {
+          try {
+            const fallbackBlob = await getCachedAudioBlobByFallback(textFallbackCacheUrl);
+            if (fallbackBlob && fallbackBlob.size > 0) {
+              const fallbackBlobUrl = URL.createObjectURL(fallbackBlob);
+              this.setCacheEntry(cacheKey, fallbackBlobUrl);
+              return fallbackBlobUrl;
+            }
+          } catch {
+            // Continue to standard flow
+          }
+        }
+
+        try {
+          if (voiceName === FREE_CLOUD_VOICE_ID) {
+            const res = await apiFetch('/api/tts/free', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ text, tl: 'tr' }),
+              signal: sharedController.signal
+            });
+
+            if (!res.ok) {
+              const errPayload = (await res.json().catch(() => ({}))) as { error?: string };
+              throw new TtsHttpError(
+                errPayload.error || 'Ücretsiz bulut seslendirme verisi alınamadı.',
+                res.status
+              );
+            }
+
+            const rawBlob = await res.blob();
+            if (!rawBlob || rawBlob.size === 0) {
+              throw new Error('Ücretsiz bulut seslendirme boş ses döndürdü.');
+            }
+
+            const mp3Blob =
+              rawBlob.type && rawBlob.type.includes('audio/')
+                ? rawBlob
+                : new Blob([rawBlob], { type: 'audio/mpeg' });
+            const blobUrl = URL.createObjectURL(mp3Blob);
+            this.setCacheEntry(cacheKey, blobUrl);
+            void putCachedAudioBlob(persistentCacheUrl, mp3Blob, {
+              fallbackUrl: textFallbackCacheUrl
+            }).catch(() => {});
+            return blobUrl;
+          }
+
+          const res = await apiFetch('/api/tts', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ text, tl: 'tr' }),
-            signal
+            body: JSON.stringify({
+              text,
+              voiceName,
+              pitchProfile: this.pitchProfile
+            }),
+            signal: sharedController.signal
           });
 
           if (!res.ok) {
             const errPayload = (await res.json().catch(() => ({}))) as { error?: string };
-            throw new Error(
-              errPayload.error || 'Ücretsiz bulut seslendirme verisi alınamadı.'
+            throw new TtsHttpError(
+              errPayload.error || 'Seslendirme verisi alınamadı.',
+              res.status
             );
           }
 
           const rawBlob = await res.blob();
           if (!rawBlob || rawBlob.size === 0) {
-            throw new Error('Ücretsiz bulut seslendirme boş ses döndürdü.');
+            throw new Error('Seslendirme verisi boş döndü.');
           }
 
-          const mp3Blob =
-            rawBlob.type && rawBlob.type.includes('audio/')
+          const responseMime = (res.headers.get('content-type') || rawBlob.type || 'audio/mpeg')
+            .split(';')[0]
+            .trim()
+            .toLowerCase();
+          const audioBlob =
+            rawBlob.type && rawBlob.type.startsWith('audio/')
               ? rawBlob
-              : new Blob([rawBlob], { type: 'audio/mpeg' });
-          const blobUrl = URL.createObjectURL(mp3Blob);
+              : new Blob([rawBlob], {
+                  type: responseMime.startsWith('audio/') ? responseMime : 'audio/mpeg'
+                });
+          const blobUrl = URL.createObjectURL(audioBlob);
           this.setCacheEntry(cacheKey, blobUrl);
-          void putCachedAudioBlob(persistentCacheUrl, mp3Blob, {
+          void putCachedAudioBlob(persistentCacheUrl, audioBlob, {
             fallbackUrl: textFallbackCacheUrl
           }).catch(() => {});
           return blobUrl;
-        }
-
-        const res = await apiFetch('/api/tts', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            text,
-            voiceName,
-            pitchProfile: this.pitchProfile
-          }),
-          signal
-        });
-
-        const payload = (await res.json().catch(() => ({}))) as {
-          audioBase64?: string;
-          mimeType?: string;
-          error?: string;
-        };
-
-        if (!res.ok || !payload.audioBase64) {
-          throw new Error(payload.error || 'Seslendirme verisi alınamadı.');
-        }
-
-        const wavBlob = this.base64ToAudioBlob(payload.audioBase64, payload.mimeType || 'audio/wav');
-        const blobUrl = URL.createObjectURL(wavBlob);
-        this.setCacheEntry(cacheKey, blobUrl);
-        void putCachedAudioBlob(persistentCacheUrl, wavBlob, {
-          fallbackUrl: textFallbackCacheUrl
-        }).catch(() => {});
-        return blobUrl;
-      } catch (networkErr) {
-        if (signal?.aborted) {
+        } catch (networkErr) {
+          if (sharedController.signal.aborted) {
+            throw networkErr;
+          }
+          // 3. On network/fetch error (e.g. "Failed to fetch" in airplane mode), recover via text fallback key
+          try {
+            const fallbackBlob = await getCachedAudioBlobByFallback(textFallbackCacheUrl);
+            if (fallbackBlob && fallbackBlob.size > 0) {
+              const fallbackBlobUrl = URL.createObjectURL(fallbackBlob);
+              this.setCacheEntry(cacheKey, fallbackBlobUrl);
+              return fallbackBlobUrl;
+            }
+          } catch {
+            // Ignore fallback lookup errors
+          }
           throw networkErr;
         }
-        // 3. On network/fetch error (e.g. "Failed to fetch" in airplane mode), recover via text fallback key
-        try {
-          const fallbackBlob = await getCachedAudioBlobByFallback(textFallbackCacheUrl);
-          if (fallbackBlob && fallbackBlob.size > 0) {
-            const fallbackBlobUrl = URL.createObjectURL(fallbackBlob);
-            this.setCacheEntry(cacheKey, fallbackBlobUrl);
-            return fallbackBlobUrl;
-          }
-        } catch {
-          // Ignore fallback lookup errors
-        }
-        throw networkErr;
-      }
-    })();
+      })();
 
-    this.pendingFetches.set(cacheKey, fetchPromise);
-    try {
-      return await fetchPromise;
-    } finally {
-      if (this.pendingFetches.get(cacheKey) === fetchPromise) {
-        this.pendingFetches.delete(cacheKey);
-      }
+      entry = {
+        promise: fetchPromise,
+        controller: sharedController,
+        waiters: 0
+      };
+      this.pendingFetches.set(cacheKey, entry);
+      void fetchPromise
+        .catch(() => {})
+        .finally(() => {
+          if (this.pendingFetches.get(cacheKey) === entry) {
+            this.pendingFetches.delete(cacheKey);
+          }
+        });
     }
+
+    const activeEntry = entry;
+    activeEntry.waiters += 1;
+
+    return await new Promise<string>((resolve, reject) => {
+      let settled = false;
+
+      const releaseWaiter = () => {
+        if (settled) return;
+        settled = true;
+        if (signal) {
+          signal.removeEventListener('abort', onCallerAbort);
+        }
+        activeEntry.waiters = Math.max(0, activeEntry.waiters - 1);
+      };
+
+      const onCallerAbort = () => {
+        releaseWaiter();
+        if (activeEntry.waiters === 0) {
+          activeEntry.controller.abort();
+        }
+        reject(new DOMException('Aborted', 'AbortError'));
+      };
+
+      if (signal) {
+        if (signal.aborted) {
+          onCallerAbort();
+          return;
+        }
+        signal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+
+      activeEntry.promise.then(
+        (url) => {
+          if (settled) return;
+          releaseWaiter();
+          resolve(url);
+        },
+        (err) => {
+          if (settled) return;
+          releaseWaiter();
+          reject(err);
+        }
+      );
+    });
   }
 
   private async fetchAiAudioUrlWithTimeout(
@@ -2654,15 +2738,12 @@ class FenrirTTSEngine {
         if (parentSignal.aborted) {
           throw new DOMException('Aborted', 'AbortError');
         }
-        const isSharedAbort =
-          err instanceof DOMException &&
-          err.name === 'AbortError' &&
-          !attemptController.signal.aborted;
-        if (attempt >= maxRetries) {
+        const canRetry =
+          attempt < maxRetries && isRetryableTtsNetworkOrTimeoutError(err);
+        if (!canRetry) {
           throw err;
         }
-        const backoffMs = isSharedAbort ? 100 : attempt === 0 ? 450 : 1000;
-        await this.waitAbortableMs(backoffMs, parentSignal);
+        await this.waitAbortableMs(450, parentSignal);
       } finally {
         parentSignal.removeEventListener('abort', onParentAbort);
       }
@@ -4128,10 +4209,22 @@ class FenrirTTSEngine {
           if (!audio) {
             throw new Error('Ses oynatıcısı başlatılamadı.');
           }
-          const objectUrl = await this.fetchAiAudioUrl(
-            spokenText,
+          const previewBatch: AiSpeechBatch = {
+            startIndex: 0,
+            endIndex: 0,
+            startParagraphIndex: 0,
+            endParagraphIndex: 0,
             voiceName,
-            controller.signal
+            spokenText,
+            cacheKey: this.buildAiCacheKey(spokenText, voiceName),
+            sentences: [],
+            slices: []
+          };
+          const objectUrl = await this.fetchAiAudioUrlWithRetry(
+            previewBatch,
+            controller.signal,
+            AI_FETCH_MAX_RETRIES,
+            AI_FETCH_TIMEOUT_MS
           );
           if (playbackId !== this.activePlaybackId || !this.isPreview) return;
           this.swapPersistentAudioSource(audio, objectUrl, {

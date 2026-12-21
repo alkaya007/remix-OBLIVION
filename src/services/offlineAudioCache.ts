@@ -15,7 +15,8 @@ export const OFFLINE_AUDIO_CACHE_NAME = 'oblivion-tts-audio-v1';
 export const OFFLINE_AUDIO_META_STORAGE_KEY = 'oblivion_offline_audio_meta_v1';
 export const OFFLINE_AUDIO_MAX_BYTES = 250 * 1024 * 1024; // 250 MB LRU cap
 const INTER_CHUNK_DELAY_MS = 250;
-const CHUNK_FETCH_TIMEOUT_MS = 20_000;
+const CHUNK_FETCH_TIMEOUT_MS = 15_000;
+const CHUNK_FETCH_MAX_RETRIES = 1;
 
 const FREE_CLOUD_VOICE_ID = 'cloud:free-tr';
 
@@ -641,22 +642,50 @@ async function resolveChapterParagraphsForOffline(
   }
 }
 
-function base64ToBlob(base64: string, mimeType: string): Blob {
-  const binaryString = atob(base64);
-  const bytes = new Uint8Array(binaryString.length);
-  for (let i = 0; i < binaryString.length; i++) {
-    bytes[i] = binaryString.charCodeAt(i);
+class OfflineAudioHttpError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'OfflineAudioHttpError';
+    this.status = status;
   }
-  return new Blob([bytes], { type: mimeType || 'audio/wav' });
 }
 
-async function fetchCloudAudioBlobStandalone(
+class OfflineAudioTimeoutError extends Error {
+  constructor() {
+    super('Ses parçası 15 saniye içinde yüklenemedi.');
+    this.name = 'OfflineAudioTimeoutError';
+  }
+}
+
+function isRetryableOfflineNetworkOrTimeoutError(err: unknown): boolean {
+  if (err instanceof OfflineAudioTimeoutError) return true;
+  if (err instanceof OfflineAudioHttpError) return false;
+  if (err instanceof DOMException && err.name === 'AbortError') return false;
+  if (err instanceof TypeError) return true;
+  if (err instanceof Error) {
+    const msg = err.message.toLowerCase();
+    return (
+      msg.includes('failed to fetch') ||
+      msg.includes('network') ||
+      msg.includes('load failed') ||
+      msg.includes('timeout') ||
+      msg.includes('timed out') ||
+      msg.includes('connection')
+    );
+  }
+  return false;
+}
+
+async function fetchCloudAudioBlobOnce(
   text: string,
   voiceName: string,
   pitchProfile: PitchProfileId,
   externalSignal?: AbortSignal
 ): Promise<Blob> {
   const controller = new AbortController();
+  let timedOut = false;
   const onExternalAbort = () => controller.abort();
   if (externalSignal) {
     if (externalSignal.aborted) {
@@ -668,49 +697,59 @@ async function fetchCloudAudioBlobStandalone(
 
   const timeoutId =
     typeof window !== 'undefined'
-      ? window.setTimeout(() => controller.abort(), CHUNK_FETCH_TIMEOUT_MS)
+      ? window.setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, CHUNK_FETCH_TIMEOUT_MS)
       : null;
 
   try {
-    if (voiceName === FREE_CLOUD_VOICE_ID) {
-      const res = await apiFetch('/api/tts/free', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, tl: 'tr' }),
-        signal: controller.signal
-      });
-      if (!res.ok) {
-        const errPayload = (await res.json().catch(() => ({}))) as { error?: string };
-        throw new Error(errPayload.error || 'Ücretsiz bulut ses verisi alınamadı.');
-      }
-      const rawBlob = await res.blob();
-      if (!rawBlob || rawBlob.size === 0) {
-        throw new Error('Boş ses yanıtı alındı.');
-      }
-      return rawBlob.type && rawBlob.type.includes('audio/')
-        ? rawBlob
-        : new Blob([rawBlob], { type: 'audio/mpeg' });
-    }
-
-    const res = await apiFetch('/api/tts', {
+    const isFreeCloud = voiceName === FREE_CLOUD_VOICE_ID;
+    const res = await apiFetch(isFreeCloud ? '/api/tts/free' : '/api/tts', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        text,
-        voiceName,
-        pitchProfile
-      }),
+      body: JSON.stringify(
+        isFreeCloud
+          ? { text, tl: 'tr' }
+          : {
+              text,
+              voiceName,
+              pitchProfile
+            }
+      ),
       signal: controller.signal
     });
-    const payload = (await res.json().catch(() => ({}))) as {
-      audioBase64?: string;
-      mimeType?: string;
-      error?: string;
-    };
-    if (!res.ok || !payload.audioBase64) {
-      throw new Error(payload.error || 'Yapay zeka ses verisi alınamadı.');
+
+    if (!res.ok) {
+      const errPayload = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new OfflineAudioHttpError(
+        errPayload.error ||
+          (isFreeCloud
+            ? 'Ücretsiz bulut ses verisi alınamadı.'
+            : 'Yapay zeka ses verisi alınamadı.'),
+        res.status
+      );
     }
-    return base64ToBlob(payload.audioBase64, payload.mimeType || 'audio/wav');
+
+    const rawBlob = await res.blob();
+    if (!rawBlob || rawBlob.size === 0) {
+      throw new Error('Boş ses yanıtı alındı.');
+    }
+
+    const responseMime = (res.headers.get('content-type') || rawBlob.type || 'audio/mpeg')
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+    return rawBlob.type && rawBlob.type.startsWith('audio/')
+      ? rawBlob
+      : new Blob([rawBlob], {
+          type: responseMime.startsWith('audio/') ? responseMime : 'audio/mpeg'
+        });
+  } catch (err) {
+    if (timedOut && !externalSignal?.aborted) {
+      throw new OfflineAudioTimeoutError();
+    }
+    throw err;
   } finally {
     if (timeoutId !== null && typeof window !== 'undefined') {
       window.clearTimeout(timeoutId);
@@ -719,6 +758,33 @@ async function fetchCloudAudioBlobStandalone(
       externalSignal.removeEventListener('abort', onExternalAbort);
     }
   }
+}
+
+async function fetchCloudAudioBlobStandalone(
+  text: string,
+  voiceName: string,
+  pitchProfile: PitchProfileId,
+  externalSignal?: AbortSignal
+): Promise<Blob> {
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt <= CHUNK_FETCH_MAX_RETRIES; attempt++) {
+    if (externalSignal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    try {
+      return await fetchCloudAudioBlobOnce(text, voiceName, pitchProfile, externalSignal);
+    } catch (err) {
+      lastError = err;
+      if (externalSignal?.aborted) {
+        throw err;
+      }
+      if (attempt >= CHUNK_FETCH_MAX_RETRIES || !isRetryableOfflineNetworkOrTimeoutError(err)) {
+        throw err;
+      }
+      await abortableDelay(450, externalSignal);
+    }
+  }
+  throw lastError instanceof Error ? lastError : new OfflineAudioTimeoutError();
 }
 
 function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {

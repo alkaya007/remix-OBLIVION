@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'url';
 import express from 'express';
 import { GoogleGenAI, Type } from '@google/genai';
+import { Mp3Encoder } from '@breezystack/lamejs';
 import {
   fetchChapterContent,
   fetchRawHtmlSource,
@@ -1331,6 +1332,156 @@ async function startServer() {
     }
   );
 
+  const TTS_MIN_SAMPLE_RATE_HZ = 24000;
+  const TTS_MP3_BITRATE_KBPS = 48; // 3.5x speech clarity floor: >= 24 kHz mono, >= 48 kbps MP3
+  const LAME_SUPPORTED_SAMPLE_RATES = new Set([24000, 32000, 44100, 48000]);
+
+  const parseWavOrPcmToMonoInt16 = (
+    raw: Buffer,
+    mimeType: string
+  ): { samples: Int16Array; sampleRate: number } | null => {
+    if (raw.length < 2) return null;
+
+    if (
+      raw.length >= 44 &&
+      raw.toString('ascii', 0, 4) === 'RIFF' &&
+      raw.toString('ascii', 8, 12) === 'WAVE'
+    ) {
+      let audioFormat = 0;
+      let numChannels = 0;
+      let sampleRate = 0;
+      let bitsPerSample = 0;
+      let dataOffset = -1;
+      let dataLength = 0;
+
+      let offset = 12;
+      while (offset + 8 <= raw.length) {
+        const chunkId = raw.toString('ascii', offset, offset + 4);
+        const chunkSize = raw.readUInt32LE(offset + 4);
+        const chunkDataStart = offset + 8;
+
+        if (chunkId === 'fmt ' && chunkSize >= 16 && chunkDataStart + 16 <= raw.length) {
+          audioFormat = raw.readUInt16LE(chunkDataStart);
+          numChannels = raw.readUInt16LE(chunkDataStart + 2);
+          sampleRate = raw.readUInt32LE(chunkDataStart + 4);
+          bitsPerSample = raw.readUInt16LE(chunkDataStart + 14);
+        } else if (chunkId === 'data') {
+          dataOffset = chunkDataStart;
+          dataLength = Math.min(chunkSize, raw.length - chunkDataStart);
+          break;
+        }
+
+        const advance = 8 + chunkSize + (chunkSize & 1);
+        if (advance <= 8) break;
+        offset += advance;
+      }
+
+      if (
+        audioFormat !== 1 ||
+        bitsPerSample !== 16 ||
+        (numChannels !== 1 && numChannels !== 2) ||
+        sampleRate < TTS_MIN_SAMPLE_RATE_HZ ||
+        dataOffset < 0 ||
+        dataLength < 2
+      ) {
+        return null;
+      }
+
+      const totalInt16Count = Math.floor(dataLength / 2);
+      if (numChannels === 1) {
+        const samples = new Int16Array(totalInt16Count);
+        for (let i = 0; i < totalInt16Count; i++) {
+          samples[i] = raw.readInt16LE(dataOffset + i * 2);
+        }
+        return { samples, sampleRate };
+      }
+
+      const frameCount = Math.floor(totalInt16Count / 2);
+      const mono = new Int16Array(frameCount);
+      for (let i = 0; i < frameCount; i++) {
+        const left = raw.readInt16LE(dataOffset + i * 4);
+        const right = raw.readInt16LE(dataOffset + i * 4 + 2);
+        mono[i] = (left + right) >> 1;
+      }
+      return { samples: mono, sampleRate };
+    }
+
+    if (/audio\/(?:l16|pcm)/i.test(mimeType)) {
+      const rateMatch = mimeType.match(/rate=(\d+)/i);
+      const sampleRate = rateMatch ? Number(rateMatch[1]) : TTS_MIN_SAMPLE_RATE_HZ;
+      if (!Number.isFinite(sampleRate) || sampleRate < TTS_MIN_SAMPLE_RATE_HZ) {
+        return null;
+      }
+      const totalInt16Count = Math.floor(raw.length / 2);
+      const samples = new Int16Array(totalInt16Count);
+      for (let i = 0; i < totalInt16Count; i++) {
+        samples[i] = raw.readInt16LE(i * 2);
+      }
+      return { samples, sampleRate };
+    }
+
+    return null;
+  };
+
+  const transcodeTtsAudioToMp3 = (
+    rawBuffer: Buffer,
+    rawMimeType: string
+  ): { buffer: Buffer; contentType: string } => {
+    const normalizedMime = rawMimeType.split(';')[0].trim().toLowerCase();
+    if (normalizedMime === 'audio/mpeg' || normalizedMime === 'audio/mp3') {
+      return { buffer: rawBuffer, contentType: 'audio/mpeg' };
+    }
+
+    try {
+      const parsed = parseWavOrPcmToMonoInt16(rawBuffer, rawMimeType);
+      if (
+        parsed &&
+        parsed.samples.length > 0 &&
+        parsed.sampleRate >= TTS_MIN_SAMPLE_RATE_HZ &&
+        LAME_SUPPORTED_SAMPLE_RATES.has(parsed.sampleRate)
+      ) {
+        const encoder = new Mp3Encoder(1, parsed.sampleRate, TTS_MP3_BITRATE_KBPS);
+        const mp3Chunks: Buffer[] = [];
+        const blockSize = 1152;
+
+        for (let i = 0; i < parsed.samples.length; i += blockSize) {
+          const slice = parsed.samples.subarray(
+            i,
+            Math.min(i + blockSize, parsed.samples.length)
+          );
+          const encoded = encoder.encodeBuffer(slice);
+          if (encoded.length > 0) {
+            mp3Chunks.push(Buffer.from(encoded.buffer, encoded.byteOffset, encoded.byteLength));
+          }
+        }
+
+        const flushed = encoder.flush();
+        if (flushed.length > 0) {
+          mp3Chunks.push(Buffer.from(flushed.buffer, flushed.byteOffset, flushed.byteLength));
+        }
+
+        if (mp3Chunks.length > 0) {
+          return { buffer: Buffer.concat(mp3Chunks), contentType: 'audio/mpeg' };
+        }
+      }
+    } catch (encodeErr) {
+      console.error('TTS MP3 transcode fallback to raw binary:', encodeErr);
+    }
+
+    return {
+      buffer: rawBuffer,
+      contentType: normalizedMime.startsWith('audio/') ? normalizedMime : 'audio/wav',
+    };
+  };
+
+  interface InFlightAiTtsResult {
+    buffer: Buffer;
+    contentType: string;
+    keyEvents: ServerKeyEvent[];
+  }
+
+  const inFlightAiTtsRequests = new Map<string, Promise<InFlightAiTtsResult>>();
+
   app.post('/api/tts', ttsRateLimiter, requireOptionalAccessPin, async (req, res) => {
     try {
       if (!hasAnyExecutionKeySource(req)) {
@@ -1361,49 +1512,91 @@ async function startServer() {
 
       const style = `${VOICE_STYLE_MAP[voiceName]}; ${PITCH_STYLE_MODIFIER[pitchProfile]}. Türkçe dilinde doğal telaffuzla oku.`;
 
-      const response = await executeWithRequestKeyPool(req, res, 'tts', (ai) =>
-        withGeminiTimeout((abortSignal) =>
-          ai.models.generateContent({
-            model: 'gemini-3.8-flash-lite-tts',
-            contents: [
-              {
-                role: 'user',
-                parts: [
+      const clientKeyScope = req.get('x-gemini-api-keys') || (hasRequestLocalKeysFlag(req) ? 'local-empty' : 'server');
+      const dedupKey = crypto
+        .createHash('sha256')
+        .update(`${clientKeyScope}|${voiceName}|${pitchProfile}|${text}`)
+        .digest('hex');
+
+      let inFlightPromise = inFlightAiTtsRequests.get(dedupKey);
+      if (!inFlightPromise) {
+        const jobPromise = (async (): Promise<InFlightAiTtsResult> => {
+          const response = await executeWithRequestKeyPool(req, res, 'tts', (ai) =>
+            withGeminiTimeout((abortSignal) =>
+              ai.models.generateContent({
+                model: 'gemini-3.8-flash-lite-tts',
+                contents: [
                   {
-                    text,
-                    speechMetadata: {
-                      style,
-                    },
-                  } as { text: string; speechMetadata: { style: string } },
+                    role: 'user',
+                    parts: [
+                      {
+                        text,
+                        speechMetadata: {
+                          style,
+                        },
+                      } as { text: string; speechMetadata: { style: string } },
+                    ],
+                  },
                 ],
-              },
-            ],
-            config: {
-              abortSignal,
-              responseModalities: ['AUDIO'],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName },
+                config: {
+                  abortSignal,
+                  responseModalities: ['AUDIO'],
+                  speechConfig: {
+                    voiceConfig: {
+                      prebuiltVoiceConfig: { voiceName },
+                    },
+                  },
                 },
-              },
-            },
-          })
-        )
-      );
+              })
+            )
+          );
 
-      const inlineData = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
-      const base64Audio = inlineData?.data;
+          const inlineData = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+          const base64Audio = inlineData?.data;
 
-      if (!base64Audio) {
-        res.status(502).json({ error: 'Ses verisi üretilemedi.' });
-        return;
+          if (!base64Audio) {
+            const err = new Error('Ses verisi üretilemedi.');
+            (err as Error & { status?: number }).status = 502;
+            throw err;
+          }
+
+          const rawAudioBuffer = Buffer.from(base64Audio, 'base64');
+          const { buffer, contentType } = transcodeTtsAudioToMp3(
+            rawAudioBuffer,
+            inlineData?.mimeType || 'audio/wav'
+          );
+          const keyEvents = Array.isArray(res.locals._oblivionKeyEvents)
+            ? (res.locals._oblivionKeyEvents as ServerKeyEvent[])
+            : [];
+
+          return { buffer, contentType, keyEvents };
+        })();
+
+        inFlightPromise = jobPromise;
+        inFlightAiTtsRequests.set(dedupKey, jobPromise);
+        void jobPromise
+          .catch(() => {})
+          .finally(() => {
+            if (inFlightAiTtsRequests.get(dedupKey) === jobPromise) {
+              inFlightAiTtsRequests.delete(dedupKey);
+            }
+          });
       }
 
-      res.json({
-        audioBase64: base64Audio,
-        mimeType: inlineData?.mimeType || 'audio/wav',
-      });
+      const result = await inFlightPromise;
+      if (res.writableEnded) return;
+
+      if (result.keyEvents.length > 0 && !res.getHeader('X-Oblivion-Key-Events')) {
+        res.setHeader('X-Oblivion-Key-Events', JSON.stringify(result.keyEvents));
+      }
+
+      res.setHeader('Content-Type', result.contentType);
+      res.setHeader('Content-Length', String(result.buffer.length));
+      res.setHeader('Cache-Control', 'private, max-age=86400');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.status(200).send(result.buffer);
     } catch (err: unknown) {
+      if (res.writableEnded) return;
       console.error('TTS API error:', err);
       const status = extractGeminiStatus(err);
       const message =
@@ -1600,16 +1793,38 @@ async function startServer() {
     }
   };
 
+  interface InFlightFreeTtsEntry {
+    promise: Promise<Buffer>;
+    controller: AbortController;
+    waiters: number;
+  }
+
+  const inFlightFreeTtsRequests = new Map<string, InFlightFreeTtsEntry>();
+
   const handleFreeTtsRequest: express.RequestHandler = async (req, res) => {
-    const requestAbortController = new AbortController();
+    let clientDisconnected = false;
+    let activeEntry: InFlightFreeTtsEntry | null = null;
+    let decremented = false;
+
+    const releaseWaiter = () => {
+      if (decremented || !activeEntry) return;
+      decremented = true;
+      activeEntry.waiters = Math.max(0, activeEntry.waiters - 1);
+      if (activeEntry.waiters === 0) {
+        activeEntry.controller.abort();
+      }
+    };
+
     const onReqClose = () => {
       if (!req.complete || req.aborted || req.socket?.destroyed) {
-        requestAbortController.abort();
+        clientDisconnected = true;
+        releaseWaiter();
       }
     };
     const onResClose = () => {
       if (!res.writableEnded) {
-        requestAbortController.abort();
+        clientDisconnected = true;
+        releaseWaiter();
       }
     };
     req.on('close', onReqClose);
@@ -1651,41 +1866,73 @@ async function startServer() {
         return;
       }
 
-      const rawBuffers: Buffer[] = new Array<Buffer>(chunks.length);
-      let nextIdx = 0;
-      const workerCount = Math.min(FREE_TTS_CONCURRENCY, chunks.length);
-      await Promise.all(
-        Array.from({ length: workerCount }, async () => {
-          while (!requestAbortController.signal.aborted) {
-            const idx = nextIdx++;
-            if (idx >= chunks.length) break;
-            rawBuffers[idx] = await fetchFreeTtsChunkWithRetry(
-              chunks[idx],
-              lang,
-              requestAbortController.signal
-            );
-          }
-        })
-      );
+      const dedupKey = crypto
+        .createHash('sha256')
+        .update(`${lang.toLowerCase()}|${trimmed}`)
+        .digest('hex');
 
-      if (requestAbortController.signal.aborted || res.writableEnded) {
+      let entry = inFlightFreeTtsRequests.get(dedupKey);
+      if (!entry) {
+        const sharedController = new AbortController();
+        const jobPromise = (async (): Promise<Buffer> => {
+          const rawBuffers: Buffer[] = new Array<Buffer>(chunks.length);
+          let nextIdx = 0;
+          const workerCount = Math.min(FREE_TTS_CONCURRENCY, chunks.length);
+          await Promise.all(
+            Array.from({ length: workerCount }, async () => {
+              while (!sharedController.signal.aborted) {
+                const idx = nextIdx++;
+                if (idx >= chunks.length) break;
+                rawBuffers[idx] = await fetchFreeTtsChunkWithRetry(
+                  chunks[idx],
+                  lang,
+                  sharedController.signal
+                );
+              }
+            })
+          );
+
+          if (sharedController.signal.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+
+          const buffers = rawBuffers.map((buf, idx) =>
+            idx === 0 ? buf : stripLeadingId3v2(buf)
+          );
+          return Buffer.concat(buffers);
+        })();
+
+        entry = {
+          promise: jobPromise,
+          controller: sharedController,
+          waiters: 0,
+        };
+        inFlightFreeTtsRequests.set(dedupKey, entry);
+        void jobPromise
+          .catch(() => {})
+          .finally(() => {
+            if (inFlightFreeTtsRequests.get(dedupKey) === entry) {
+              inFlightFreeTtsRequests.delete(dedupKey);
+            }
+          });
+      }
+
+      activeEntry = entry;
+      entry.waiters += 1;
+
+      const mergedMp3 = await entry.promise;
+
+      if (clientDisconnected || res.writableEnded) {
         return;
       }
 
-      const buffers = rawBuffers.map((buf, idx) =>
-        idx === 0 ? buf : stripLeadingId3v2(buf)
-      );
-
-      const mergedMp3 = Buffer.concat(buffers);
       res.setHeader('Content-Type', 'audio/mpeg');
       res.setHeader('Content-Length', String(mergedMp3.length));
-      res.setHeader(
-        'Cache-Control',
-        CONFIGURED_ACCESS_PIN ? 'private, max-age=3600' : 'public, max-age=3600'
-      );
+      res.setHeader('Cache-Control', 'private, max-age=86400');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       res.status(200).send(mergedMp3);
     } catch (err: unknown) {
-      if (requestAbortController.signal.aborted || res.writableEnded) {
+      if (clientDisconnected || res.writableEnded) {
         return;
       }
       console.error('Free TTS API error:', err);
@@ -1700,6 +1947,7 @@ async function startServer() {
             : 'Ücretsiz bulut seslendirme verisi alınamadı.',
       });
     } finally {
+      releaseWaiter();
       req.off('close', onReqClose);
       res.off('close', onResClose);
     }
