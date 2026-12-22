@@ -149,15 +149,28 @@ export function normalizeChapterUrlKey(raw: string | null | undefined): string {
   }
 }
 
-export function getPlainTextLengthFromHtml(html: string | null | undefined): number {
-  if (!html) return 0;
+const SPA_LOADING_OR_CHROME_RE =
+  /(bölüm\s+yükleniyor|bolum\s+yukleniyor|yükleniyor\.{2,3}|yukleniyor\.{2,3}|loading\s+chapter|okuyucu\s+ayarları|okuyucu\s+ayarlari|okuma\s+deneyiminizi\s+özelleştirin|okuma\s+deneyiminizi\s+ozellestirin|yazı\s+tipi\s+ailesi|yazi\s+tipi\s+ailesi|kendi\s+hik[âa]yeni\s+burada\s+yay[ıi]nla|yorumu\s+bildir)/i;
+
+export function getPlainTextFromHtml(html: string | null | undefined): string {
+  if (!html) return '';
   return html
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
     .replace(/<[^>]+>/g, ' ')
     .replace(/&nbsp;/gi, ' ')
     .replace(/\s+/g, ' ')
-    .trim().length;
+    .trim();
+}
+
+export function getPlainTextLengthFromHtml(html: string | null | undefined): number {
+  return getPlainTextFromHtml(html).length;
+}
+
+export function isLoadingOrChromeChapterHtml(html: string | null | undefined): boolean {
+  const plain = getPlainTextFromHtml(html);
+  if (!plain) return true;
+  return SPA_LOADING_OR_CHROME_RE.test(plain);
 }
 
 /**
@@ -355,8 +368,11 @@ export async function smartMergeChaptersIntoBook(params: {
     const existingSourceUrl = metaSourceUrlByIndex.get(ex.index) || null;
     const chapterNumber = extractChapterNumber(ex.title, existingSourceUrl);
     const plainLen = getPlainTextLengthFromHtml(ex.content);
+    const hasLoadingOrChromeJunk = isLoadingOrChromeChapterHtml(ex.content);
     const isCorruptOrEmpty =
-      plainLen < 100 || FenrirDB.isChapterBodyEmptyOrCorrupt(ex.content);
+      plainLen < 100 ||
+      hasLoadingOrChromeJunk ||
+      FenrirDB.isChapterBodyEmptyOrCorrupt(ex.content);
 
     const slot: MergedSlot = {
       title: ex.title || `Bölüm ${ex.index + 1}`,
@@ -398,10 +414,18 @@ export async function smartMergeChaptersIntoBook(params: {
       (inc.chapterNumber !== null ? exByNum.get(inc.chapterNumber) : undefined);
 
     if (matched) {
-      if (matched.isCorruptOrEmpty && inc.plainLen > matched.plainLen && inc.plainLen >= 80) {
+      const incomingHasChromeJunk = isLoadingOrChromeChapterHtml(inc.content);
+      const incomingIsCleanFull = inc.plainLen >= 300 && !incomingHasChromeJunk;
+      const incomingRepairsShort =
+        matched.plainLen < 100 &&
+        inc.plainLen > matched.plainLen &&
+        inc.plainLen >= 80 &&
+        !incomingHasChromeJunk;
+
+      if (matched.isCorruptOrEmpty && (incomingIsCleanFull || incomingRepairsShort)) {
         matched.content = inc.content;
         matched.plainLen = inc.plainLen;
-        matched.isCorruptOrEmpty = inc.plainLen < 100;
+        matched.isCorruptOrEmpty = inc.plainLen < 100 || incomingHasChromeJunk;
         if (inc.sourceUrl && !matched.sourceUrl) {
           matched.sourceUrl = inc.sourceUrl;
         }
