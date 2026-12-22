@@ -17,7 +17,7 @@ import {
   forceClearAndRestartDownloadJob,
   type BackgroundDownloadJob
 } from '../services/backgroundScraper';
-import { generateNovelBookmarklet } from '../services/bookmarkletGenerator';
+import { buildBookmarkletMiniLoader } from '../utils/bookmarkletLoader';
 import {
   getDownloadNotificationPermission,
   isDownloadNotificationsEnabled,
@@ -139,11 +139,8 @@ export function BackgroundDownloadBanner({
     }
   };
 
-  const handleCopyBookmarkletForJob = async (rec: DownloadJobRecord, savedCount: number) => {
-    const code = generateNovelBookmarklet({
-      startChapter: Math.max(1, savedCount + 1),
-      endChapter: rec.chapters.length > 0 ? rec.chapters.length : null
-    });
+  const handleCopyBookmarkletForJob = async (rec: DownloadJobRecord, _savedCount: number) => {
+    const code = buildBookmarkletMiniLoader();
     let copied = false;
     try {
       if (navigator.clipboard?.writeText) {

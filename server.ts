@@ -2207,6 +2207,19 @@ async function startServer() {
 
   const httpServer = http.createServer(app);
 
+  // Explicit external bookmarklet script route (before Vite, express.static, and SPA catch-all)
+  app.get('/bookmarklet.js', (_req, res) => {
+    const bookmarkletPath =
+      process.env.NODE_ENV === 'production'
+        ? path.resolve(__dirname, 'dist', 'bookmarklet.js')
+        : path.resolve(__dirname, 'public', 'bookmarklet.js');
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.sendFile(bookmarkletPath);
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

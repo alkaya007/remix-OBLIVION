@@ -31,9 +31,9 @@ import {
 import type { TranslationJob } from '../services/translationEngine';
 import {
   extractSingleChapterFromHtml,
-  generateNovelBookmarklet,
   openOblivionDownloaderOverlay
 } from '../services/bookmarkletGenerator';
+import { buildBookmarkletMiniLoader } from '../utils/bookmarkletLoader';
 import {
   buildStagedImportFromExtractedChapter,
   importBookOrPackageFile,
@@ -189,8 +189,8 @@ export function WebScraperScreen({
   }, [bmDelayMs, bmRangeEnd, bmRangeStart]);
 
   const bookmarkletCode = useMemo(
-    () => generateNovelBookmarklet(bookmarkletOptions),
-    [bookmarkletOptions]
+    () => buildBookmarkletMiniLoader(bookmarkletOptions.appOrigin),
+    [bookmarkletOptions.appOrigin]
   );
 
   const lastHandledShareNonceRef = useRef<number | null>(null);
@@ -1433,7 +1433,7 @@ export function WebScraperScreen({
                       Tek Satırlık Chrome Yer İmi (Bookmarklet) Kodu
                     </span>
                     <span className="text-[11px] font-mono text-[#64748B]">
-                      ({(bookmarkletCode.length / 1024).toFixed(1)} KB)
+                      ({bookmarkletCode.length} karakter)
                     </span>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
