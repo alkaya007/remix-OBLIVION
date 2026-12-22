@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, Replace, Square, Volume2 } from 'lucide-react';
 import {
   AI_TURKISH_VOICES,
@@ -8,7 +8,7 @@ import {
   PITCH_PROFILES,
   SUPPORTED_RATES
 } from '../services/tts';
-import type { PitchProfileId, TtsStatus } from '../types';
+import type { PitchProfileId } from '../types';
 import {
   replaceTermInPlainText,
   scanTermMatchesInChapters,
@@ -34,6 +34,7 @@ export function TermReplacerPanel({
   onShowToast
 }: TermReplacerPanelProps) {
   const [findTerm, setFindTerm] = useState('');
+  const [debouncedFindTerm, setDebouncedFindTerm] = useState('');
   const [replaceTerm, setReplaceTerm] = useState('');
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [wholeWord, setWholeWord] = useState(true);
@@ -43,39 +44,43 @@ export function TermReplacerPanel({
   const [customTestText, setCustomTestText] = useState('');
   const [hasCustomTestText, setHasCustomTestText] = useState(false);
 
-  // Sync with global FenrirTTS settings
-  const [ttsStatus, setTtsStatus] = useState<TtsStatus>(() => FenrirTTS.getStatus());
+  // Local preview state & global voice preference controls (never overrides GlobalTts callbacks)
   const [activeAuditionMode, setActiveAuditionMode] = useState<'old' | 'new' | null>(null);
+  const auditionTokenRef = useRef(0);
   const [ttsVoices, setTtsVoices] = useState<SpeechSynthesisVoice[]>(() => FenrirTTS.getVoices());
   const [ttsVoiceURI, setTtsVoiceURI] = useState(() => FenrirTTS.getVoiceURI());
   const [ttsRate, setTtsRate] = useState(() => FenrirTTS.getRate());
   const [ttsPitch, setTtsPitch] = useState<PitchProfileId>(() => FenrirTTS.getPitchProfile());
 
   useEffect(() => {
-    FenrirTTS.setCallbacks({
-      onStateChange: (status) => {
-        setTtsStatus(status);
-        if (status === 'stopped') {
-          setActiveAuditionMode(null);
-        }
-      },
-      onVoicesChanged: (voices) => {
-        setTtsVoices(voices);
-        setTtsVoiceURI(FenrirTTS.getVoiceURI());
-      },
-      onChapterEnd: () => {
-        setActiveAuditionMode(null);
-      },
-      onError: (err) => {
-        setActiveAuditionMode(null);
-        onShowToast(err.message || 'Sesli önizleme başlatılamadı.', true);
-      }
-    });
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      const handleVoicesChanged = () => {
+        setTtsVoices(FenrirTTS.getVoices());
+      };
+      window.speechSynthesis.addEventListener?.('voiceschanged', handleVoicesChanged);
+      return () => {
+        window.speechSynthesis.removeEventListener?.('voiceschanged', handleVoicesChanged);
+        auditionTokenRef.current += 1;
+        FenrirTTS.stopPreview();
+      };
+    }
 
     return () => {
-      FenrirTTS.stop();
+      auditionTokenRef.current += 1;
+      FenrirTTS.stopPreview();
     };
-  }, [onShowToast]);
+  }, []);
+
+  useEffect(() => {
+    if (!findTerm) {
+      setDebouncedFindTerm('');
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedFindTerm(findTerm);
+    }, 280);
+    return () => window.clearTimeout(timer);
+  }, [findTerm]);
 
   const options: TermReplaceOptions = useMemo(
     () => ({ caseSensitive, wholeWord }),
@@ -83,9 +88,11 @@ export function TermReplacerPanel({
   );
 
   const matchSummary = useMemo(
-    () => scanTermMatchesInChapters(chapters, findTerm, options),
-    [chapters, findTerm, options]
+    () => scanTermMatchesInChapters(chapters, debouncedFindTerm, options),
+    [chapters, debouncedFindTerm, options]
   );
+
+  const isScanning = findTerm !== debouncedFindTerm;
 
   // Auto-update audition sample sentence when search term changes (unless user typed custom text)
   useEffect(() => {
@@ -93,12 +100,14 @@ export function TermReplacerPanel({
     if (matchSummary.sampleSentences.length > 0) {
       const idx = sampleIndex % matchSummary.sampleSentences.length;
       setCustomTestText(matchSummary.sampleSentences[idx]);
+    } else if (debouncedFindTerm.trim()) {
+      setCustomTestText(debouncedFindTerm.trim());
     } else if (findTerm.trim()) {
       setCustomTestText(findTerm.trim());
     } else {
       setCustomTestText('');
     }
-  }, [findTerm, hasCustomTestText, matchSummary.sampleSentences, sampleIndex]);
+  }, [debouncedFindTerm, findTerm, hasCustomTestText, matchSummary.sampleSentences, sampleIndex]);
 
   const effectiveTestSentence = customTestText.trim() || findTerm.trim() || replaceTerm.trim();
 
@@ -115,13 +124,20 @@ export function TermReplacerPanel({
       onShowToast('Dinlemek için önce bir terim veya örnek cümle girin.', true);
       return;
     }
-    if (ttsStatus === 'playing' && activeAuditionMode === mode) {
-      FenrirTTS.stop();
+    if (activeAuditionMode === mode) {
+      auditionTokenRef.current += 1;
+      FenrirTTS.stopPreview();
       setActiveAuditionMode(null);
       return;
     }
+    const token = ++auditionTokenRef.current;
+    FenrirTTS.stopPreview();
     setActiveAuditionMode(mode);
-    FenrirTTS.play([textToSpeak], 0);
+    FenrirTTS.speakPreview(textToSpeak, undefined, () => {
+      if (auditionTokenRef.current === token) {
+        setActiveAuditionMode(null);
+      }
+    });
   };
 
   const handleCycleSample = () => {
@@ -227,10 +243,12 @@ export function TermReplacerPanel({
             <span className="text-[#94A3B8]">Kitap içi eşleşme:</span>
             <span
               className={`font-semibold tabular-nums ${
-                matchSummary.totalMatches > 0 ? 'text-[#C4B5FD]' : 'text-[#94A3B8]'
+                !isScanning && matchSummary.totalMatches > 0 ? 'text-[#C4B5FD]' : 'text-[#94A3B8]'
               }`}
             >
-              {matchSummary.matchedChapterCount} bölümde {matchSummary.totalMatches} kez geçiyor
+              {isScanning
+                ? 'Taranıyor…'
+                : `${matchSummary.matchedChapterCount} bölümde ${matchSummary.totalMatches} kez geçiyor`}
             </span>
           </div>
         )}
@@ -348,12 +366,12 @@ export function TermReplacerPanel({
             disabled={!effectiveTestSentence}
             onClick={() => handleAudition('old')}
             className={`min-h-[42px] flex-1 min-w-[140px] px-3.5 py-2 rounded-xl border text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-40 ${
-              ttsStatus === 'playing' && activeAuditionMode === 'old'
+              activeAuditionMode === 'old'
                 ? 'bg-[#8B5CF6]/25 border-[#8B5CF6] text-[#E2E8F0]'
                 : 'bg-[#1A172B] hover:bg-[#231F3A] border-[#2A2442] text-[#E2E8F0]'
             }`}
           >
-            {ttsStatus === 'playing' && activeAuditionMode === 'old' ? (
+            {activeAuditionMode === 'old' ? (
               <>
                 <Square className="w-3.5 h-3.5 fill-current" />
                 <span>Durdur</span>
@@ -371,12 +389,12 @@ export function TermReplacerPanel({
             disabled={!replacedTestSentence}
             onClick={() => handleAudition('new')}
             className={`min-h-[42px] flex-1 min-w-[140px] px-3.5 py-2 rounded-xl border text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-40 ${
-              ttsStatus === 'playing' && activeAuditionMode === 'new'
+              activeAuditionMode === 'new'
                 ? 'bg-emerald-600 border-emerald-400 text-white'
                 : 'bg-emerald-600/20 hover:bg-emerald-600/30 border-emerald-500/40 text-emerald-200'
             }`}
           >
-            {ttsStatus === 'playing' && activeAuditionMode === 'new' ? (
+            {activeAuditionMode === 'new' ? (
               <>
                 <Square className="w-3.5 h-3.5 fill-current" />
                 <span>Durdur</span>
@@ -394,7 +412,7 @@ export function TermReplacerPanel({
       {/* Apply Button */}
       <button
         type="button"
-        disabled={applying || !findTerm || matchSummary.totalMatches === 0}
+        disabled={applying || isScanning || !findTerm || matchSummary.totalMatches === 0}
         onClick={() => void handleApply()}
         className="min-h-[48px] w-full px-5 py-3 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] disabled:opacity-45 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-[0_0_18px_rgba(139,92,246,0.38)] transition-all"
       >
@@ -402,7 +420,9 @@ export function TermReplacerPanel({
         <span>
           {applying
             ? 'Değişiklikler Uygulanıyor...'
-            : `${applyButtonLabel} (${matchSummary.totalMatches} eşleşme)`}
+            : isScanning
+              ? 'Eşleşmeler Taranıyor...'
+              : `${applyButtonLabel} (${matchSummary.totalMatches} eşleşme)`}
         </span>
       </button>
     </div>

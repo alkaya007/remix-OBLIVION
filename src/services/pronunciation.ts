@@ -40,15 +40,47 @@ function parseRomanNumeral(roman: string): number | null {
 const CONTEXT_ROMAN_PREFIXES =
   '(?:Bölüm|Bolum|Kısım|Kisim|Cilt|Seviye|Sınıf|Sinif|Kat|Evre|Aşama|Asama|Grade|Rank|Tier|Phase|Act|Part|Chapter|Book|Volume|Vol\\.?|Stage)';
 
+const CONTEXTUAL_ROMAN_REGEX = new RegExp(
+  `\\b(${CONTEXT_ROMAN_PREFIXES})\\s+(X{0,3}(?:IX|IV|V?I{1,3}|V|X))(?![\\p{L}\\p{N}_])`,
+  'giu'
+);
+
+interface CompiledPronunciationRule {
+  rule: PronunciationRule;
+  regex: RegExp;
+  safeSpoken: string;
+}
+
+let cachedRules: PronunciationRule[] | null = null;
+let cachedCompiledRules: CompiledPronunciationRule[] | null = null;
+let cachedRomanEnabled: boolean | null = null;
+const overrideCompiledCache = new WeakMap<PronunciationRule[], CompiledPronunciationRule[]>();
+let storageListenerBound = false;
+
+function invalidatePronunciationRulesCache(): void {
+  cachedRules = null;
+  cachedCompiledRules = null;
+}
+
+function ensureStorageSyncListener(): void {
+  if (storageListenerBound || typeof window === 'undefined') return;
+  storageListenerBound = true;
+  window.addEventListener('storage', (event) => {
+    if (event.key === null || event.key === RULES_STORAGE_KEY) {
+      invalidatePronunciationRulesCache();
+    }
+    if (event.key === null || event.key === ROMAN_STORAGE_KEY) {
+      cachedRomanEnabled = null;
+    }
+  });
+}
+
 export function convertRomanNumeralsForSpeech(text: string): string {
   if (!text) return text;
 
   // 1. Contextual single-or-multi-char Roman numerals (e.g., "Bölüm IV", "Seviye V", "Rank I", "Kısım X")
-  const contextualRegex = new RegExp(
-    `\\b(${CONTEXT_ROMAN_PREFIXES})\\s+(X{0,3}(?:IX|IV|V?I{1,3}|V|X))(?![\\p{L}\\p{N}_])`,
-    'giu'
-  );
-  let out = text.replace(contextualRegex, (full, prefix: string, roman: string) => {
+  CONTEXTUAL_ROMAN_REGEX.lastIndex = 0;
+  let out = text.replace(CONTEXTUAL_ROMAN_REGEX, (full, prefix: string, roman: string) => {
     if (roman !== roman.toUpperCase()) return full;
     const val = parseRomanNumeral(roman);
     return val ? `${prefix} ${val}` : full;
@@ -77,19 +109,40 @@ export function convertRomanNumeralsForSpeech(text: string): string {
   return out;
 }
 
-export function loadPronunciationRules(): PronunciationRule[] {
+function readPronunciationRulesInternal(): PronunciationRule[] {
+  ensureStorageSyncListener();
+  if (cachedRules !== null) {
+    return cachedRules;
+  }
   try {
     const raw = localStorage.getItem(RULES_STORAGE_KEY);
-    if (!raw) return [];
+    if (!raw) {
+      cachedRules = [];
+      return cachedRules;
+    }
     const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
+    if (!Array.isArray(parsed)) {
+      cachedRules = [];
+      return cachedRules;
+    }
+    cachedRules = parsed.filter(
       (item): item is PronunciationRule =>
-        Boolean(item && typeof item.id === 'string' && typeof item.pattern === 'string')
+        Boolean(
+          item &&
+            typeof item.id === 'string' &&
+            typeof item.pattern === 'string' &&
+            typeof item.spokenAs === 'string'
+        )
     );
+    return cachedRules;
   } catch {
-    return [];
+    cachedRules = [];
+    return cachedRules;
   }
+}
+
+export function loadPronunciationRules(): PronunciationRule[] {
+  return [...readPronunciationRulesInternal()];
 }
 
 export function savePronunciationRules(rules: PronunciationRule[]): void {
@@ -97,19 +150,28 @@ export function savePronunciationRules(rules: PronunciationRule[]): void {
     localStorage.setItem(RULES_STORAGE_KEY, JSON.stringify(rules));
   } catch {
     // Ignore storage quota errors
+  } finally {
+    invalidatePronunciationRulesCache();
   }
 }
 
 export function loadRomanNumeralsEnabled(): boolean {
+  ensureStorageSyncListener();
+  if (cachedRomanEnabled !== null) {
+    return cachedRomanEnabled;
+  }
   try {
     const val = localStorage.getItem(ROMAN_STORAGE_KEY);
-    return val === null ? true : val === 'true';
+    cachedRomanEnabled = val === null ? true : val === 'true';
+    return cachedRomanEnabled;
   } catch {
+    cachedRomanEnabled = true;
     return true;
   }
 }
 
 export function saveRomanNumeralsEnabled(enabled: boolean): void {
+  cachedRomanEnabled = Boolean(enabled);
   try {
     localStorage.setItem(ROMAN_STORAGE_KEY, String(enabled));
   } catch {
@@ -121,6 +183,45 @@ function escapeRegExp(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function compilePronunciationRules(rules: PronunciationRule[]): CompiledPronunciationRule[] {
+  const compiled: CompiledPronunciationRule[] = [];
+  for (const rule of rules) {
+    if (!rule || !rule.enabled || !rule.pattern || typeof rule.spokenAs !== 'string') continue;
+    const escaped = escapeRegExp(rule.pattern);
+    const flags = rule.matchCase ? 'gu' : 'giu';
+    try {
+      const regex = rule.wholeWord
+        ? new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, flags)
+        : new RegExp(escaped, flags);
+      compiled.push({
+        rule,
+        regex,
+        safeSpoken: rule.spokenAs.replace(/\$/g, '$$$$')
+      });
+    } catch {
+      // Ignore malformed rule pattern
+    }
+  }
+  return compiled;
+}
+
+function getCompiledRules(overrideRules?: PronunciationRule[]): CompiledPronunciationRule[] {
+  if (overrideRules) {
+    const existing = overrideCompiledCache.get(overrideRules);
+    if (existing) return existing;
+    const compiled = compilePronunciationRules(overrideRules);
+    overrideCompiledCache.set(overrideRules, compiled);
+    return compiled;
+  }
+
+  ensureStorageSyncListener();
+  if (cachedCompiledRules !== null) {
+    return cachedCompiledRules;
+  }
+  cachedCompiledRules = compilePronunciationRules(readPronunciationRulesInternal());
+  return cachedCompiledRules;
+}
+
 export function applyPronunciationRules(
   rawText: string,
   bookId?: string | null,
@@ -129,23 +230,17 @@ export function applyPronunciationRules(
 ): string {
   if (!rawText) return rawText;
 
-  const rules = overrideRules ?? loadPronunciationRules();
+  const compiledRules = getCompiledRules(overrideRules);
   const romanEnabled = overrideRomanEnabled ?? loadRomanNumeralsEnabled();
 
   let result = rawText;
 
-  for (const rule of rules) {
-    if (!rule.enabled || !rule.pattern) continue;
+  for (const entry of compiledRules) {
+    const { rule, regex, safeSpoken } = entry;
     if (rule.bookId && bookId && rule.bookId !== bookId) continue;
     if (rule.bookId && !bookId) continue;
 
-    const escaped = escapeRegExp(rule.pattern);
-    const flags = rule.matchCase ? 'gu' : 'giu';
-    const regex = rule.wholeWord
-      ? new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, flags)
-      : new RegExp(escaped, flags);
-
-    const safeSpoken = rule.spokenAs.replace(/\$/g, '$$$$');
+    regex.lastIndex = 0;
     result = result.replace(regex, safeSpoken);
   }
 

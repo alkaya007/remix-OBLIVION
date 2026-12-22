@@ -881,6 +881,8 @@ class FenrirTTSEngine {
   private wakeCheckBridgeActive = false;
   private wakeCheckDurationSec = 20;
   private wakeCheckEpoch = 0;
+  private wakeCheckStartedAt = 0;
+  private wakeCheckFallbackTimer: number | null = null;
   private wakeCheckLastReportedSec = -1;
   private wakeCheckOnTick: ((secLeft: number) => void) | null = null;
   private wakeCheckOnExpired: (() => void) | null = null;
@@ -892,6 +894,7 @@ class FenrirTTSEngine {
 
   private activeAbortController: AbortController | null = null;
   private prefetchAbortController: AbortController | null = null;
+  private prefetchPipelineId = 0;
   private audioCache = new Map<string, string>();
   private pendingFetches = new Map<
     string,
@@ -915,8 +918,12 @@ class FenrirTTSEngine {
     voiceName: string;
     sentenceIndex: number;
   } | null = null;
+  private sentencesChapterKey: string | null = null;
+  private sentencesVersionKey = '';
+  private sentencesVersionSeq = 0;
   private canonicalBatchesCache: {
     sentencesRef: SpeechSentence[];
+    versionSeq: number;
     signature: string;
     batches: AiSpeechBatch[];
   } | null = null;
@@ -1063,9 +1070,19 @@ class FenrirTTSEngine {
   private clearWakeCheckCallbacks(): void {
     this.wakeCheckBridgeActive = false;
     this.wakeCheckEpoch = 0;
+    this.wakeCheckStartedAt = 0;
     this.wakeCheckLastReportedSec = -1;
     this.wakeCheckOnTick = null;
     this.wakeCheckOnExpired = null;
+    if (this.wakeCheckFallbackTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.wakeCheckFallbackTimer);
+      this.wakeCheckFallbackTimer = null;
+    }
+  }
+
+  private hasWakeCheckWallClockExpired(): boolean {
+    if (!this.wakeCheckBridgeActive || this.wakeCheckStartedAt <= 0) return false;
+    return Date.now() - this.wakeCheckStartedAt >= this.wakeCheckDurationSec * 1000;
   }
 
   private beginInternalSrcSwap(): number {
@@ -1138,8 +1155,17 @@ class FenrirTTSEngine {
     }
 
     const duration = this.wakeCheckDurationSec;
-    const rawPos = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
-    const pos = Math.min(duration, Math.max(0, rawPos));
+    const wallElapsedSec =
+      this.wakeCheckStartedAt > 0
+        ? Math.max(0, (Date.now() - this.wakeCheckStartedAt) / 1000)
+        : 0;
+    if (wallElapsedSec >= duration) {
+      this.handleWakeCheckTrackEnded(this.wakeCheckEpoch);
+      return;
+    }
+
+    const rawPos = Number.isFinite(audio.currentTime) ? Math.max(0, audio.currentTime) : 0;
+    const pos = Math.min(duration, Math.max(rawPos, wallElapsedSec));
     const secLeft = Math.max(0, Math.ceil(duration - pos));
 
     FenrirMediaSession.updatePositionState({
@@ -1173,6 +1199,10 @@ class FenrirTTSEngine {
     if (this.isPaused) return;
 
     if (this.wakeCheckBridgeActive && this.audioMode === 'wake_check') {
+      if (this.hasWakeCheckWallClockExpired()) {
+        this.handleWakeCheckTrackEnded(this.wakeCheckEpoch);
+        return;
+      }
       const audio = this.persistentAudio;
       if (audio) {
         if (audio.ended || (Number.isFinite(audio.currentTime) && audio.currentTime >= this.wakeCheckDurationSec - 0.05)) {
@@ -1307,6 +1337,10 @@ class FenrirTTSEngine {
       }
 
       if (this.wakeCheckBridgeActive && this.audioMode === 'wake_check') {
+        if (this.hasWakeCheckWallClockExpired()) {
+          this.handleWakeCheckTrackEnded(this.wakeCheckEpoch);
+          return;
+        }
         const audio = this.persistentAudio;
         if (audio) {
           if (audio.ended || (Number.isFinite(audio.currentTime) && audio.currentTime >= this.wakeCheckDurationSec - 0.05)) {
@@ -1811,12 +1845,29 @@ class FenrirTTSEngine {
     }
     this.clearPrefetchPipeline();
 
+    this.clearWakeCheckCallbacks();
     this.wakeCheckBridgeActive = true;
     this.wakeCheckDurationSec = durationSec;
     this.wakeCheckEpoch = epoch;
+    this.wakeCheckStartedAt = Date.now();
     this.wakeCheckLastReportedSec = durationSec;
     this.wakeCheckOnTick = onTickSecondsLeft;
     this.wakeCheckOnExpired = onExpired;
+
+    // Wall-clock fallback timer in case autoplay/audio-focus is rejected with screen off
+    if (typeof window !== 'undefined') {
+      this.wakeCheckFallbackTimer = window.setTimeout(() => {
+        this.wakeCheckFallbackTimer = null;
+        if (
+          this.wakeCheckBridgeActive &&
+          this.wakeCheckEpoch === epoch &&
+          epoch === this.playbackEpoch &&
+          !this.isPaused
+        ) {
+          this.handleWakeCheckTrackEnded(epoch);
+        }
+      }, durationSec * 1000 + 150);
+    }
 
     const audio = this.ensurePersistentAudio();
     if (!audio) {
@@ -2054,6 +2105,15 @@ class FenrirTTSEngine {
     }
   }
 
+  private clearPausedResumeSnapshot(): void {
+    const oldUrl = this.pausedResumeSnapshot?.url;
+    this.pausedResumeSnapshot = null;
+    if (oldUrl) {
+      this.retireOrRevokeBlobUrl(oldUrl);
+      this.flushRetiredBlobUrls();
+    }
+  }
+
   private swapPersistentAudioSource(
     audio: HTMLAudioElement,
     nextSrc: string,
@@ -2254,6 +2314,8 @@ class FenrirTTSEngine {
   }
 
   private clearPrefetchPipeline(): void {
+    this.prefetchPipelineId++;
+    this.activePrefetchCount = 0;
     this.prefetchQueue = [];
     if (this.prefetchAbortController) {
       this.prefetchAbortController.abort();
@@ -2385,10 +2447,11 @@ class FenrirTTSEngine {
 
   private getCanonicalAiBatches(): AiSpeechBatch[] {
     const options = this.getCanonicalBatchPlanOptions();
-    const signature = `${options.bookId ?? ''}|${options.voiceURI}|${options.pitchProfile}|${options.dialogueSeparationEnabled ? '1' : '0'}|${options.dialogueVoiceURI}|${this.sentences.length}`;
+    const signature = `${options.bookId ?? ''}|${options.voiceURI}|${options.pitchProfile}|${options.dialogueSeparationEnabled ? '1' : '0'}|${options.dialogueVoiceURI}|${this.sentences.length}|${this.sentencesVersionKey}`;
     if (
       this.canonicalBatchesCache &&
-      this.canonicalBatchesCache.sentencesRef === this.sentences &&
+      (this.canonicalBatchesCache.sentencesRef === this.sentences ||
+        this.canonicalBatchesCache.versionSeq === this.sentencesVersionSeq) &&
       this.canonicalBatchesCache.signature === signature
     ) {
       return this.canonicalBatchesCache.batches;
@@ -2396,6 +2459,7 @@ class FenrirTTSEngine {
     const batches = buildCanonicalAiBatchesForSentences(this.sentences, options);
     this.canonicalBatchesCache = {
       sentencesRef: this.sentences,
+      versionSeq: this.sentencesVersionSeq,
       signature,
       batches
     };
@@ -2486,6 +2550,10 @@ class FenrirTTSEngine {
     }
 
     let entry = this.pendingFetches.get(cacheKey);
+    if (entry && entry.controller.signal.aborted) {
+      this.pendingFetches.delete(cacheKey);
+      entry = undefined;
+    }
     if (!entry) {
       const sharedController = new AbortController();
       const persistentCacheUrl = buildAudioCacheKey({
@@ -2649,6 +2717,9 @@ class FenrirTTSEngine {
       const onCallerAbort = () => {
         releaseWaiter();
         if (activeEntry.waiters === 0) {
+          if (this.pendingFetches.get(cacheKey) === activeEntry) {
+            this.pendingFetches.delete(cacheKey);
+          }
           activeEntry.controller.abort();
         }
         reject(new DOMException('Aborted', 'AbortError'));
@@ -2751,21 +2822,39 @@ class FenrirTTSEngine {
     throw lastError instanceof Error ? lastError : new AiFetchTimeoutError();
   }
 
+  private hasLivePendingFetch(cacheKey: string): boolean {
+    const entry = this.pendingFetches.get(cacheKey);
+    if (!entry) return false;
+    if (entry.controller.signal.aborted) {
+      this.pendingFetches.delete(cacheKey);
+      return false;
+    }
+    return true;
+  }
+
   private pumpPrefetchQueue(): void {
     if (!isPersistentAudioVoiceId(this.voiceURI) || this.isPaused) return;
     const epoch = this.playbackEpoch;
-    if (!this.prefetchAbortController) {
+    const pipelineId = this.prefetchPipelineId;
+    if (!this.prefetchAbortController || this.prefetchAbortController.signal.aborted) {
       this.prefetchAbortController = new AbortController();
     }
     const signal = this.prefetchAbortController.signal;
 
     while (this.activePrefetchCount < PREFETCH_CONCURRENCY && this.prefetchQueue.length > 0) {
-      if (this.isPaused || epoch !== this.playbackEpoch || signal.aborted) break;
+      if (
+        this.isPaused ||
+        epoch !== this.playbackEpoch ||
+        pipelineId !== this.prefetchPipelineId ||
+        signal.aborted
+      ) {
+        break;
+      }
       const nextBatch = this.prefetchQueue.shift();
       if (!nextBatch) break;
       if (
         this.getCachedAiAudioUrl(nextBatch.cacheKey) ||
-        this.pendingFetches.has(nextBatch.cacheKey)
+        this.hasLivePendingFetch(nextBatch.cacheKey)
       ) {
         continue;
       }
@@ -2781,8 +2870,10 @@ class FenrirTTSEngine {
           // Prefetch failures are non-blocking; foreground play handles errors & retries
         })
         .finally(() => {
-          this.activePrefetchCount = Math.max(0, this.activePrefetchCount - 1);
-          if (!signal.aborted && !this.isPaused && epoch === this.playbackEpoch) {
+          if (pipelineId === this.prefetchPipelineId) {
+            this.activePrefetchCount = Math.max(0, this.activePrefetchCount - 1);
+          }
+          if (!this.isPaused && this.status === 'playing' && this.prefetchQueue.length > 0) {
             this.pumpPrefetchQueue();
           }
         });
@@ -2812,7 +2903,7 @@ class FenrirTTSEngine {
     const missing = upcomingBatches.filter(
       (b) =>
         !this.getCachedAiAudioUrl(b.cacheKey) &&
-        !this.pendingFetches.has(b.cacheKey)
+        !this.hasLivePendingFetch(b.cacheKey)
     );
     if (missing.length > 0) {
       const remainingQueue = this.prefetchQueue.filter((b) => !upcomingKeys.has(b.cacheKey));
@@ -3438,16 +3529,74 @@ class FenrirTTSEngine {
     this.cumulativeBaseSec = prefix;
   }
 
+  private computeSentencesVersionKey(
+    sentences: SpeechSentence[],
+    chapterKey: string | null
+  ): string {
+    const len = sentences.length;
+    if (len === 0) return `${chapterKey ?? ''}|0`;
+    const first = sentences[0];
+    const mid = sentences[len >> 1];
+    const last = sentences[len - 1];
+    return `${chapterKey ?? ''}|${len}|${first.paragraphIndex}:${first.text.slice(0, 24)}|${mid.paragraphIndex}:${mid.text.slice(0, 24)}|${last.paragraphIndex}:${last.text.slice(0, 24)}`;
+  }
+
+  getSentencesIdentity(): {
+    chapterKey: string | null;
+    count: number;
+    versionKey: string;
+    versionSeq: number;
+  } {
+    return {
+      chapterKey: this.sentencesChapterKey,
+      count: this.sentences.length,
+      versionKey: this.sentencesVersionKey,
+      versionSeq: this.sentencesVersionSeq
+    };
+  }
+
+  matchesSentencesIdentity(
+    sentences: SpeechSentence[],
+    chapterKey?: string | null,
+    expectedVersionKey?: string | null
+  ): boolean {
+    if (this.sentences === sentences) {
+      if (chapterKey !== undefined && chapterKey !== null && this.sentencesChapterKey !== null) {
+        return this.sentencesChapterKey === chapterKey;
+      }
+      return true;
+    }
+    if (this.sentences.length !== sentences.length) {
+      return false;
+    }
+    if (
+      chapterKey !== undefined &&
+      chapterKey !== null &&
+      this.sentencesChapterKey !== null &&
+      this.sentencesChapterKey !== chapterKey
+    ) {
+      return false;
+    }
+    const targetKey =
+      expectedVersionKey ||
+      this.computeSentencesVersionKey(sentences, chapterKey ?? this.sentencesChapterKey);
+    return this.sentencesVersionKey !== '' && this.sentencesVersionKey === targetKey;
+  }
+
   setChapterParagraphs(
     paragraphs: string[],
     restoreSentenceIndex?: number | null,
-    fallbackParagraphIndex = 0
+    fallbackParagraphIndex = 0,
+    chapterKey?: string | null
   ): SpeechSentence[] {
-    this.pausedResumeSnapshot = null;
+    this.clearPausedResumeSnapshot();
     this.canonicalBatchesCache = null;
     this.clearPrefetchPipeline();
     const built = splitParagraphsIntoSentences(paragraphs, this.getEffectiveBaseWpm());
     this.sentences = built;
+    this.sentencesChapterKey = chapterKey ?? null;
+    this.sentencesVersionSeq++;
+    this.sentencesVersionKey = this.computeSentencesVersionKey(built, this.sentencesChapterKey);
     this.rebuildTimingPrefixSums();
 
     if (built.length === 0) {
@@ -3475,19 +3624,42 @@ class FenrirTTSEngine {
     this.setChapterParagraphs(paragraphs, null, startParagraphIndex);
   }
 
-  restoreSentences(sentences: SpeechSentence[], currentSentenceIndex = 0): void {
-    this.pausedResumeSnapshot = null;
+  restoreSentences(
+    sentences: SpeechSentence[],
+    currentSentenceIndex = 0,
+    chapterKey?: string | null
+  ): SpeechSentence[] {
+    if (this.matchesSentencesIdentity(sentences, chapterKey)) {
+      if (this.sentences.length === 0) {
+        this.currentIndex = 0;
+      } else {
+        this.currentIndex = Math.max(
+          0,
+          Math.min(this.sentences.length - 1, Math.floor(currentSentenceIndex))
+        );
+      }
+      return this.sentences;
+    }
+
+    this.clearPausedResumeSnapshot();
     this.canonicalBatchesCache = null;
     this.sentences = sentences.slice();
+    this.sentencesChapterKey = chapterKey ?? null;
+    this.sentencesVersionSeq++;
+    this.sentencesVersionKey = this.computeSentencesVersionKey(
+      this.sentences,
+      this.sentencesChapterKey
+    );
     this.rebuildTimingPrefixSums();
     if (this.sentences.length === 0) {
       this.currentIndex = 0;
-      return;
+      return this.sentences;
     }
     this.currentIndex = Math.max(
       0,
       Math.min(this.sentences.length - 1, Math.floor(currentSentenceIndex))
     );
+    return this.sentences;
   }
 
   getSentences(): SpeechSentence[] {
@@ -3574,6 +3746,9 @@ class FenrirTTSEngine {
       isPersistentAudioVoiceId(this.voiceURI)
     ) {
       const currentVoice = this.resolveEffectiveAiVoice(Boolean(this.activeAudioSentence.isDialogue));
+      if (this.pausedResumeSnapshot && this.pausedResumeSnapshot.url !== this.currentSpeechUrl) {
+        this.clearPausedResumeSnapshot();
+      }
       this.pausedResumeSnapshot = {
         url: this.currentSpeechUrl,
         cacheKey: this.currentSpeechCacheKey,
@@ -3688,7 +3863,7 @@ class FenrirTTSEngine {
                   return;
                 }
                 // Automatic retry also failed: cleanly reload & play currentIndex from Cache API / TTS
-                this.pausedResumeSnapshot = null;
+                this.clearPausedResumeSnapshot();
                 this.endResumeGuard();
                 this.playbackEpoch++;
                 const hadActiveSynth = this.cancelSpeechInternal(true);
@@ -3708,19 +3883,19 @@ class FenrirTTSEngine {
     const snap = this.pausedResumeSnapshot;
     if (!snap) return false;
     if (!isPersistentAudioVoiceId(this.voiceURI)) {
-      this.pausedResumeSnapshot = null;
+      this.clearPausedResumeSnapshot();
       return false;
     }
     const audio = this.persistentAudio;
     if (!audio || !audio.src || audio.src !== snap.url || audio.readyState < 1) {
-      this.pausedResumeSnapshot = null;
+      this.clearPausedResumeSnapshot();
       return false;
     }
     if (
       targetSentenceIndex < snap.batchStartIndex ||
       targetSentenceIndex > snap.batchEndIndex
     ) {
-      this.pausedResumeSnapshot = null;
+      this.clearPausedResumeSnapshot();
       return false;
     }
 
@@ -3733,14 +3908,15 @@ class FenrirTTSEngine {
       this.activeAbortController = null;
     }
 
-    // Consume snapshot and prepare the already-loaded single <audio> element synchronously
-    this.pausedResumeSnapshot = null;
+    // Bind currentSpeechUrl BEFORE clearing snapshot so the resumed Blob URL is retained while playing
+    // and safely retired/revoked once playback advances past it.
     const playbackId = `pb_${Date.now()}_${++this.playbackCounter}`;
     this.activePlaybackId = playbackId;
 
     this.audioMode = 'speech';
     this.currentSpeechUrl = snap.url;
     this.currentSpeechCacheKey = snap.cacheKey;
+    this.clearPausedResumeSnapshot();
     this.activeAudioPlaybackId = playbackId;
     this.activeAudioEpoch = epoch;
     this.activeAudioSentence =
@@ -3911,7 +4087,7 @@ class FenrirTTSEngine {
     }
 
     // Path 2: Resume directly from in-memory Blob URL cache synchronously on the single <audio>
-    this.pausedResumeSnapshot = null;
+    this.clearPausedResumeSnapshot();
     if (this.tryInstantResumeFromMemoryCache(this.currentIndex, epoch)) {
       if (this.activeBookId) {
         touchBookActivity(this.activeBookId);
@@ -3955,7 +4131,7 @@ class FenrirTTSEngine {
     this.lastPlayHandledAt = Date.now();
     this.clearWakeCheckCallbacks();
     if (paragraphs !== undefined) {
-      this.pausedResumeSnapshot = null;
+      this.clearPausedResumeSnapshot();
       this.canonicalBatchesCache = null;
       this.setChapterParagraphs(paragraphs, null, startParagraphIndex ?? 0);
     } else if (typeof startParagraphIndex === 'number' && !Number.isNaN(startParagraphIndex)) {
@@ -3970,7 +4146,7 @@ class FenrirTTSEngine {
       return;
     }
 
-    this.pausedResumeSnapshot = null;
+    this.clearPausedResumeSnapshot();
     if (paragraphs === undefined && this.tryInstantResumeFromMemoryCache(this.currentIndex, epoch)) {
       if (this.activeBookId) {
         touchBookActivity(this.activeBookId);
@@ -4141,7 +4317,7 @@ class FenrirTTSEngine {
 
   stop(): void {
     this.endResumeGuard();
-    this.pausedResumeSnapshot = null;
+    this.clearPausedResumeSnapshot();
     this.isPaused = true;
     this.playbackEpoch++;
     this.lastPauseHandledAt = Date.now();
@@ -4352,7 +4528,7 @@ class FenrirTTSEngine {
 
   setVoice(voiceURI: string): string {
     this.voiceURI = voiceURI || '';
-    this.pausedResumeSnapshot = null;
+    this.clearPausedResumeSnapshot();
     this.canonicalBatchesCache = null;
     try {
       if (this.voiceURI) localStorage.setItem(VOICE_STORAGE_KEY, this.voiceURI);
@@ -4374,7 +4550,7 @@ class FenrirTTSEngine {
       return this.pitchProfile;
     }
     this.pitchProfile = profileId;
-    this.pausedResumeSnapshot = null;
+    this.clearPausedResumeSnapshot();
     this.canonicalBatchesCache = null;
     try {
       localStorage.setItem(PITCH_STORAGE_KEY, profileId);
@@ -4392,7 +4568,7 @@ class FenrirTTSEngine {
 
   setDialogueSeparationEnabled(enabled: boolean): boolean {
     this.dialogueSeparationEnabled = Boolean(enabled);
-    this.pausedResumeSnapshot = null;
+    this.clearPausedResumeSnapshot();
     this.canonicalBatchesCache = null;
     try {
       localStorage.setItem(DIALOGUE_SEP_KEY, this.dialogueSeparationEnabled ? 'true' : 'false');
@@ -4410,7 +4586,7 @@ class FenrirTTSEngine {
 
   setDialogueVoiceURI(voiceURI: string): string {
     this.dialogueVoiceURI = voiceURI || 'auto';
-    this.pausedResumeSnapshot = null;
+    this.clearPausedResumeSnapshot();
     this.canonicalBatchesCache = null;
     try {
       localStorage.setItem(DIALOGUE_VOICE_KEY, this.dialogueVoiceURI);

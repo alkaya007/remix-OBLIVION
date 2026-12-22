@@ -466,6 +466,7 @@ class MediaSessionManager {
       return;
     }
 
+    const prevState = this.currentPlaybackState;
     this.currentPlaybackState = state;
     this.bindVisibilityListener();
 
@@ -498,7 +499,7 @@ class MediaSessionManager {
         void this.acquireWakeLock();
       }
     } else if (state === 'paused') {
-      if (this.currentPlaybackState !== 'paused' || this.lastRealPauseAt === 0) {
+      if (prevState !== 'paused' || this.lastRealPauseAt === 0) {
         this.lastRealPauseAt = Date.now();
       }
       this.transitioningChapter = false;

@@ -20,6 +20,19 @@ const SENSITIVITY_THRESHOLDS_MS2: Record<ShakeSensitivity, number> = {
 type SettingsListener = () => void;
 const settingsListeners = new Set<SettingsListener>();
 
+let cachedShakeSettings: ShakeSettings | null = null;
+let storageSyncBound = false;
+
+function ensureShakeStorageSync(): void {
+  if (storageSyncBound || typeof window === 'undefined') return;
+  storageSyncBound = true;
+  window.addEventListener('storage', (event) => {
+    if (event.key === null || event.key === SHAKE_SETTINGS_STORAGE_KEY) {
+      cachedShakeSettings = null;
+    }
+  });
+}
+
 function normalizeSensitivity(raw: unknown): ShakeSensitivity {
   if (raw === 'low' || raw === 'normal' || raw === 'high') {
     return raw;
@@ -27,7 +40,7 @@ function normalizeSensitivity(raw: unknown): ShakeSensitivity {
   return 'normal';
 }
 
-export function getShakeSettings(): ShakeSettings {
+function readShakeSettingsFromStorage(): ShakeSettings {
   try {
     if (typeof window === 'undefined' || !window.localStorage) {
       return { enabled: true, sensitivity: 'normal' };
@@ -46,8 +59,20 @@ export function getShakeSettings(): ShakeSettings {
   }
 }
 
+function getCachedShakeSettingsInternal(): ShakeSettings {
+  ensureShakeStorageSync();
+  if (cachedShakeSettings === null) {
+    cachedShakeSettings = readShakeSettingsFromStorage();
+  }
+  return cachedShakeSettings;
+}
+
+export function getShakeSettings(): ShakeSettings {
+  return { ...getCachedShakeSettingsInternal() };
+}
+
 export function saveShakeSettings(patch: Partial<ShakeSettings>): ShakeSettings {
-  const current = getShakeSettings();
+  const current = getCachedShakeSettingsInternal();
   const next: ShakeSettings = {
     enabled: typeof patch.enabled === 'boolean' ? patch.enabled : current.enabled,
     sensitivity:
@@ -55,6 +80,8 @@ export function saveShakeSettings(patch: Partial<ShakeSettings>): ShakeSettings 
         ? normalizeSensitivity(patch.sensitivity)
         : current.sensitivity
   };
+
+  cachedShakeSettings = next;
 
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
@@ -76,7 +103,7 @@ export function saveShakeSettings(patch: Partial<ShakeSettings>): ShakeSettings 
     }
   });
 
-  return next;
+  return { ...next };
 }
 
 export function subscribeShakeSettings(listener: SettingsListener): () => void {
@@ -163,7 +190,7 @@ export function startShakeListener(onShake: () => void): boolean {
   try {
     stopShakeListener();
     if (!isDeviceMotionSupported()) return false;
-    const settings = getShakeSettings();
+    const settings = getCachedShakeSettingsInternal();
     if (!settings.enabled) return false;
 
     const peakTimestamps: number[] = [];
@@ -175,7 +202,7 @@ export function startShakeListener(onShake: () => void): boolean {
           return;
         }
 
-        const currentSettings = getShakeSettings();
+        const currentSettings = getCachedShakeSettingsInternal();
         if (!currentSettings.enabled) {
           stopShakeListener();
           return;

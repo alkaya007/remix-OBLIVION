@@ -55,6 +55,7 @@ export interface TtsSession {
   currentParagraphIndex: number;
   status: TtsStatus;
   translationMode?: 'default' | 'instant' | 'forced-original';
+  sentencesVersionKey?: string;
 }
 
 export interface GlobalTtsSnapshot {
@@ -184,6 +185,7 @@ class GlobalTtsController {
   private wakeCheckNextChapterIndex: number | null = null;
   private wakeCheckNextChapterTitle: string | null = null;
   private wakeCheckStartedAt = 0;
+  private wakeCheckFallbackTimerId: number | null = null;
   private wakeActivityCleanup: (() => void) | null = null;
   private shakeListenerReason: 'wake_check' | 'sleep_timer' | null = null;
 
@@ -376,7 +378,8 @@ class GlobalTtsController {
     });
 
     FenrirMediaSession.addKeepAliveTickListener(() => {
-      this.checkSleepDeadlineExpired();
+      if (this.checkSleepDeadlineExpired()) return;
+      this.checkWakeCheckWallClockExpired();
     });
 
     FenrirMediaSession.setHandlers({
@@ -541,7 +544,9 @@ class GlobalTtsController {
           }
           return;
         }
-        // Screen turned back on: flush latest sentence/paragraph to IndexedDB (if not just saved) and sync UI once
+        // Screen turned back on: enforce any elapsed sleep/wake-check deadlines, flush progress, and sync UI once
+        if (this.checkSleepDeadlineExpired()) return;
+        if (this.checkWakeCheckWallClockExpired()) return;
         if (this.session) {
           if (Date.now() - this.lastIdbSaveAt > 500) {
             this.persistCurrentSessionProgress();
@@ -861,12 +866,19 @@ class GlobalTtsController {
       Math.max(0, resolved.paragraphs.length - 1)
     );
 
+    const chapterKey = this.buildSessionChapterKey(
+      targetBookId,
+      targetMetaIdx,
+      resolved.translationMode
+    );
     FenrirTTS.setActiveBookId(targetBookId);
     const builtSentences = FenrirTTS.setChapterParagraphs(
       resolved.paragraphs,
       null,
-      clampedParagraphIdx
+      clampedParagraphIdx,
+      chapterKey
     );
+    const sentencesVersionKey = FenrirTTS.getSentencesIdentity().versionKey;
     const nextSentenceIdx = FenrirTTS.getCurrentSentenceIndex();
     const nextParagraphIdx = builtSentences[nextSentenceIdx]?.paragraphIndex ?? clampedParagraphIdx;
 
@@ -874,6 +886,7 @@ class GlobalTtsController {
       ...this.session,
       chapterTitle: resolved.title,
       sentences: builtSentences,
+      sentencesVersionKey,
       currentSentenceIndex: nextSentenceIdx,
       currentParagraphIndex: nextParagraphIdx,
       translationMode: resolved.translationMode,
@@ -988,14 +1001,21 @@ class GlobalTtsController {
         ? savedTts.paragraphIndex
         : 0;
 
+    const chapterKey = this.buildSessionChapterKey(
+      params.book.id,
+      chapterMeta.index,
+      resolvedTranslationMode
+    );
     FenrirTTS.setActiveBookId(params.book.id);
     const builtSentences = FenrirTTS.setChapterParagraphs(
       finalParagraphs,
       typeof params.startSentenceIndex === 'number'
         ? params.startSentenceIndex
         : savedTts?.sentenceIndex ?? null,
-      fallbackParagraphIdx
+      fallbackParagraphIdx,
+      chapterKey
     );
+    const sentencesVersionKey = FenrirTTS.getSentencesIdentity().versionKey;
 
     const startSentenceIdx = FenrirTTS.getCurrentSentenceIndex();
     const startParagraphIdx = builtSentences[startSentenceIdx]?.paragraphIndex ?? fallbackParagraphIdx;
@@ -1016,6 +1036,7 @@ class GlobalTtsController {
       totalChapters: chaptersList.length,
       chaptersList,
       sentences: builtSentences,
+      sentencesVersionKey,
       currentSentenceIndex: startSentenceIdx,
       currentParagraphIndex: startParagraphIdx,
       status: shouldAutoPlay ? FenrirTTS.getStatus() : 'stopped',
@@ -1123,8 +1144,19 @@ class GlobalTtsController {
       return false;
     }
 
+    const chapterKey = this.buildSessionChapterKey(
+      bookId,
+      chapterMeta.index,
+      resolved.translationMode
+    );
     FenrirTTS.setActiveBookId(bookId);
-    const builtSentences = FenrirTTS.setChapterParagraphs(resolved.paragraphs, 0, 0);
+    const builtSentences = FenrirTTS.setChapterParagraphs(
+      resolved.paragraphs,
+      0,
+      0,
+      chapterKey
+    );
+    const sentencesVersionKey = FenrirTTS.getSentencesIdentity().versionKey;
     const firstParagraphIdx = builtSentences[0]?.paragraphIndex ?? 0;
 
     const nextChapterTitle = resolved.title;
@@ -1156,6 +1188,7 @@ class GlobalTtsController {
       chapterMetaIndex: chapterMeta.index,
       chapterTitle: nextChapterTitle,
       sentences: builtSentences,
+      sentencesVersionKey,
       currentSentenceIndex: 0,
       currentParagraphIndex: firstParagraphIdx,
       status: autoPlay ? 'playing' : 'stopped',
@@ -1198,12 +1231,16 @@ class GlobalTtsController {
     }
 
     if (this.sleepTimerMode === 'chapter') {
+      this.playbackEpoch++;
+      this.chapterLoadCounter++;
+      this.clearWakeCheckState();
       FenrirTTS.stop();
       this.sleepTimerMode = 'off';
       this.sleepDeadline = null;
       this.sleepRemainingSec = 0;
       this.stopSleepInterval();
       this.persistCurrentSessionProgress(1);
+      void closeNotificationPanel();
       this.uiHooks.onShowToast?.('Bölüm tamamlandı, uyku zamanlayıcısı sesli okumayı durdurdu.');
       this.emit();
       return;
@@ -1279,11 +1316,31 @@ class GlobalTtsController {
     this.wakeCheckRemainingSec = 0;
     this.wakeCheckNextChapterIndex = null;
     this.wakeCheckNextChapterTitle = null;
+    this.wakeCheckStartedAt = 0;
+    if (this.wakeCheckFallbackTimerId !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.wakeCheckFallbackTimerId);
+      this.wakeCheckFallbackTimerId = null;
+    }
     this.stopManagedShakeListener('wake_check');
     if (this.wakeActivityCleanup) {
       this.wakeActivityCleanup();
       this.wakeActivityCleanup = null;
     }
+  }
+
+  private checkWakeCheckWallClockExpired(): boolean {
+    if (!this.wakeCheckActive || this.wakeCheckStartedAt <= 0) return false;
+    const elapsedMs = Date.now() - this.wakeCheckStartedAt;
+    if (elapsedMs >= WAKE_CHECK_DURATION_MS) {
+      this.expireWakeCheckAndSleep();
+      return true;
+    }
+    const wallSecLeft = Math.max(0, Math.ceil((WAKE_CHECK_DURATION_MS - elapsedMs) / 1000));
+    if (wallSecLeft < this.wakeCheckRemainingSec) {
+      this.wakeCheckRemainingSec = wallSecLeft;
+      this.emit();
+    }
+    return false;
   }
 
   private beginEndOfChapterWakeCheck(nextChapterIndex: number): void {
@@ -1336,6 +1393,15 @@ class GlobalTtsController {
         includeChime: this.chapterEndChimeEnabled
       }
     );
+
+    // Wall-clock setTimeout fallback in case autoplay/audio-focus is rejected with screen off
+    if (typeof window !== 'undefined') {
+      this.wakeCheckFallbackTimerId = window.setTimeout(() => {
+        this.wakeCheckFallbackTimerId = null;
+        if (!this.wakeCheckActive || wakeEpoch !== this.playbackEpoch) return;
+        this.expireWakeCheckAndSleep();
+      }, WAKE_CHECK_DURATION_MS + 200);
+    }
 
     if (typeof window !== 'undefined') {
       const onUserActivity = (event: Event) => {
@@ -1468,15 +1534,8 @@ class GlobalTtsController {
     this.lastPlayCommandAt = now;
     this.playbackEpoch++;
 
-    FenrirTTS.setActiveBookId(this.session.bookId);
-
     // Ensure FenrirTTS currently holds this session's exact sentences & paragraph mapping
-    if (FenrirTTS.getSentences() !== this.session.sentences) {
-      FenrirTTS.restoreSentences(
-        this.session.sentences,
-        this.session.currentSentenceIndex
-      );
-    }
+    this.ensureSessionSentencesSynced();
 
     // CRITICAL: invoke FenrirTTS.resume() SYNCHRONOUSLY BEFORE metadata/UI updates so Android Chrome
     // consumes the Bluetooth AVRCP user-activation gesture directly inside audio.play() on the first tap.
@@ -1576,14 +1635,45 @@ class GlobalTtsController {
     this.emit();
   }
 
+  private buildSessionChapterKey(
+    bookId: string,
+    chapterMetaIndex: number,
+    translationMode?: 'default' | 'instant' | 'forced-original'
+  ): string {
+    return `${bookId}:${chapterMetaIndex}:${translationMode ?? 'default'}`;
+  }
+
   private ensureSessionSentencesSynced(): void {
     if (!this.session) return;
     FenrirTTS.setActiveBookId(this.session.bookId);
-    if (FenrirTTS.getSentences() !== this.session.sentences) {
+    const chapterKey = this.buildSessionChapterKey(
+      this.session.bookId,
+      this.session.chapterMetaIndex,
+      this.session.translationMode
+    );
+    const engineMatches = FenrirTTS.matchesSentencesIdentity(
+      this.session.sentences,
+      chapterKey,
+      this.session.sentencesVersionKey ?? null
+    );
+    if (!engineMatches) {
       FenrirTTS.restoreSentences(
         this.session.sentences,
-        this.session.currentSentenceIndex
+        this.session.currentSentenceIndex,
+        chapterKey
       );
+      this.session = {
+        ...this.session,
+        sentences: FenrirTTS.getSentences(),
+        sentencesVersionKey: FenrirTTS.getSentencesIdentity().versionKey
+      };
+    } else if (FenrirTTS.getSentences() !== this.session.sentences) {
+      // Align reference to engine array without discarding cached batches or pausedResumeSnapshot
+      this.session = {
+        ...this.session,
+        sentences: FenrirTTS.getSentences(),
+        sentencesVersionKey: FenrirTTS.getSentencesIdentity().versionKey
+      };
     }
   }
 
@@ -1705,14 +1795,21 @@ class GlobalTtsController {
         ? params.startParagraphIndex
         : savedTts?.paragraphIndex ?? 0;
 
+    const chapterKey = this.buildSessionChapterKey(
+      params.book.id,
+      chapterMeta?.index ?? safeIdx,
+      params.translationMode ?? 'default'
+    );
     FenrirTTS.setActiveBookId(params.book.id);
     const builtSentences = FenrirTTS.setChapterParagraphs(
       params.paragraphs,
       typeof params.startSentenceIndex === 'number'
         ? params.startSentenceIndex
         : savedTts?.sentenceIndex ?? null,
-      fallbackP
+      fallbackP,
+      chapterKey
     );
+    const sentencesVersionKey = FenrirTTS.getSentencesIdentity().versionKey;
 
     const sentenceIdx = FenrirTTS.getCurrentSentenceIndex();
     const paragraphIdx = builtSentences[sentenceIdx]?.paragraphIndex ?? fallbackP;
@@ -1731,6 +1828,7 @@ class GlobalTtsController {
       totalChapters: params.chaptersList.length,
       chaptersList: params.chaptersList,
       sentences: builtSentences,
+      sentencesVersionKey,
       currentSentenceIndex: sentenceIdx,
       currentParagraphIndex: paragraphIdx,
       status: 'stopped',
@@ -1878,15 +1976,27 @@ class GlobalTtsController {
 
     const remainingMs = this.sleepDeadline - Date.now();
     if (remainingMs <= 0) {
+      const wasWakeCheckActive = this.wakeCheckActive;
       this.sleepTimerMode = 'off';
       this.sleepDeadline = null;
       this.sleepRemainingSec = 0;
       this.stopSleepInterval();
-      FenrirTTS.pause();
-      this.persistCurrentSessionProgress();
-      if (this.session) {
-        this.session = { ...this.session, status: FenrirTTS.getStatus() };
+      this.playbackEpoch++;
+      this.chapterLoadCounter++;
+      this.lastPauseCommandAt = Date.now();
+      this.clearWakeCheckState();
+      if (wasWakeCheckActive) {
+        FenrirTTS.pauseForWakeCheckEnd();
+      } else {
+        FenrirTTS.pause();
       }
+      if (this.session) {
+        this.session = { ...this.session, status: 'paused' };
+        this.updateMediaSessionMetadata(this.session);
+        FenrirMediaSession.setPlaybackState('paused');
+      }
+      this.persistCurrentSessionProgress(wasWakeCheckActive ? 1 : undefined);
+      void closeNotificationPanel();
       this.uiHooks.onShowToast?.('Uyku zamanlayıcısı doldu, sesli okuma durduruldu.');
       this.emit();
       return true;

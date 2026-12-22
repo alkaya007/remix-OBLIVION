@@ -217,6 +217,17 @@ function readMetaStore(): OfflineAudioMetaStore {
   }
 }
 
+let metaWriteChain: Promise<void> = Promise.resolve();
+
+function enqueueMetaMutation<T>(task: () => Promise<T> | T): Promise<T> {
+  const run = metaWriteChain.then(() => task());
+  metaWriteChain = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
 function writeMetaStore(store: OfflineAudioMetaStore): void {
   try {
     if (typeof localStorage === 'undefined') return;
@@ -262,13 +273,15 @@ function pruneTextFallbacksForDeletedKeys(
 async function evictLruEntries(
   cache: Cache,
   store: OfflineAudioMetaStore,
-  targetMaxBytes: number
-): Promise<void> {
+  targetMaxBytes: number,
+  protectedUrls?: Set<string>
+): Promise<boolean> {
   try {
     let totalBytes = calculateStoreTotalBytes(store);
-    if (totalBytes <= targetMaxBytes) return;
+    if (totalBytes <= targetMaxBytes) return false;
 
     const deletedUrls = new Set<string>();
+    let mutated = false;
 
     // 1. Evict oldest loose entries first
     const looseList = Object.entries(store.looseEntries).sort(
@@ -278,7 +291,9 @@ async function evictLruEntries(
 
     for (const [url, meta] of looseList) {
       if (totalBytes <= targetMaxBytes) break;
+      if (protectedUrls?.has(url)) continue;
       delete store.looseEntries[url];
+      mutated = true;
       totalBytes -= Math.max(0, meta.byteSize || 0);
       if (!chapterKeySet.has(url)) {
         deletedUrls.add(url);
@@ -288,7 +303,7 @@ async function evictLruEntries(
 
     if (totalBytes <= targetMaxBytes) {
       pruneTextFallbacksForDeletedKeys(store, deletedUrls);
-      return;
+      return mutated;
     }
 
     // 2. Evict oldest cached chapters (LRU)
@@ -299,11 +314,12 @@ async function evictLruEntries(
     for (const [chapterId, chMeta] of chapterList) {
       if (totalBytes <= targetMaxBytes) break;
       delete store.chapters[chapterId];
+      mutated = true;
       totalBytes -= Math.max(0, chMeta.byteSize || 0);
 
       const remainingKeys = buildReferencedChapterKeySet(store);
       for (const key of chMeta.keys) {
-        if (!remainingKeys.has(key) && !store.looseEntries[key]) {
+        if (!remainingKeys.has(key) && !store.looseEntries[key] && !protectedUrls?.has(key)) {
           deletedUrls.add(key);
           await cache.delete(key).catch(() => {});
         }
@@ -311,8 +327,10 @@ async function evictLruEntries(
     }
 
     pruneTextFallbacksForDeletedKeys(store, deletedUrls);
+    return mutated;
   } catch {
     // Eviction is best-effort and must never throw
+    return false;
   }
 }
 
@@ -362,17 +380,24 @@ export async function putCachedAudioBlob(
 
   try {
     const cache = await window.caches.open(OFFLINE_AUDIO_CACHE_NAME);
-    const store = readMetaStore();
     const blobSize = blob.size;
 
-    const currentBytes = calculateStoreTotalBytes(store);
-    if (currentBytes + blobSize > OFFLINE_AUDIO_MAX_BYTES) {
-      await evictLruEntries(
-        cache,
-        store,
-        Math.max(0, OFFLINE_AUDIO_MAX_BYTES - blobSize)
-      );
-    }
+    // Pre-evict if adding this blob would exceed our LRU cap (serialized under mutex)
+    await enqueueMetaMutation(async () => {
+      const store = readMetaStore();
+      const currentBytes = calculateStoreTotalBytes(store);
+      if (currentBytes + blobSize > OFFLINE_AUDIO_MAX_BYTES) {
+        const evicted = await evictLruEntries(
+          cache,
+          store,
+          Math.max(0, OFFLINE_AUDIO_MAX_BYTES - blobSize)
+        );
+        if (evicted) {
+          writeMetaStore(store);
+          emitCacheChange();
+        }
+      }
+    });
 
     const buildResponse = () =>
       new Response(blob, {
@@ -387,14 +412,18 @@ export async function putCachedAudioBlob(
     try {
       await cache.put(cacheUrl, buildResponse());
     } catch {
-      // Handle QuotaExceededError by aggressively trimming oldest 35% and retrying once
-      const reducedTarget = Math.floor(calculateStoreTotalBytes(store) * 0.65);
-      await evictLruEntries(
-        cache,
-        store,
-        Math.min(reducedTarget, Math.max(0, OFFLINE_AUDIO_MAX_BYTES - blobSize))
-      );
-      writeMetaStore(store);
+      // Handle QuotaExceededError by aggressively trimming oldest 35% under mutex and retrying once
+      await enqueueMetaMutation(async () => {
+        const store = readMetaStore();
+        const reducedTarget = Math.floor(calculateStoreTotalBytes(store) * 0.65);
+        await evictLruEntries(
+          cache,
+          store,
+          Math.min(reducedTarget, Math.max(0, OFFLINE_AUDIO_MAX_BYTES - blobSize))
+        );
+        writeMetaStore(store);
+        emitCacheChange();
+      });
       try {
         await cache.put(cacheUrl, buildResponse());
       } catch {
@@ -402,28 +431,44 @@ export async function putCachedAudioBlob(
       }
     }
 
-    let metaDirty = false;
+    // Re-read fresh metadata inside the mutex after cache.put completes so concurrent writers never clobber each other
+    await enqueueMetaMutation(async () => {
+      const store = readMetaStore();
+      let metaDirty = false;
 
-    if (options?.fallbackUrl) {
-      store.textFallbacks[options.fallbackUrl] = cacheUrl;
-      metaDirty = true;
-    }
-
-    if (trackAsLoose) {
-      const referencedByChapter = buildReferencedChapterKeySet(store).has(cacheUrl);
-      if (!referencedByChapter) {
-        store.looseEntries[cacheUrl] = {
-          byteSize: blobSize,
-          updatedAt: Date.now()
-        };
+      if (options?.fallbackUrl) {
+        store.textFallbacks[options.fallbackUrl] = cacheUrl;
         metaDirty = true;
       }
-    }
 
-    if (metaDirty) {
-      writeMetaStore(store);
-      emitCacheChange();
-    }
+      if (trackAsLoose) {
+        const referencedByChapter = buildReferencedChapterKeySet(store).has(cacheUrl);
+        if (!referencedByChapter) {
+          store.looseEntries[cacheUrl] = {
+            byteSize: blobSize,
+            updatedAt: Date.now()
+          };
+          metaDirty = true;
+        }
+      }
+
+      if (calculateStoreTotalBytes(store) > OFFLINE_AUDIO_MAX_BYTES) {
+        const evicted = await evictLruEntries(
+          cache,
+          store,
+          OFFLINE_AUDIO_MAX_BYTES,
+          new Set([cacheUrl])
+        );
+        if (evicted) {
+          metaDirty = true;
+        }
+      }
+
+      if (metaDirty) {
+        writeMetaStore(store);
+        emitCacheChange();
+      }
+    });
 
     return true;
   } catch {
@@ -431,28 +476,30 @@ export async function putCachedAudioBlob(
   }
 }
 
-function recordCachedChapterMeta(
+async function recordCachedChapterMeta(
   meta: OfflineAudioChapterMeta,
   fallbackPairs?: Array<{ fallbackUrl: string; exactUrl: string }>
-): void {
-  try {
-    const store = readMetaStore();
-    for (const key of meta.keys) {
-      if (store.looseEntries[key]) {
-        delete store.looseEntries[key];
+): Promise<void> {
+  await enqueueMetaMutation(() => {
+    try {
+      const store = readMetaStore();
+      for (const key of meta.keys) {
+        if (store.looseEntries[key]) {
+          delete store.looseEntries[key];
+        }
       }
-    }
-    if (fallbackPairs) {
-      for (const pair of fallbackPairs) {
-        store.textFallbacks[pair.fallbackUrl] = pair.exactUrl;
+      if (fallbackPairs) {
+        for (const pair of fallbackPairs) {
+          store.textFallbacks[pair.fallbackUrl] = pair.exactUrl;
+        }
       }
+      store.chapters[meta.chapterId] = meta;
+      writeMetaStore(store);
+      emitCacheChange();
+    } catch {
+      // Ignore metadata persistence failures
     }
-    store.chapters[meta.chapterId] = meta;
-    writeMetaStore(store);
-    emitCacheChange();
-  } catch {
-    // Ignore metadata persistence failures
-  }
+  });
 }
 
 export function getOfflineAudioStats(bookId?: string | null): OfflineAudioStats {
@@ -551,52 +598,96 @@ export async function removeCachedChapter(
   chapterId: string
 ): Promise<boolean> {
   if (!chapterId || !isOfflineAudioCacheSupported()) return false;
-  try {
-    const store = readMetaStore();
-    const target = store.chapters[chapterId];
-    if (!target || (bookId && target.bookId !== bookId)) {
-      return false;
-    }
+  return enqueueMetaMutation(async () => {
+    try {
+      const store = readMetaStore();
+      const target = store.chapters[chapterId];
+      if (!target || (bookId && target.bookId !== bookId)) {
+        return false;
+      }
 
-    delete store.chapters[chapterId];
-    const remainingKeys = buildReferencedChapterKeySet(store);
-    const deletedUrls = new Set<string>();
+      delete store.chapters[chapterId];
+      const remainingKeys = buildReferencedChapterKeySet(store);
+      const deletedUrls = new Set<string>();
 
-    const cache = await window.caches.open(OFFLINE_AUDIO_CACHE_NAME).catch(() => null);
-    for (const key of target.keys) {
-      if (!remainingKeys.has(key) && !store.looseEntries[key]) {
-        deletedUrls.add(key);
-        if (cache) {
-          await cache.delete(key).catch(() => {});
+      const cache = await window.caches.open(OFFLINE_AUDIO_CACHE_NAME).catch(() => null);
+      for (const key of target.keys) {
+        if (!remainingKeys.has(key) && !store.looseEntries[key]) {
+          deletedUrls.add(key);
+          if (cache) {
+            await cache.delete(key).catch(() => {});
+          }
         }
       }
-    }
 
-    pruneTextFallbacksForDeletedKeys(store, deletedUrls);
-    writeMetaStore(store);
-    emitCacheChange();
-    return true;
-  } catch {
-    return false;
-  }
+      pruneTextFallbacksForDeletedKeys(store, deletedUrls);
+      writeMetaStore(store);
+      emitCacheChange();
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+
+export async function removeCachedBookAudio(bookId: string): Promise<void> {
+  if (!bookId || !isOfflineAudioCacheSupported()) return;
+  await enqueueMetaMutation(async () => {
+    try {
+      const store = readMetaStore();
+      const matchingEntries = Object.entries(store.chapters).filter(
+        ([, ch]) => ch.bookId === bookId
+      );
+      if (matchingEntries.length === 0) return;
+
+      const candidateKeys = new Set<string>();
+      for (const [chapterId, ch] of matchingEntries) {
+        for (const key of ch.keys) {
+          candidateKeys.add(key);
+        }
+        delete store.chapters[chapterId];
+      }
+
+      const remainingKeys = buildReferencedChapterKeySet(store);
+      const deletedUrls = new Set<string>();
+      const cache = await window.caches.open(OFFLINE_AUDIO_CACHE_NAME).catch(() => null);
+
+      for (const key of candidateKeys) {
+        if (!remainingKeys.has(key) && !store.looseEntries[key]) {
+          deletedUrls.add(key);
+          if (cache) {
+            await cache.delete(key).catch(() => {});
+          }
+        }
+      }
+
+      pruneTextFallbacksForDeletedKeys(store, deletedUrls);
+      writeMetaStore(store);
+      emitCacheChange();
+    } catch {
+      // Best-effort cleanup when deleting a book
+    }
+  });
 }
 
 export async function clearOfflineAudioCache(): Promise<void> {
-  try {
-    if (isOfflineAudioCacheSupported()) {
-      await window.caches.delete(OFFLINE_AUDIO_CACHE_NAME).catch(() => {});
+  await enqueueMetaMutation(async () => {
+    try {
+      if (isOfflineAudioCacheSupported()) {
+        await window.caches.delete(OFFLINE_AUDIO_CACHE_NAME).catch(() => {});
+      }
+    } catch {
+      // Ignore
     }
-  } catch {
-    // Ignore
-  }
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.removeItem(OFFLINE_AUDIO_META_STORAGE_KEY);
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.removeItem(OFFLINE_AUDIO_META_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore
     }
-  } catch {
-    // Ignore
-  }
-  emitCacheChange();
+    emitCacheChange();
+  });
 }
 
 export function subscribeOfflineAudioCache(listener: () => void): () => void {
@@ -998,7 +1089,7 @@ export async function downloadChaptersAudio(
     if (signal?.aborted) break;
 
     if (!chapterHadFailure && chapterKeys.length === batches.length) {
-      recordCachedChapterMeta(
+      await recordCachedChapterMeta(
         {
           bookId,
           chapterId: `${bookId}:${meta.index}`,
@@ -1073,7 +1164,6 @@ export function stopOfflineChaptersDownload(): void {
     } catch {
       // Ignore
     }
-    activeAbortController = null;
   }
 }
 
@@ -1094,6 +1184,7 @@ export function startOfflineChaptersDownload(
     ...params,
     signal: controller.signal,
     onProgress: (next) => {
+      if (activeAbortController !== controller) return;
       downloadSnapshot = next;
       emitDownloadChange();
     }
