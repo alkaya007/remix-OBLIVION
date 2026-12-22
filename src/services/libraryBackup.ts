@@ -1,4 +1,9 @@
+import JSZip from 'jszip';
 import * as FenrirDB from './db';
+import {
+  isInstantTranslateEnabled,
+  setInstantTranslateEnabled
+} from './instantTranslate';
 import {
   loadPronunciationRules,
   loadRomanNumeralsEnabled,
@@ -17,6 +22,7 @@ import {
 } from './readingStats';
 import {
   exportAllBookGlossaries,
+  getBookGlossary,
   importAllBookGlossaries,
   type BookGlossary
 } from './autoGlossary';
@@ -34,9 +40,11 @@ import type {
   Book,
   BookHighlight,
   BookProgressHistoryRecord,
+  BookTermRule,
   ProgressHistoryEntry,
   ReadingProgressRecord,
-  ReadingShelfStatus
+  ReadingShelfStatus,
+  TranslationStyleId
 } from '../types';
 import { buildApiHeaders, getSessionAccessPin, setSessionAccessPin } from '../utils/apiAuth';
 import {
@@ -53,6 +61,11 @@ import {
   sanitizeCoverImageReference
 } from '../utils/htmlSanitizer';
 import { loadAppTheme, setAppTheme, type AppTheme } from '../utils/theme';
+import {
+  loadReaderTypography,
+  updateReaderTypography,
+  type ReaderTypographySettings
+} from '../utils/readerTypography';
 
 const FONT_SIZE_KEY = 'fenrir_reader_font_size';
 const FONT_FAMILY_KEY = 'fenrir_reader_font_family';
@@ -62,12 +75,19 @@ const LIBRARY_VIEW_MODE_KEY = 'oblivion_library_view_mode';
 const EXPORT_CHAPTER_CHUNK_SIZE = 50;
 const EXPORT_YIELD_EVERY_CHAPTERS = 200;
 const IMPORT_CHAPTER_BATCH_SIZE = 60;
+const ZIP_CHAPTER_BATCH_SIZE = 100;
+const ZIP_ORIGINAL_BATCH_SIZE = 100;
+const ZIP_IMAGE_BATCH_SIZE = 20;
 const LARGE_LEGACY_JSON_WARN_BYTES = 60 * 1024 * 1024;
+
+export type ProgressRestoreMode = 'merge_furthest' | 'overwrite_matched';
 
 export interface BackupUserSettings {
   theme?: AppTheme;
   fontSize?: number;
   fontFamily?: 'serif' | 'sans';
+  typography?: ReaderTypographySettings;
+  instantTranslateEnabled?: boolean;
   recapEnabled?: boolean;
   recapIntroEnabled?: boolean;
   autoRadarOnStartup?: boolean;
@@ -120,9 +140,12 @@ export interface QuickProgressBookEntry {
   lastParagraphIndex?: number;
   readChapters: number[];
   highlights?: BookHighlight[];
+  termDictionary?: BookTermRule[];
   rating?: number;
   notes?: string;
   shelfStatus?: ReadingShelfStatus;
+  translationStyle?: TranslationStyleId;
+  autoDownloadTranslatedEpub?: boolean;
   lastReadAt?: number;
   lastActivityAt?: number;
 }
@@ -132,14 +155,68 @@ export interface QuickProgressBackupPayload {
   appName: 'OBLIVION';
   version: 1;
   exportedAt: string;
-  settings: BackupUserSettings;
-  books: QuickProgressBookEntry[];
+  booksProgress: QuickProgressBookEntry[];
+  /** Legacy alias kept optional for older readers/backups */
+  books?: QuickProgressBookEntry[];
+  uiSettings: BackupUserSettings;
+  /** Legacy alias kept optional for older backups */
+  settings?: BackupUserSettings;
   readingProgress: ReadingProgressRecord[];
   progressHistory: BookProgressHistoryRecord[];
   pronunciationRules: PronunciationRule[];
   romanNumeralsEnabled: boolean;
   readingStats: ReadingStatsBackupPayload;
   autoGlossaries: Record<string, BookGlossary>;
+  encryptedCredentials?: EncryptedCredentialsEnvelope;
+}
+
+export interface ZipLibraryBackupManifest {
+  type: 'oblivion-library-zip' | 'oblivion-single-book-zip';
+  appName: 'OBLIVION';
+  version: number;
+  exportedAt: string;
+  bookId?: string;
+  bookIds: string[];
+  readingProgress: ReadingProgressRecord[];
+  progressHistory: BookProgressHistoryRecord[];
+  pronunciationRules: PronunciationRule[];
+  romanNumeralsEnabled?: boolean;
+  readingStats?: ReadingStatsBackupPayload;
+  autoGlossary?: BookGlossary;
+  autoGlossaries?: Record<string, BookGlossary>;
+  uiSettings?: BackupUserSettings;
+  encryptedCredentials?: EncryptedCredentialsEnvelope;
+}
+
+export interface ZipBookMetaDescriptor {
+  bookDir: string;
+  book: Book;
+  coverFile: string | null;
+  chapterBatchFiles: string[];
+  originalBatchFiles: string[];
+  imageFiles: Array<{ path: string; imgId: string; mimeType: string }>;
+  estimatedChapters: number;
+}
+
+export interface ParsedZipLibraryBackup {
+  type: 'oblivion-library-zip' | 'oblivion-single-book-zip';
+  version: number;
+  exportedAt: string;
+  manifest: ZipLibraryBackupManifest;
+  booksMeta: ZipBookMetaDescriptor[];
+  zip: JSZip;
+}
+
+export interface ProgressBackupMatchItem {
+  entry: QuickProgressBookEntry;
+  existingBook: Book;
+  matchedBy: 'id' | 'sourceUrl' | 'titleAuthor';
+}
+
+export interface ProgressBackupMatchAnalysis {
+  totalCount: number;
+  matched: ProgressBackupMatchItem[];
+  unmatchedCount: number;
 }
 
 export interface ExportBackupOptions {
@@ -169,8 +246,10 @@ export interface BackupConflictAnalysis {
 }
 
 export interface InspectedBackupFile {
-  kind: 'ndjson-stream' | 'quick-progress' | 'legacy-json';
+  kind: 'oblivion-zip' | 'ndjson-stream' | 'quick-progress' | 'legacy-json';
   isGzip: boolean;
+  isSingleBookZip?: boolean;
+  singleBookTitle?: string;
   file: File;
   fileSizeBytes: number;
   largeLegacyJsonWarning: boolean;
@@ -180,16 +259,20 @@ export interface InspectedBackupFile {
   newBookCount: number;
   conflictBookCount: number;
   matchedQuickBookCount?: number;
+  unmatchedQuickBookCount?: number;
   statsDaysCount: number;
   glossaryBookCount: number;
+  hasUiSettings?: boolean;
   encryptedCredentials?: EncryptedCredentialsEnvelope;
+  /** Lazily parsed ZIP archive handle (chapters/images stay unread until restore) */
+  zipBackup?: ParsedZipLibraryBackup;
   /** Only populated for tiny quick-progress files or <=60MB legacy JSON */
   quickProgressPayload?: QuickProgressBackupPayload;
   legacyParsedBackup?: ParsedLibraryBackup;
 }
 
 export interface BackupRestoreSummary {
-  kind: 'ndjson-stream' | 'quick-progress' | 'legacy-json';
+  kind: 'oblivion-zip' | 'ndjson-stream' | 'quick-progress' | 'legacy-json';
   addedCount: number;
   updatedCount: number;
   skippedCount: number;
@@ -215,6 +298,8 @@ export function isNativeGzipSupported(): boolean {
 function collectCurrentUserSettings(): BackupUserSettings {
   const settings: BackupUserSettings = {
     theme: loadAppTheme(),
+    typography: loadReaderTypography(),
+    instantTranslateEnabled: isInstantTranslateEnabled(),
     recapEnabled: loadRecapSettingEnabled(),
     recapIntroEnabled: loadRecapIntroEnabled(),
     autoRadarOnStartup: loadAutoRadarOnStartupEnabled()
@@ -260,6 +345,14 @@ function restoreUserSettings(raw: unknown): boolean {
     setAppTheme(s.theme);
     applied = true;
   }
+  if (s.typography && typeof s.typography === 'object' && !Array.isArray(s.typography)) {
+    updateReaderTypography(s.typography);
+    applied = true;
+  }
+  if (typeof s.instantTranslateEnabled === 'boolean') {
+    setInstantTranslateEnabled(s.instantTranslateEnabled);
+    applied = true;
+  }
   if (typeof s.recapEnabled === 'boolean') {
     saveRecapSettingEnabled(s.recapEnabled);
     applied = true;
@@ -302,6 +395,7 @@ function restoreUserSettings(raw: unknown): boolean {
 
 function restoreSharedBackupExtras(
   meta: {
+    uiSettings?: unknown;
     settings?: unknown;
     pronunciationRules?: unknown;
     romanNumeralsEnabled?: unknown;
@@ -315,7 +409,7 @@ function restoreSharedBackupExtras(
   restoredGlossaryBooks: number;
   restoredSettings: boolean;
 } {
-  const restoredSettings = restoreUserSettings(meta.settings);
+  const restoredSettings = restoreUserSettings(meta.uiSettings ?? meta.settings);
 
   if (Array.isArray(meta.pronunciationRules) && meta.pronunciationRules.length > 0) {
     const existingRules = loadPronunciationRules();
@@ -680,8 +774,560 @@ function makeTitleAuthorKey(book: Pick<Book, 'title' | 'author'>): string {
   return `${book.title.trim().toLowerCase()}::${(book.author || '').trim().toLowerCase()}`;
 }
 
+function normalizeSourceUrlForMatch(url: string | null | undefined): string | null {
+  if (typeof url !== 'string') return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    const path = parsed.pathname.replace(/\/+$/, '').toLowerCase();
+    return `${host}${path}${parsed.search ? parsed.search.toLowerCase() : ''}`;
+  } catch {
+    return trimmed.replace(/\/+$/, '').toLowerCase();
+  }
+}
+
+function mimeToSafeImageExt(mimeType: string | undefined | null): string {
+  const lower = (mimeType || '').toLowerCase().split(';')[0].trim();
+  if (lower === 'image/png') return 'png';
+  if (lower === 'image/webp') return 'webp';
+  if (lower === 'image/gif') return 'gif';
+  if (lower === 'image/avif') return 'avif';
+  if (lower === 'image/bmp') return 'bmp';
+  return 'jpg';
+}
+
+function extToSafeImageMime(filename: string): string | null {
+  const dotIdx = filename.lastIndexOf('.');
+  if (dotIdx === -1) return null;
+  const ext = filename.slice(dotIdx + 1).toLowerCase();
+  if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+  if (ext === 'png') return 'image/png';
+  if (ext === 'webp') return 'image/webp';
+  if (ext === 'gif') return 'image/gif';
+  if (ext === 'avif') return 'image/avif';
+  if (ext === 'bmp') return 'image/bmp';
+  return null;
+}
+
+function assertSafeZipEntryPath(entryPath: string): void {
+  if (
+    !entryPath ||
+    entryPath.startsWith('/') ||
+    entryPath.startsWith('\\') ||
+    entryPath.includes('\\') ||
+    entryPath.includes('\0')
+  ) {
+    throw new Error('Yedek arşivinde güvensiz dosya yolu tespit edildi.');
+  }
+  const segments = entryPath.split('/');
+  for (const seg of segments) {
+    if (seg === '..' || seg === '.') {
+      throw new Error('Yedek arşivinde güvensiz klasör geçişi ("..") tespit edildi.');
+    }
+  }
+}
+
+function isSafeZipBookDir(bookId: string): boolean {
+  return (
+    bookId.length > 0 &&
+    !bookId.includes('/') &&
+    !bookId.includes('\\') &&
+    !bookId.includes('..') &&
+    !bookId.includes('\0')
+  );
+}
+
+function extractInternalImageIdsFromHtml(html: string, targetSet: Set<string>): void {
+  if (!html || !html.includes('oblivion-img://')) return;
+  const re = /oblivion-img:\/\/([a-zA-Z0-9_-]+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(html)) !== null) {
+    if (match[1]) targetSet.add(match[1]);
+  }
+}
+
+function remapInternalImageRefs(html: string, imgIdRemap: Map<string, string>): string {
+  if (!html || imgIdRemap.size === 0 || !html.includes('oblivion-img://')) return html;
+  return html.replace(/oblivion-img:\/\/([a-zA-Z0-9_-]+)/g, (full, oldId: string) => {
+    const mapped = imgIdRemap.get(oldId);
+    return mapped ? `oblivion-img://${mapped}` : full;
+  });
+}
+
+function parseChapterIndexFromOriginalId(origId: string, bookId: string): number {
+  if (origId.startsWith(`${bookId}_`)) {
+    const tail = origId.slice(bookId.length + 1);
+    const num = Number(tail);
+    if (Number.isInteger(num) && num >= 0) return num;
+  }
+  const lastUnderscore = origId.lastIndexOf('_');
+  if (lastUnderscore !== -1) {
+    const num = Number(origId.slice(lastUnderscore + 1));
+    if (Number.isInteger(num) && num >= 0) return num;
+  }
+  return -1;
+}
+
+async function buildEncryptedCredentialsIfRequested(
+  options?: ExportBackupOptions
+): Promise<EncryptedCredentialsEnvelope | undefined> {
+  if (!options?.includeEncryptedKeys) return undefined;
+
+  let serverPoolLabels: string[] = [];
+  try {
+    const poolRes = await fetch('/api/pool/status', { headers: buildApiHeaders() });
+    if (poolRes.ok) {
+      const poolData = (await poolRes.json()) as {
+        keys?: Array<{ label?: string }>;
+      };
+      if (Array.isArray(poolData.keys)) {
+        serverPoolLabels = poolData.keys
+          .map((k) => (typeof k.label === 'string' ? k.label : ''))
+          .filter(Boolean);
+      }
+    }
+  } catch {
+    // Offline export still works cleanly without pool labels
+  }
+
+  const mergedKeys = Array.from(
+    new Set([...getLocalGeminiRawKeys(), ...getInMemoryBackupKeys()])
+  );
+
+  const vault: BackupApiKeysVault = {
+    exportedAt: new Date().toISOString(),
+    sessionAccessPin: getSessionAccessPin() || undefined,
+    customApiKeys: mergedKeys,
+    serverPoolLabels
+  };
+  return encryptApiKeysVault(vault, options.encryptionPassword || '');
+}
+
 // ============================================================================
-// 1. STREAMING FULL BACKUP EXPORT (NDJSON + Native Gzip .oblivion.gz)
+// 0. NEXT-GEN .oblivion.zip & .oblivion-book.zip EXPORT (SHARED PACKAGING)
+// ============================================================================
+
+const SINGLE_BOOK_ZIP_SUFFIX = '-yedek.oblivion-book.zip';
+const SINGLE_BOOK_FILENAME_MAX_LEN = 80;
+
+function buildSingleBookBackupFilename(title: string): string {
+  const turkishMap: Record<string, string> = {
+    ç: 'c',
+    Ç: 'c',
+    ğ: 'g',
+    Ğ: 'g',
+    ı: 'i',
+    İ: 'i',
+    I: 'i',
+    ö: 'o',
+    Ö: 'o',
+    ş: 's',
+    Ş: 's',
+    ü: 'u',
+    Ü: 'u'
+  };
+  const replaced = (title || '')
+    .split('')
+    .map((ch) => turkishMap[ch] ?? ch)
+    .join('')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+
+  const maxSlugLen = Math.max(8, SINGLE_BOOK_FILENAME_MAX_LEN - SINGLE_BOOK_ZIP_SUFFIX.length);
+  const slug = (replaced || 'kitap').slice(0, maxSlugLen).replace(/-+$/g, '') || 'kitap';
+  return `${slug}${SINGLE_BOOK_ZIP_SUFFIX}`;
+}
+
+async function packageBookIntoZip(
+  zip: JSZip,
+  book: Book,
+  safeDir: string,
+  onChapterBatchWritten?: (chaptersWrittenInBook: number, totalBookChapters: number) => void
+): Promise<{
+  chaptersWritten: number;
+  imagesWritten: number;
+  originalsWritten: number;
+}> {
+  const bookPrefix = `books/${safeDir}`;
+  const [metas, originals] = await Promise.all([
+    FenrirDB.getBookChapterSummaries(book.id),
+    FenrirDB.getBookChapterOriginals(book.id).catch(() => [])
+  ]);
+
+  let imagesWritten = 0;
+  let chaptersWritten = 0;
+  let originalsWritten = 0;
+
+  // 1. Resolve cover as real binary Blob (NOT Base64!)
+  let coverFile: string | null = null;
+  let nonDataCoverUrl: string | null = null;
+
+  const coverCandidateIds = Array.from(
+    new Set([book.coverImageId, `cover_${book.id}`].filter((id): id is string => Boolean(id)))
+  );
+  let coverBlob: Blob | null = null;
+  for (const cid of coverCandidateIds) {
+    try {
+      const found = await FenrirDB.getImageBlob(cid);
+      if (found && found.size > 0) {
+        coverBlob = found;
+        break;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  if (!coverBlob) {
+    const rawCover = book.coverImage || book.cover || null;
+    if (typeof rawCover === 'string' && rawCover.startsWith('data:image/')) {
+      const converted = FenrirDB.dataUrlToBlob(rawCover);
+      if (converted) {
+        coverBlob = converted.blob;
+      }
+    } else if (typeof rawCover === 'string' && rawCover.trim()) {
+      nonDataCoverUrl = rawCover.trim();
+    }
+  }
+
+  if (coverBlob && coverBlob.size > 0) {
+    const coverExt = mimeToSafeImageExt(coverBlob.type);
+    const coverBytes = new Uint8Array(await coverBlob.arrayBuffer());
+    coverFile = `cover.${coverExt}`;
+    zip.file(`${bookPrefix}/${coverFile}`, coverBytes, { compression: 'STORE' });
+    imagesWritten += 1;
+  }
+
+  // 2. Write books/<bookId>/meta.json (no Base64 cover, preserves all metadata fields)
+  const metaPayload: Record<string, unknown> = {
+    ...book,
+    totalChapters: metas.length || book.totalChapters || 0,
+    cover: nonDataCoverUrl,
+    coverFile
+  };
+  delete metaPayload.coverImage;
+  delete metaPayload.coverBase64;
+  delete metaPayload.chapters;
+
+  zip.file(`${bookPrefix}/meta.json`, JSON.stringify(metaPayload), {
+    compression: 'DEFLATE',
+    compressionOptions: { level: 6 }
+  });
+
+  // 3. Stream chapters in batches of 100, keeping oblivion-img://<imgId> intact!
+  const referencedImgIds = new Set<string>();
+  let batchNumber = 0;
+
+  for (let offset = 0; offset < metas.length; offset += ZIP_CHAPTER_BATCH_SIZE) {
+    const metaSlice = metas.slice(offset, offset + ZIP_CHAPTER_BATCH_SIZE);
+    const bodies = await FenrirDB.getChapterBodiesBatch(book.id, metaSlice);
+    const batchChapters: BackupChapterPayload[] = [];
+
+    for (const item of bodies) {
+      if (!item) continue;
+      const ch = item.meta;
+      const content = item.content || '';
+      extractInternalImageIdsFromHtml(content, referencedImgIds);
+
+      batchChapters.push({
+        index: ch.index,
+        title: ch.title,
+        content,
+        sourceUrl: ch.sourceUrl,
+        sourceOrder: ch.sourceOrder,
+        translationStatus: ch.translationStatus,
+        translatedAt: ch.translatedAt,
+        translationRepairAttempts: ch.translationRepairAttempts,
+        translationIssueReason: ch.translationIssueReason,
+        originalWordCount: ch.originalWordCount
+      });
+    }
+
+    if (batchChapters.length > 0) {
+      const batchFile = `${bookPrefix}/chapters/batch-${String(batchNumber).padStart(3, '0')}.json`;
+      zip.file(batchFile, JSON.stringify(batchChapters), {
+        compression: 'DEFLATE',
+        compressionOptions: { level: 6 }
+      });
+      batchNumber += 1;
+      chaptersWritten += batchChapters.length;
+    }
+
+    onChapterBatchWritten?.(chaptersWritten, metas.length);
+    await yieldToEventLoop();
+  }
+
+  // 4. Package chapterOriginals in batches of 100 (for Parallel View & Re-translate)
+  if (originals.length > 0) {
+    const normalizedOriginals = originals
+      .map((orig) => ({
+        index: parseChapterIndexFromOriginalId(orig.id, book.id),
+        originalContent: orig.originalContent || '',
+        originalTitle: orig.originalTitle,
+        savedAt: orig.savedAt
+      }))
+      .filter((o) => o.index >= 0)
+      .sort((a, b) => a.index - b.index);
+
+    let origBatchNumber = 0;
+    for (let offset = 0; offset < normalizedOriginals.length; offset += ZIP_ORIGINAL_BATCH_SIZE) {
+      const slice = normalizedOriginals.slice(offset, offset + ZIP_ORIGINAL_BATCH_SIZE);
+      for (const o of slice) {
+        extractInternalImageIdsFromHtml(o.originalContent, referencedImgIds);
+      }
+      const origFile = `${bookPrefix}/originals/batch-${String(origBatchNumber).padStart(3, '0')}.json`;
+      zip.file(origFile, JSON.stringify(slice), {
+        compression: 'DEFLATE',
+        compressionOptions: { level: 6 }
+      });
+      origBatchNumber += 1;
+      originalsWritten += slice.length;
+      await yieldToEventLoop();
+    }
+  }
+
+  // 5. Package referenced chapter images from IndexedDB as real binary files (STORE)
+  if (referencedImgIds.size > 0) {
+    const imgIdList = Array.from(referencedImgIds);
+    for (let offset = 0; offset < imgIdList.length; offset += ZIP_IMAGE_BATCH_SIZE) {
+      const idSlice = imgIdList.slice(offset, offset + ZIP_IMAGE_BATCH_SIZE);
+      const blobMap = await FenrirDB.getImagesByIds(idSlice);
+      for (const [imgId, blob] of blobMap.entries()) {
+        if (!blob || blob.size === 0) continue;
+        const safeImgId = imgId.replace(/[^a-zA-Z0-9_-]/g, '');
+        if (!safeImgId) continue;
+        const ext = mimeToSafeImageExt(blob.type);
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        zip.file(`${bookPrefix}/images/${safeImgId}.${ext}`, bytes, {
+          compression: 'STORE'
+        });
+        imagesWritten += 1;
+      }
+      await yieldToEventLoop();
+    }
+  }
+
+  return { chaptersWritten, imagesWritten, originalsWritten };
+}
+
+export async function exportSingleBookBackupZipBlob(
+  bookId: string,
+  onProgress?: (done: number, total: number) => void
+): Promise<{
+  blob: Blob;
+  filename: string;
+  bookTitle: string;
+  chapterCount: number;
+  imageCount: number;
+  originalsCount: number;
+}> {
+  const book = await FenrirDB.getBook(bookId);
+  if (!book) {
+    throw new Error('Yedeklenecek kitap veritabanında bulunamadı.');
+  }
+
+  const [readingProgress, progressHistory] = await Promise.all([
+    FenrirDB.getReadingProgress(bookId).catch(() => null),
+    FenrirDB.getProgressHistory(bookId).catch(() => [])
+  ]);
+
+  const zip = new JSZip();
+  const safeDir = isSafeZipBookDir(book.id) ? book.id : `book_${Date.now().toString(36)}`;
+  const estimatedTotal = Math.max(1, book.totalChapters || 1);
+  onProgress?.(0, estimatedTotal);
+
+  const packaged = await packageBookIntoZip(zip, book, safeDir, (doneInBook, totalInBook) => {
+    onProgress?.(doneInBook, Math.max(1, totalInBook));
+  });
+
+  const bookGlossary = getBookGlossary(book.id);
+  const bookPronunciationRules = loadPronunciationRules().filter((r) => r.bookId === book.id);
+  const historyRecords: BookProgressHistoryRecord[] =
+    progressHistory.length > 0
+      ? [
+          {
+            bookId: book.id,
+            entries: progressHistory,
+            updatedAt: progressHistory[0]?.updatedAt || Date.now()
+          }
+        ]
+      : [];
+
+  const manifest: ZipLibraryBackupManifest = {
+    type: 'oblivion-single-book-zip',
+    appName: 'OBLIVION',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    bookId: book.id,
+    bookIds: [safeDir],
+    readingProgress: readingProgress ? [readingProgress] : [],
+    progressHistory: historyRecords,
+    autoGlossary: bookGlossary,
+    autoGlossaries:
+      bookGlossary.entries.length > 0 || !bookGlossary.enabled
+        ? { [book.id]: bookGlossary }
+        : {},
+    pronunciationRules: bookPronunciationRules
+  };
+
+  zip.file('manifest.json', JSON.stringify(manifest), {
+    compression: 'DEFLATE',
+    compressionOptions: { level: 6 }
+  });
+
+  const blob = await zip.generateAsync({
+    type: 'blob',
+    mimeType: 'application/zip',
+    compression: 'DEFLATE',
+    compressionOptions: { level: 6 }
+  });
+
+  onProgress?.(Math.max(1, packaged.chaptersWritten), Math.max(1, packaged.chaptersWritten));
+
+  return {
+    blob,
+    filename: buildSingleBookBackupFilename(book.title),
+    bookTitle: book.title,
+    chapterCount: packaged.chaptersWritten,
+    imageCount: packaged.imagesWritten,
+    originalsCount: packaged.originalsWritten
+  };
+}
+
+export async function exportLibraryBackupZipBlob(
+  onProgress?: (done: number, total: number, detail?: BackupStreamProgress) => void,
+  options?: ExportBackupOptions
+): Promise<{
+  blob: Blob;
+  bookCount: number;
+  chapterCount: number;
+  imageCount: number;
+  originalsCount: number;
+  filename: string;
+  includedEncryptedCredentials: boolean;
+}> {
+  const encryptedCredentials = await buildEncryptedCredentialsIfRequested(options);
+
+  const [books, totalChaptersEstimated, progressExport] = await Promise.all([
+    FenrirDB.getBooksMetadata(),
+    FenrirDB.getTotalChapterCount(),
+    FenrirDB.exportAllProgressData()
+  ]);
+
+  const zip = new JSZip();
+  const chaptersTarget = Math.max(
+    totalChaptersEstimated,
+    books.reduce((acc, b) => acc + (b.totalChapters || 0), 0)
+  );
+
+  let chaptersDone = 0;
+  let totalImagesWritten = 0;
+  let totalOriginalsWritten = 0;
+  const exportedBookDirs: string[] = [];
+
+  const report = (booksDone: number, customLabel?: string) => {
+    const totalForLabel = Math.max(chaptersTarget, chaptersDone);
+    const label =
+      customLabel ||
+      (totalForLabel > 0
+        ? `ZIP paketleniyor: ${chaptersDone.toLocaleString('tr-TR')} / ${totalForLabel.toLocaleString('tr-TR')} bölüm (${booksDone}/${books.length} kitap)...`
+        : `ZIP paketleniyor: ${booksDone} / ${books.length} kitap...`);
+    onProgress?.(booksDone, Math.max(1, books.length), {
+      done: booksDone,
+      total: Math.max(1, books.length),
+      chaptersDone,
+      chaptersTotal: totalForLabel,
+      booksDone,
+      booksTotal: books.length,
+      label
+    });
+  };
+
+  report(0, 'Kütüphane ZIP yedeği hazırlanıyor...');
+
+  for (let i = 0; i < books.length; i++) {
+    const book = books[i];
+    const safeDir = isSafeZipBookDir(book.id) ? book.id : `book_${i}_${Date.now().toString(36)}`;
+    exportedBookDirs.push(safeDir);
+    const baseChaptersDone = chaptersDone;
+
+    const packaged = await packageBookIntoZip(zip, book, safeDir, (doneInBook) => {
+      chaptersDone = baseChaptersDone + doneInBook;
+      report(i);
+    });
+
+    chaptersDone = baseChaptersDone + packaged.chaptersWritten;
+    totalImagesWritten += packaged.imagesWritten;
+    totalOriginalsWritten += packaged.originalsWritten;
+    report(i + 1);
+  }
+
+  // Write top-level manifest.json
+  const manifest: ZipLibraryBackupManifest = {
+    type: 'oblivion-library-zip',
+    appName: 'OBLIVION',
+    version: 4,
+    exportedAt: new Date().toISOString(),
+    bookIds: exportedBookDirs,
+    readingProgress: progressExport.readingProgress,
+    progressHistory: progressExport.progressHistory,
+    pronunciationRules: loadPronunciationRules(),
+    romanNumeralsEnabled: loadRomanNumeralsEnabled(),
+    readingStats: exportReadingStatsBackup(),
+    autoGlossaries: exportAllBookGlossaries(),
+    uiSettings: collectCurrentUserSettings(),
+    ...(encryptedCredentials ? { encryptedCredentials } : {})
+  };
+
+  zip.file('manifest.json', JSON.stringify(manifest), {
+    compression: 'DEFLATE',
+    compressionOptions: { level: 6 }
+  });
+
+  report(books.length, 'ZIP arşivi sıkıştırılıyor...');
+
+  const blob = await zip.generateAsync(
+    {
+      type: 'blob',
+      mimeType: 'application/zip',
+      compression: 'DEFLATE',
+      compressionOptions: { level: 6 }
+    },
+    (meta) => {
+      const pct = Math.round(meta.percent || 0);
+      onProgress?.(pct, 100, {
+        done: pct,
+        total: 100,
+        chaptersDone,
+        chaptersTotal: Math.max(chaptersTarget, chaptersDone),
+        booksDone: books.length,
+        booksTotal: books.length,
+        label: `ZIP arşivi oluşturuluyor (%${pct})...`
+      });
+    }
+  );
+
+  const dateTag = new Date().toISOString().slice(0, 10);
+  const defaultFilename = `oblivion-yedek-${dateTag}.oblivion.zip`;
+
+  return {
+    blob,
+    bookCount: books.length,
+    chapterCount: chaptersDone,
+    imageCount: totalImagesWritten,
+    originalsCount: totalOriginalsWritten,
+    filename: options?.filenameOverride || defaultFilename,
+    includedEncryptedCredentials: Boolean(encryptedCredentials)
+  };
+}
+
+// ============================================================================
+// 1. STREAMING FULL BACKUP EXPORT (NDJSON + Native Gzip .oblivion.gz — LEGACY COMPAT)
 // ============================================================================
 
 export async function exportLibraryBackupBlob(
@@ -695,40 +1341,7 @@ export async function exportLibraryBackupBlob(
   compressed: boolean;
   includedEncryptedCredentials: boolean;
 }> {
-  let encryptedCredentials: EncryptedCredentialsEnvelope | undefined;
-  if (options?.includeEncryptedKeys) {
-    let serverPoolLabels: string[] = [];
-    try {
-      const poolRes = await fetch('/api/pool/status', { headers: buildApiHeaders() });
-      if (poolRes.ok) {
-        const poolData = (await poolRes.json()) as {
-          keys?: Array<{ label?: string }>;
-        };
-        if (Array.isArray(poolData.keys)) {
-          serverPoolLabels = poolData.keys
-            .map((k) => (typeof k.label === 'string' ? k.label : ''))
-            .filter(Boolean);
-        }
-      }
-    } catch {
-      // Offline export still works cleanly without pool labels
-    }
-
-    const mergedKeys = Array.from(
-      new Set([...getLocalGeminiRawKeys(), ...getInMemoryBackupKeys()])
-    );
-
-    const vault: BackupApiKeysVault = {
-      exportedAt: new Date().toISOString(),
-      sessionAccessPin: getSessionAccessPin() || undefined,
-      customApiKeys: mergedKeys,
-      serverPoolLabels
-    };
-    encryptedCredentials = await encryptApiKeysVault(
-      vault,
-      options.encryptionPassword || ''
-    );
-  }
+  const encryptedCredentials = await buildEncryptedCredentialsIfRequested(options);
 
   const [books, totalChaptersEstimated, progressExport] = await Promise.all([
     FenrirDB.getBooksMetadata(),
@@ -929,49 +1542,59 @@ export async function exportLibraryBackupBlob(
 }
 
 // ============================================================================
-// 2. QUICK PROGRESS BACKUP EXPORT (< 1 MB JSON — NO CHAPTER TEXT)
+// 2. LIGHTWEIGHT PROGRESS & SETTINGS ONLY BACKUP (< 200 KB JSON — NO CHAPTER HTML/IMAGES)
 // ============================================================================
 
-export async function exportQuickProgressBackupBlob(): Promise<{
+export async function exportProgressOnlyBackupBlob(
+  options?: ExportBackupOptions
+): Promise<{
   blob: Blob;
   bookCount: number;
   filename: string;
+  includedEncryptedCredentials: boolean;
 }> {
-  const [books, progressExport] = await Promise.all([
+  const [encryptedCredentials, books, progressExport] = await Promise.all([
+    buildEncryptedCredentialsIfRequested(options),
     FenrirDB.getBooksMetadata(),
     FenrirDB.exportAllProgressData()
   ]);
 
-  const lightBooks: QuickProgressBookEntry[] = books.map((b) => ({
+  const booksProgress: QuickProgressBookEntry[] = books.map((b) => ({
     id: b.id,
     title: b.title,
     author: b.author || 'Bilinmeyen Yazar',
     sourceUrl: b.sourceUrl ?? null,
+    rating: b.rating || 0,
+    notes: b.notes || '',
+    shelfStatus: b.shelfStatus,
     currentChapterIndex: b.currentChapterIndex || 0,
     scrollProgress: b.scrollProgress || 0,
     lastParagraphIndex: b.lastParagraphIndex,
     readChapters: Array.isArray(b.readChapters) ? b.readChapters : [],
     highlights: Array.isArray(b.highlights) ? b.highlights : [],
-    rating: b.rating || 0,
-    notes: b.notes || '',
-    shelfStatus: b.shelfStatus,
+    termDictionary: Array.isArray(b.termDictionary) ? b.termDictionary : [],
+    translationStyle: b.translationStyle,
+    autoDownloadTranslatedEpub: b.autoDownloadTranslatedEpub,
     lastReadAt: b.lastReadAt ?? b.lastReadTime,
     lastActivityAt: b.lastActivityAt
   }));
+
+  const uiSettings = collectCurrentUserSettings();
 
   const payload: QuickProgressBackupPayload = {
     type: 'oblivion-progress-backup',
     appName: 'OBLIVION',
     version: 1,
     exportedAt: new Date().toISOString(),
-    settings: collectCurrentUserSettings(),
-    books: lightBooks,
+    booksProgress,
+    uiSettings,
     readingProgress: progressExport.readingProgress,
     progressHistory: progressExport.progressHistory,
     pronunciationRules: loadPronunciationRules(),
     romanNumeralsEnabled: loadRomanNumeralsEnabled(),
     readingStats: exportReadingStatsBackup(),
-    autoGlossaries: exportAllBookGlossaries()
+    autoGlossaries: exportAllBookGlossaries(),
+    ...(encryptedCredentials ? { encryptedCredentials } : {})
   };
 
   const blob = new Blob([JSON.stringify(payload)], {
@@ -981,14 +1604,180 @@ export async function exportQuickProgressBackupBlob(): Promise<{
 
   return {
     blob,
-    bookCount: lightBooks.length,
-    filename: `oblivion-hizli-ilerleme-${dateTag}.json`
+    bookCount: booksProgress.length,
+    filename: options?.filenameOverride || `oblivion-ilerleme-${dateTag}.json`,
+    includedEncryptedCredentials: Boolean(encryptedCredentials)
+  };
+}
+
+/** Backward-compatible alias used by SettingsModal */
+export async function exportQuickProgressBackupBlob(
+  options?: ExportBackupOptions
+): Promise<{
+  blob: Blob;
+  bookCount: number;
+  filename: string;
+  includedEncryptedCredentials: boolean;
+}> {
+  return exportProgressOnlyBackupBlob(options);
+}
+
+export function analyzeProgressBackupMatches(
+  backup: QuickProgressBackupPayload,
+  existingBooks: Book[]
+): ProgressBackupMatchAnalysis {
+  const entries = Array.isArray(backup.booksProgress)
+    ? backup.booksProgress
+    : Array.isArray(backup.books)
+    ? backup.books
+    : [];
+
+  const byId = new Map<string, Book>();
+  const bySourceUrl = new Map<string, Book>();
+  const byTitleAuthor = new Map<string, Book>();
+
+  for (const existing of existingBooks) {
+    byId.set(existing.id, existing);
+    const normUrl = normalizeSourceUrlForMatch(existing.sourceUrl);
+    if (normUrl && !bySourceUrl.has(normUrl)) {
+      bySourceUrl.set(normUrl, existing);
+    }
+    const taKey = makeTitleAuthorKey(existing);
+    if (!byTitleAuthor.has(taKey)) {
+      byTitleAuthor.set(taKey, existing);
+    }
+  }
+
+  const matched: ProgressBackupMatchItem[] = [];
+  const usedTargetIds = new Set<string>();
+  let unmatchedCount = 0;
+
+  for (const entry of entries) {
+    if (!entry || typeof entry.id !== 'string') continue;
+
+    let existingBook: Book | undefined;
+    let matchedBy: 'id' | 'sourceUrl' | 'titleAuthor' = 'id';
+
+    const idHit = byId.get(entry.id);
+    if (idHit && !usedTargetIds.has(idHit.id)) {
+      existingBook = idHit;
+      matchedBy = 'id';
+    } else {
+      const normUrl = normalizeSourceUrlForMatch(entry.sourceUrl);
+      const urlHit = normUrl ? bySourceUrl.get(normUrl) : undefined;
+      if (urlHit && !usedTargetIds.has(urlHit.id)) {
+        existingBook = urlHit;
+        matchedBy = 'sourceUrl';
+      } else {
+        const taHit = byTitleAuthor.get(
+          makeTitleAuthorKey({ title: entry.title || '', author: entry.author || '' })
+        );
+        if (taHit && !usedTargetIds.has(taHit.id)) {
+          existingBook = taHit;
+          matchedBy = 'titleAuthor';
+        }
+      }
+    }
+
+    if (existingBook) {
+      usedTargetIds.add(existingBook.id);
+      matched.push({ entry, existingBook, matchedBy });
+    } else {
+      unmatchedCount += 1;
+    }
+  }
+
+  return {
+    totalCount: entries.length,
+    matched,
+    unmatchedCount
+  };
+}
+
+export async function applyProgressOnlyBackupRestore(
+  backup: QuickProgressBackupPayload,
+  existingBooks: Book[],
+  mode: ProgressRestoreMode = 'merge_furthest',
+  onProgress?: (progress: BackupStreamProgress) => void
+): Promise<BackupRestoreSummary> {
+  const analysis = analyzeProgressBackupMatches(backup, existingBooks);
+  const progressByBookId = new Map<string, ReadingProgressRecord>();
+  for (const p of normalizeParsedReadingProgress(backup.readingProgress)) {
+    progressByBookId.set(p.bookId, p);
+  }
+  const historyByBookId = new Map<string, ProgressHistoryEntry[]>();
+  for (const h of normalizeParsedProgressHistory(backup.progressHistory)) {
+    historyByBookId.set(h.bookId, h.entries);
+  }
+
+  let updatedCount = 0;
+  const totalMatched = analysis.matched.length;
+  const idRemap = new Map<string, string>();
+
+  for (let i = 0; i < totalMatched; i++) {
+    const { entry, existingBook } = analysis.matched[i];
+    if (existingBook.id !== entry.id) {
+      idRemap.set(entry.id, existingBook.id);
+    }
+
+    await FenrirDB.applyQuickProgressRestoreForBook({
+      targetBookId: existingBook.id,
+      currentChapterIndex: entry.currentChapterIndex || 0,
+      scrollProgress: entry.scrollProgress || 0,
+      lastParagraphIndex: entry.lastParagraphIndex,
+      readChapters: entry.readChapters,
+      highlights: entry.highlights,
+      termDictionary: entry.termDictionary,
+      rating: entry.rating,
+      notes: entry.notes,
+      shelfStatus: entry.shelfStatus,
+      translationStyle: entry.translationStyle,
+      autoDownloadTranslatedEpub: entry.autoDownloadTranslatedEpub,
+      lastReadAt: entry.lastReadAt,
+      lastActivityAt: entry.lastActivityAt,
+      sourceUrl: entry.sourceUrl,
+      backupProgress: progressByBookId.get(entry.id) || progressByBookId.get(existingBook.id) || null,
+      backupHistory: historyByBookId.get(entry.id) || historyByBookId.get(existingBook.id),
+      mode
+    });
+
+    updatedCount += 1;
+    onProgress?.({
+      done: i + 1,
+      total: Math.max(1, totalMatched),
+      chaptersDone: 0,
+      chaptersTotal: 0,
+      booksDone: i + 1,
+      booksTotal: totalMatched,
+      label: `İlerleme güncelleniyor: ${updatedCount} / ${totalMatched} kitap...`
+    });
+  }
+
+  const extras = restoreSharedBackupExtras(backup, idRemap);
+  return {
+    kind: 'quick-progress',
+    addedCount: 0,
+    updatedCount,
+    skippedCount: analysis.unmatchedCount,
+    restoredChaptersCount: 0,
+    ...extras
   };
 }
 
 // ============================================================================
 // 3. STREAMING LINE READER (Gzip + Plain NDJSON) & AUTO-DETECTION
 // ============================================================================
+
+async function isFileZipArchive(file: File): Promise<boolean> {
+  if (file.size >= 4) {
+    const headerBuf = await file.slice(0, 4).arrayBuffer();
+    const bytes = new Uint8Array(headerBuf);
+    if (bytes[0] === 0x50 && bytes[1] === 0x4b) {
+      return true;
+    }
+  }
+  return file.name.toLowerCase().endsWith('.zip');
+}
 
 async function isFileGzipped(file: File): Promise<boolean> {
   if (file.size >= 2) {
@@ -999,6 +1788,501 @@ async function isFileGzipped(file: File): Promise<boolean> {
     }
   }
   return file.name.toLowerCase().endsWith('.gz');
+}
+
+export async function parseZipLibraryBackupFile(
+  file: File,
+  onScanProgress?: (label: string) => void
+): Promise<ParsedZipLibraryBackup> {
+  onScanProgress?.('ZIP arşivi açılıyor...');
+  let zip: JSZip;
+  try {
+    zip = await JSZip.loadAsync(file);
+  } catch {
+    throw new Error('Seçilen .zip dosyası açılamadı veya bozuk.');
+  }
+
+  // Zip-slip path traversal guard across EVERY entry in the archive
+  const allEntryNames = Object.keys(zip.files);
+  for (const entryPath of allEntryNames) {
+    assertSafeZipEntryPath(entryPath);
+  }
+
+  const manifestEntry = zip.file('manifest.json');
+  if (!manifestEntry) {
+    throw new Error(
+      'Bu ZIP dosyası geçerli bir OBLIVION yedeği değil. EPUB kitapları için .epub uzantılı dosya seçin.'
+    );
+  }
+
+  let rawManifest: unknown;
+  try {
+    const manifestText = await manifestEntry.async('string');
+    rawManifest = JSON.parse(manifestText);
+  } catch {
+    throw new Error('ZIP yedeğindeki manifest.json okunamadı.');
+  }
+
+  if (!rawManifest || typeof rawManifest !== 'object' || Array.isArray(rawManifest)) {
+    throw new Error(
+      'Bu ZIP dosyası geçerli bir OBLIVION yedeği değil. EPUB kitapları için .epub uzantılı dosya seçin.'
+    );
+  }
+
+  const mObj = rawManifest as Record<string, unknown>;
+  const isSingleBookZip = mObj.type === 'oblivion-single-book-zip';
+  const isFullLibraryZip = mObj.type === 'oblivion-library-zip';
+  if (!isSingleBookZip && !isFullLibraryZip) {
+    throw new Error(
+      'Bu ZIP dosyası geçerli bir OBLIVION yedeği değil. EPUB kitapları için .epub uzantılı dosya seçin.'
+    );
+  }
+
+  const parsedAutoGlossaries: Record<string, BookGlossary> =
+    mObj.autoGlossaries &&
+    typeof mObj.autoGlossaries === 'object' &&
+    !Array.isArray(mObj.autoGlossaries)
+      ? { ...(mObj.autoGlossaries as Record<string, BookGlossary>) }
+      : {};
+
+  // Single-book ZIPs store per-book glossary in manifest.autoGlossary as well
+  const singleGlossaryRaw = mObj.autoGlossary;
+  const manifestBookId = typeof mObj.bookId === 'string' && mObj.bookId ? mObj.bookId : undefined;
+  if (
+    isSingleBookZip &&
+    singleGlossaryRaw &&
+    typeof singleGlossaryRaw === 'object' &&
+    !Array.isArray(singleGlossaryRaw) &&
+    Array.isArray((singleGlossaryRaw as Partial<BookGlossary>).entries) &&
+    manifestBookId &&
+    !parsedAutoGlossaries[manifestBookId]
+  ) {
+    parsedAutoGlossaries[manifestBookId] = singleGlossaryRaw as BookGlossary;
+  }
+
+  const manifest: ZipLibraryBackupManifest = {
+    type: isSingleBookZip ? 'oblivion-single-book-zip' : 'oblivion-library-zip',
+    appName: 'OBLIVION',
+    version: typeof mObj.version === 'number' ? mObj.version : isSingleBookZip ? 1 : 4,
+    exportedAt: typeof mObj.exportedAt === 'string' ? mObj.exportedAt : '',
+    bookId: manifestBookId,
+    bookIds: Array.isArray(mObj.bookIds)
+      ? mObj.bookIds.filter((id): id is string => typeof id === 'string' && isSafeZipBookDir(id))
+      : manifestBookId && isSafeZipBookDir(manifestBookId)
+      ? [manifestBookId]
+      : [],
+    readingProgress: normalizeParsedReadingProgress(mObj.readingProgress),
+    progressHistory: normalizeParsedProgressHistory(mObj.progressHistory),
+    pronunciationRules: Array.isArray(mObj.pronunciationRules)
+      ? (mObj.pronunciationRules as PronunciationRule[])
+      : [],
+    romanNumeralsEnabled:
+      typeof mObj.romanNumeralsEnabled === 'boolean' ? mObj.romanNumeralsEnabled : undefined,
+    readingStats:
+      mObj.readingStats && typeof mObj.readingStats === 'object' && !Array.isArray(mObj.readingStats)
+        ? (mObj.readingStats as ReadingStatsBackupPayload)
+        : undefined,
+    autoGlossaries: parsedAutoGlossaries,
+    uiSettings:
+      mObj.uiSettings && typeof mObj.uiSettings === 'object' && !Array.isArray(mObj.uiSettings)
+        ? (mObj.uiSettings as BackupUserSettings)
+        : mObj.settings && typeof mObj.settings === 'object' && !Array.isArray(mObj.settings)
+        ? (mObj.settings as BackupUserSettings)
+        : undefined,
+    encryptedCredentials: isEncryptedCredentialsEnvelope(mObj.encryptedCredentials)
+      ? mObj.encryptedCredentials
+      : undefined
+  };
+
+  // Discover all book directories in manifest order + any extra books/<dir>/meta.json entries
+  const bookDirSet = new Set<string>(manifest.bookIds);
+  for (const name of allEntryNames) {
+    const match = /^books\/([^/]+)\/meta\.json$/.exec(name);
+    if (match && match[1] && isSafeZipBookDir(match[1])) {
+      bookDirSet.add(match[1]);
+    }
+  }
+
+  // Index batch & image paths per book directory WITHOUT reading their contents (low-RAM lazy parse)
+  const chapterBatchesByDir = new Map<string, string[]>();
+  const originalBatchesByDir = new Map<string, string[]>();
+  const imagesByDir = new Map<string, Array<{ path: string; imgId: string; mimeType: string }>>();
+
+  for (const name of allEntryNames) {
+    const zipObj = zip.files[name];
+    if (!zipObj || zipObj.dir) continue;
+
+    const chMatch = /^books\/([^/]+)\/chapters\/batch-(\d+)\.json$/.exec(name);
+    if (chMatch) {
+      const dir = chMatch[1];
+      const list = chapterBatchesByDir.get(dir) || [];
+      list.push(name);
+      chapterBatchesByDir.set(dir, list);
+      continue;
+    }
+
+    const origMatch = /^books\/([^/]+)\/originals\/batch-(\d+)\.json$/.exec(name);
+    if (origMatch) {
+      const dir = origMatch[1];
+      const list = originalBatchesByDir.get(dir) || [];
+      list.push(name);
+      originalBatchesByDir.set(dir, list);
+      continue;
+    }
+
+    const imgMatch = /^books\/([^/]+)\/images\/([a-zA-Z0-9_-]+)\.([a-zA-Z0-9]+)$/.exec(name);
+    if (imgMatch) {
+      const dir = imgMatch[1];
+      const imgId = imgMatch[2];
+      const mimeType = extToSafeImageMime(`${imgId}.${imgMatch[3]}`);
+      if (mimeType) {
+        const list = imagesByDir.get(dir) || [];
+        list.push({ path: name, imgId, mimeType });
+        imagesByDir.set(dir, list);
+      }
+    }
+  }
+
+  const sortBatchFiles = (files: string[]): string[] =>
+    files.sort((a, b) => {
+      const na = parseInt(/batch-(\d+)\.json$/.exec(a)?.[1] || '0', 10);
+      const nb = parseInt(/batch-(\d+)\.json$/.exec(b)?.[1] || '0', 10);
+      return na - nb;
+    });
+
+  const booksMeta: ZipBookMetaDescriptor[] = [];
+  const bookDirs = Array.from(bookDirSet);
+
+  for (let i = 0; i < bookDirs.length; i++) {
+    const bookDir = bookDirs[i];
+    const metaEntry = zip.file(`books/${bookDir}/meta.json`);
+    if (!metaEntry) continue;
+
+    let rawMeta: Record<string, unknown>;
+    try {
+      rawMeta = JSON.parse(await metaEntry.async('string')) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (!rawMeta || typeof rawMeta !== 'object' || typeof rawMeta.id !== 'string' || !rawMeta.title) {
+      continue;
+    }
+
+    const sanitized = sanitizeRestoredBookObject(
+      rawMeta as Partial<Book> & { coverBase64?: unknown }
+    );
+
+    let coverFile: string | null = null;
+    if (typeof rawMeta.coverFile === 'string' && rawMeta.coverFile.trim()) {
+      const candidate = rawMeta.coverFile.trim();
+      if (
+        !candidate.includes('/') &&
+        !candidate.includes('\\') &&
+        !candidate.includes('..') &&
+        extToSafeImageMime(candidate) &&
+        zip.file(`books/${bookDir}/${candidate}`)
+      ) {
+        coverFile = candidate;
+      }
+    }
+
+    const chapterBatchFiles = sortBatchFiles(chapterBatchesByDir.get(bookDir) || []);
+    const originalBatchFiles = sortBatchFiles(originalBatchesByDir.get(bookDir) || []);
+    const imageFiles = imagesByDir.get(bookDir) || [];
+
+    const estimatedChapters =
+      sanitized.book.totalChapters > 0
+        ? sanitized.book.totalChapters
+        : chapterBatchFiles.length * ZIP_CHAPTER_BATCH_SIZE;
+
+    booksMeta.push({
+      bookDir,
+      book: sanitized.book,
+      coverFile,
+      chapterBatchFiles,
+      originalBatchFiles,
+      imageFiles,
+      estimatedChapters
+    });
+
+    if (i % 10 === 9) {
+      onScanProgress?.(`ZIP inceleniyor: ${booksMeta.length} kitap okundu...`);
+      await yieldToEventLoop();
+    }
+  }
+
+  // If single-book ZIP had manifest.autoGlossary without manifest.bookId, attach it to the parsed book's ID
+  if (
+    isSingleBookZip &&
+    singleGlossaryRaw &&
+    typeof singleGlossaryRaw === 'object' &&
+    !Array.isArray(singleGlossaryRaw) &&
+    Array.isArray((singleGlossaryRaw as Partial<BookGlossary>).entries) &&
+    booksMeta.length > 0 &&
+    manifest.autoGlossaries &&
+    !manifest.autoGlossaries[booksMeta[0].book.id]
+  ) {
+    manifest.autoGlossaries[booksMeta[0].book.id] = singleGlossaryRaw as BookGlossary;
+  }
+
+  return {
+    type: manifest.type,
+    version: manifest.version,
+    exportedAt: manifest.exportedAt,
+    manifest,
+    booksMeta,
+    zip
+  };
+}
+
+export async function applyZipLibraryBackupRestore(
+  zipBackup: ParsedZipLibraryBackup,
+  existingBooks: Book[],
+  conflictStrategy: 'skip' | 'update',
+  onProgress?: (progress: BackupStreamProgress) => void
+): Promise<BackupRestoreSummary> {
+  const byId = new Map<string, Book>();
+  const byTitleAuthor = new Map<string, Book>();
+  for (const existing of existingBooks) {
+    byId.set(existing.id, existing);
+    byTitleAuthor.set(makeTitleAuthorKey(existing), existing);
+  }
+
+  const progressByBookId = new Map<string, ReadingProgressRecord>();
+  for (const p of zipBackup.manifest.readingProgress || []) {
+    if (p?.bookId) progressByBookId.set(p.bookId, p);
+  }
+  const historyByBookId = new Map<string, ProgressHistoryEntry[]>();
+  for (const h of zipBackup.manifest.progressHistory || []) {
+    if (h?.bookId && Array.isArray(h.entries)) historyByBookId.set(h.bookId, h.entries);
+  }
+
+  const totalBooks = zipBackup.booksMeta.length;
+  const totalExpectedChapters = zipBackup.booksMeta.reduce(
+    (acc, b) => acc + Math.max(0, b.estimatedChapters),
+    0
+  );
+
+  let addedCount = 0;
+  let updatedCount = 0;
+  let skippedCount = 0;
+  let restoredChaptersCount = 0;
+  const idRemap = new Map<string, string>();
+
+  const emitProgress = (booksDone: number, customLabel?: string) => {
+    const denom = Math.max(totalExpectedChapters, restoredChaptersCount, 1);
+    onProgress?.({
+      done: totalExpectedChapters > 0 ? restoredChaptersCount : booksDone,
+      total: totalExpectedChapters > 0 ? denom : Math.max(1, totalBooks),
+      chaptersDone: restoredChaptersCount,
+      chaptersTotal: totalExpectedChapters,
+      booksDone,
+      booksTotal: totalBooks,
+      label:
+        customLabel ||
+        (totalExpectedChapters > 0
+          ? `ZIP geri yükleniyor: ${restoredChaptersCount.toLocaleString('tr-TR')} / ${totalExpectedChapters.toLocaleString('tr-TR')} bölüm (${booksDone}/${totalBooks} kitap)...`
+          : `ZIP geri yükleniyor: ${booksDone} / ${totalBooks} kitap...`)
+    });
+  };
+
+  for (let i = 0; i < totalBooks; i++) {
+    const desc = zipBackup.booksMeta[i];
+    const match =
+      byId.get(desc.book.id) || byTitleAuthor.get(makeTitleAuthorKey(desc.book));
+
+    if (match && conflictStrategy === 'skip') {
+      skippedCount += 1;
+      emitProgress(i + 1);
+      continue;
+    }
+
+    // 1. Read cover binary directly as Blob (no Base64)
+    let coverBlob: Blob | null = null;
+    if (desc.coverFile) {
+      const coverEntry = zipBackup.zip.file(`books/${desc.bookDir}/${desc.coverFile}`);
+      const coverMime = extToSafeImageMime(desc.coverFile);
+      if (coverEntry && coverMime) {
+        try {
+          const u8 = await coverEntry.async('uint8array');
+          const ab = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength) as ArrayBuffer;
+          coverBlob = new Blob([ab], { type: coverMime });
+        } catch {
+          coverBlob = null;
+        }
+      }
+    }
+
+    const handle = await FenrirDB.beginStreamingBookRestore(
+      desc.book,
+      match ? match.id : undefined,
+      { coverBlob }
+    );
+
+    if (handle.effectiveId !== desc.book.id) {
+      idRemap.set(desc.book.id, handle.effectiveId);
+    }
+
+    // 2. Restore book binary images directly into IndexedDB images store
+    const imgIdRemap = new Map<string, string>();
+    if (desc.imageFiles.length > 0) {
+      let pendingImages: Array<{ id: string; bytes: ArrayBuffer; mimeType: string }> = [];
+      for (const imgMeta of desc.imageFiles) {
+        const entry = zipBackup.zip.file(imgMeta.path);
+        if (!entry) continue;
+        try {
+          const u8 = await entry.async('uint8array');
+          const bytes = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength) as ArrayBuffer;
+          let finalImgId = imgMeta.imgId;
+          if (handle.effectiveId !== desc.book.id) {
+            finalImgId = imgMeta.imgId.startsWith(desc.book.id)
+              ? `${handle.effectiveId}${imgMeta.imgId.slice(desc.book.id.length)}`
+              : `${handle.effectiveId}_${imgMeta.imgId}`;
+            imgIdRemap.set(imgMeta.imgId, finalImgId);
+          }
+          pendingImages.push({
+            id: finalImgId,
+            bytes,
+            mimeType: imgMeta.mimeType
+          });
+          if (pendingImages.length >= ZIP_IMAGE_BATCH_SIZE) {
+            await FenrirDB.putBookImagesBatch(handle.effectiveId, pendingImages);
+            pendingImages = [];
+            await yieldToEventLoop();
+          }
+        } catch {
+          // Skip unreadable binary image entry
+        }
+      }
+      if (pendingImages.length > 0) {
+        await FenrirDB.putBookImagesBatch(handle.effectiveId, pendingImages);
+        pendingImages = [];
+      }
+    }
+
+    // 3. Stream chapter batches from ZIP, sanitizing every chapter HTML
+    let writtenChapters = 0;
+    let inlineImgSeq = 0;
+    for (const batchPath of desc.chapterBatchFiles) {
+      const batchEntry = zipBackup.zip.file(batchPath);
+      if (!batchEntry) continue;
+
+      let rawBatch: unknown;
+      try {
+        rawBatch = JSON.parse(await batchEntry.async('string'));
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(rawBatch)) continue;
+
+      const cleanedBatch: FenrirDB.StreamingChapterRestoreInput[] = [];
+      for (let k = 0; k < rawBatch.length; k++) {
+        const item = rawBatch[k];
+        if (!item || typeof item !== 'object') continue;
+        const cleanCh = sanitizeBackupChapterPayload(
+          item as Record<string, unknown>,
+          writtenChapters + cleanedBatch.length
+        );
+        if (imgIdRemap.size > 0) {
+          cleanCh.content = remapInternalImageRefs(cleanCh.content, imgIdRemap);
+        }
+        cleanedBatch.push(cleanCh);
+      }
+
+      for (let offset = 0; offset < cleanedBatch.length; offset += IMPORT_CHAPTER_BATCH_SIZE) {
+        const slice = cleanedBatch.slice(offset, offset + IMPORT_CHAPTER_BATCH_SIZE);
+        inlineImgSeq = await FenrirDB.writeStreamingChaptersBatch(
+          handle.effectiveId,
+          slice,
+          inlineImgSeq
+        );
+        writtenChapters += slice.length;
+        restoredChaptersCount += slice.length;
+        emitProgress(i);
+        await yieldToEventLoop();
+      }
+    }
+
+    // 4. Restore chapterOriginals batches (Parallel View & Re-translate)
+    for (const origPath of desc.originalBatchFiles) {
+      const origEntry = zipBackup.zip.file(origPath);
+      if (!origEntry) continue;
+
+      let rawOrigBatch: unknown;
+      try {
+        rawOrigBatch = JSON.parse(await origEntry.async('string'));
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(rawOrigBatch)) continue;
+
+      const cleanedOriginals: Array<{
+        index: number;
+        originalContent: string;
+        originalTitle?: string;
+        savedAt?: number;
+      }> = [];
+
+      for (const item of rawOrigBatch) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        const idx =
+          typeof rec.index === 'number' && Number.isFinite(rec.index) && rec.index >= 0
+            ? Math.floor(rec.index)
+            : -1;
+        if (idx < 0 || typeof rec.originalContent !== 'string') continue;
+
+        let sanitizedOrig = sanitizeChapterHtml(rec.originalContent, {
+          allowInternalImageRefs: true
+        });
+        if (imgIdRemap.size > 0) {
+          sanitizedOrig = remapInternalImageRefs(sanitizedOrig, imgIdRemap);
+        }
+        cleanedOriginals.push({
+          index: idx,
+          originalContent: sanitizedOrig,
+          originalTitle: typeof rec.originalTitle === 'string' ? rec.originalTitle : undefined,
+          savedAt: typeof rec.savedAt === 'number' ? rec.savedAt : undefined
+        });
+      }
+
+      if (cleanedOriginals.length > 0) {
+        await FenrirDB.writeChapterOriginalsBatch(handle.effectiveId, cleanedOriginals);
+        await yieldToEventLoop();
+      }
+    }
+
+    await FenrirDB.finalizeStreamingBookRestore(handle.effectiveId, writtenChapters);
+    await FenrirDB.restoreProgressFromBackupForBook({
+      targetBookId: handle.effectiveId,
+      isExistingBook: Boolean(match),
+      backupProgress:
+        progressByBookId.get(desc.book.id) ||
+        progressByBookId.get(handle.effectiveId) ||
+        null,
+      backupHistory:
+        historyByBookId.get(desc.book.id) ||
+        historyByBookId.get(handle.effectiveId),
+      legacyBook: desc.book
+    });
+
+    if (handle.outcome === 'updated') {
+      updatedCount += 1;
+    } else {
+      addedCount += 1;
+    }
+    emitProgress(i + 1);
+  }
+
+  const extras = restoreSharedBackupExtras(zipBackup.manifest, idRemap);
+  return {
+    kind: 'oblivion-zip',
+    addedCount,
+    updatedCount,
+    skippedCount,
+    restoredChaptersCount,
+    ...extras
+  };
 }
 
 async function readHeadSnippet(file: File, isGzip: boolean, maxChars = 1024): Promise<string> {
@@ -1084,6 +2368,58 @@ export async function inspectBackupFile(
   existingBooks: Book[],
   onScanProgress?: (label: string) => void
 ): Promise<InspectedBackupFile> {
+  const byId = new Map<string, Book>();
+  const byTitleAuthor = new Map<string, Book>();
+  for (const existing of existingBooks) {
+    byId.set(existing.id, existing);
+    byTitleAuthor.set(makeTitleAuthorKey(existing), existing);
+  }
+
+  // Case 0: Next-Gen .oblivion.zip (PK magic bytes 0x50 0x4B or .zip extension) — lazy low-RAM parse
+  const isZip = await isFileZipArchive(file);
+  if (isZip) {
+    const zipBackup = await parseZipLibraryBackupFile(file, onScanProgress);
+    let newBookCount = 0;
+    let conflictBookCount = 0;
+    let totalChapters = 0;
+
+    for (const desc of zipBackup.booksMeta) {
+      totalChapters += Math.max(0, desc.estimatedChapters);
+      const match =
+        byId.get(desc.book.id) || byTitleAuthor.get(makeTitleAuthorKey(desc.book));
+      if (match) {
+        conflictBookCount += 1;
+      } else {
+        newBookCount += 1;
+      }
+    }
+
+    const m = zipBackup.manifest;
+    const isSingleBook = zipBackup.type === 'oblivion-single-book-zip';
+    const glossaryCount = m.autoGlossaries
+      ? Object.values(m.autoGlossaries).filter((g) => Array.isArray(g?.entries) && g.entries.length > 0).length
+      : 0;
+    return {
+      kind: 'oblivion-zip',
+      isGzip: false,
+      isSingleBookZip: isSingleBook,
+      singleBookTitle: isSingleBook ? zipBackup.booksMeta[0]?.book.title : undefined,
+      file,
+      fileSizeBytes: file.size,
+      largeLegacyJsonWarning: false,
+      exportedAt: zipBackup.exportedAt,
+      totalBooks: zipBackup.booksMeta.length,
+      totalChapters,
+      newBookCount,
+      conflictBookCount,
+      statsDaysCount: m.readingStats?.days ? Object.keys(m.readingStats.days).length : 0,
+      glossaryBookCount: glossaryCount,
+      hasUiSettings: Boolean(m.uiSettings && Object.keys(m.uiSettings).length > 0),
+      encryptedCredentials: m.encryptedCredentials,
+      zipBackup
+    };
+  }
+
   const isGzip = await isFileGzipped(file);
   const head = (await readHeadSnippet(file, isGzip, 1024)).trimStart();
   const lowerName = file.name.toLowerCase();
@@ -1094,13 +2430,6 @@ export async function inspectBackupFile(
     lowerName.endsWith('.jsonl') ||
     head.includes('"oblivion-ndjson-v2"') ||
     (head.startsWith('{') && head.includes('"type":"meta"') && head.includes('\n'));
-
-  const byId = new Map<string, Book>();
-  const byTitleAuthor = new Map<string, Book>();
-  for (const existing of existingBooks) {
-    byId.set(existing.id, existing);
-    byTitleAuthor.set(makeTitleAuthorKey(existing), existing);
-  }
 
   // Case A: Streaming NDJSON v2 (gzip or uncompressed) — scan line by line without loading chapters
   if (looksLikeNdjson) {
@@ -1194,7 +2523,7 @@ export async function inspectBackupFile(
     };
   }
 
-  // Case B: Quick Progress Backup (< 1 MB JSON)
+  // Case B: Lightweight Progress & Settings Backup (< 200 KB JSON)
   if (head.includes('"oblivion-progress-backup"')) {
     const raw = await file.text();
     let parsed: unknown;
@@ -1204,18 +2533,48 @@ export async function inspectBackupFile(
       throw new Error('Hızlı ilerleme yedeği geçerli bir JSON değil.');
     }
     const obj = parsed as Partial<QuickProgressBackupPayload>;
-    if (obj?.type !== 'oblivion-progress-backup' || !Array.isArray(obj.books)) {
-      throw new Error('Geçersiz hızlı ilerleme yedeği biçimi.');
+    const rawBooksList = Array.isArray(obj?.booksProgress)
+      ? obj.booksProgress
+      : Array.isArray(obj?.books)
+      ? obj.books
+      : null;
+
+    if (obj?.type !== 'oblivion-progress-backup' || !rawBooksList) {
+      throw new Error('Geçersiz ilerleme yedeği biçimi.');
     }
 
-    let matchedQuickBookCount = 0;
-    for (const b of obj.books) {
-      if (!b || typeof b.id !== 'string') continue;
-      const match =
-        byId.get(b.id) ||
-        byTitleAuthor.get(makeTitleAuthorKey({ title: b.title || '', author: b.author || '' }));
-      if (match) matchedQuickBookCount += 1;
-    }
+    const normalizedPayload: QuickProgressBackupPayload = {
+      type: 'oblivion-progress-backup',
+      appName: 'OBLIVION',
+      version: 1,
+      exportedAt: typeof obj.exportedAt === 'string' ? obj.exportedAt : '',
+      booksProgress: rawBooksList,
+      uiSettings:
+        obj.uiSettings && typeof obj.uiSettings === 'object' && !Array.isArray(obj.uiSettings)
+          ? obj.uiSettings
+          : obj.settings && typeof obj.settings === 'object' && !Array.isArray(obj.settings)
+          ? obj.settings
+          : {},
+      readingProgress: normalizeParsedReadingProgress(obj.readingProgress),
+      progressHistory: normalizeParsedProgressHistory(obj.progressHistory),
+      pronunciationRules: Array.isArray(obj.pronunciationRules) ? obj.pronunciationRules : [],
+      romanNumeralsEnabled: Boolean(obj.romanNumeralsEnabled),
+      readingStats:
+        obj.readingStats && typeof obj.readingStats === 'object' && !Array.isArray(obj.readingStats)
+          ? obj.readingStats
+          : ({ days: {} } as ReadingStatsBackupPayload),
+      autoGlossaries:
+        obj.autoGlossaries &&
+        typeof obj.autoGlossaries === 'object' &&
+        !Array.isArray(obj.autoGlossaries)
+          ? obj.autoGlossaries
+          : {},
+      encryptedCredentials: isEncryptedCredentialsEnvelope(obj.encryptedCredentials)
+        ? obj.encryptedCredentials
+        : undefined
+    };
+
+    const matchAnalysis = analyzeProgressBackupMatches(normalizedPayload, existingBooks);
 
     return {
       kind: 'quick-progress',
@@ -1223,15 +2582,22 @@ export async function inspectBackupFile(
       file,
       fileSizeBytes: file.size,
       largeLegacyJsonWarning: false,
-      exportedAt: typeof obj.exportedAt === 'string' ? obj.exportedAt : '',
-      totalBooks: obj.books.length,
+      exportedAt: normalizedPayload.exportedAt,
+      totalBooks: matchAnalysis.totalCount,
       totalChapters: 0,
       newBookCount: 0,
-      conflictBookCount: matchedQuickBookCount,
-      matchedQuickBookCount,
-      statsDaysCount: obj.readingStats?.days ? Object.keys(obj.readingStats.days).length : 0,
-      glossaryBookCount: obj.autoGlossaries ? Object.keys(obj.autoGlossaries).length : 0,
-      quickProgressPayload: obj as QuickProgressBackupPayload
+      conflictBookCount: matchAnalysis.matched.length,
+      matchedQuickBookCount: matchAnalysis.matched.length,
+      unmatchedQuickBookCount: matchAnalysis.unmatchedCount,
+      statsDaysCount: normalizedPayload.readingStats?.days
+        ? Object.keys(normalizedPayload.readingStats.days).length
+        : 0,
+      glossaryBookCount: normalizedPayload.autoGlossaries
+        ? Object.keys(normalizedPayload.autoGlossaries).length
+        : 0,
+      hasUiSettings: Object.keys(normalizedPayload.uiSettings || {}).length > 0,
+      encryptedCredentials: normalizedPayload.encryptedCredentials,
+      quickProgressPayload: normalizedPayload
     };
   }
 
@@ -1292,83 +2658,34 @@ export async function applyBackupRestoreFromFile(
   inspected: InspectedBackupFile,
   existingBooks: Book[],
   conflictStrategy: 'skip' | 'update',
-  onProgress?: (progress: BackupStreamProgress) => void
+  onProgress?: (progress: BackupStreamProgress) => void,
+  progressRestoreMode: ProgressRestoreMode = 'merge_furthest'
 ): Promise<BackupRestoreSummary> {
+  // ---- PATH 0: Next-Gen .oblivion.zip (one book at a time, binary images & originals) ----
+  if (inspected.kind === 'oblivion-zip' && inspected.zipBackup) {
+    return applyZipLibraryBackupRestore(
+      inspected.zipBackup,
+      existingBooks,
+      conflictStrategy,
+      onProgress
+    );
+  }
+
+  // ---- PATH A: Lightweight Progress & Settings Backup (never deletes or modifies chapter HTML) ----
+  if (inspected.kind === 'quick-progress' && inspected.quickProgressPayload) {
+    return applyProgressOnlyBackupRestore(
+      inspected.quickProgressPayload,
+      existingBooks,
+      progressRestoreMode,
+      onProgress
+    );
+  }
+
   const byId = new Map<string, Book>();
   const byTitleAuthor = new Map<string, Book>();
   for (const existing of existingBooks) {
     byId.set(existing.id, existing);
     byTitleAuthor.set(makeTitleAuthorKey(existing), existing);
-  }
-
-  // ---- PATH A: Quick Progress Backup (never deletes or overwrites chapter bodies) ----
-  if (inspected.kind === 'quick-progress' && inspected.quickProgressPayload) {
-    const payload = inspected.quickProgressPayload;
-    const progressByBookId = new Map<string, ReadingProgressRecord>();
-    for (const p of normalizeParsedReadingProgress(payload.readingProgress)) {
-      progressByBookId.set(p.bookId, p);
-    }
-    const historyByBookId = new Map<string, ProgressHistoryEntry[]>();
-    for (const h of normalizeParsedProgressHistory(payload.progressHistory)) {
-      historyByBookId.set(h.bookId, h.entries);
-    }
-
-    let updatedCount = 0;
-    let skippedCount = 0;
-    const totalBooks = payload.books.length;
-    const idRemap = new Map<string, string>();
-
-    for (let i = 0; i < totalBooks; i++) {
-      const item = payload.books[i];
-      if (!item || typeof item.id !== 'string') continue;
-      const existing =
-        byId.get(item.id) ||
-        byTitleAuthor.get(makeTitleAuthorKey({ title: item.title || '', author: item.author || '' }));
-      if (!existing) {
-        skippedCount += 1;
-        continue;
-      }
-
-      if (existing.id !== item.id) {
-        idRemap.set(item.id, existing.id);
-      }
-
-      await FenrirDB.applyQuickProgressRestoreForBook({
-        targetBookId: existing.id,
-        currentChapterIndex: item.currentChapterIndex || 0,
-        scrollProgress: item.scrollProgress || 0,
-        lastParagraphIndex: item.lastParagraphIndex,
-        readChapters: item.readChapters,
-        highlights: item.highlights,
-        rating: item.rating,
-        notes: item.notes,
-        shelfStatus: item.shelfStatus,
-        sourceUrl: item.sourceUrl,
-        backupProgress: progressByBookId.get(item.id) || progressByBookId.get(existing.id) || null,
-        backupHistory: historyByBookId.get(item.id) || historyByBookId.get(existing.id)
-      });
-
-      updatedCount += 1;
-      onProgress?.({
-        done: i + 1,
-        total: Math.max(1, totalBooks),
-        chaptersDone: 0,
-        chaptersTotal: 0,
-        booksDone: i + 1,
-        booksTotal: totalBooks,
-        label: `İlerleme güncelleniyor: ${updatedCount} kitap...`
-      });
-    }
-
-    const extras = restoreSharedBackupExtras(payload, idRemap);
-    return {
-      kind: 'quick-progress',
-      addedCount: 0,
-      updatedCount,
-      skippedCount,
-      restoredChaptersCount: 0,
-      ...extras
-    };
   }
 
   // ---- PATH B: Streaming NDJSON v2 (gzip or plain) — 60-chapter batched IDB writes ----

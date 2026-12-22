@@ -40,6 +40,11 @@ import { FenrirTTS } from './services/tts';
 import { parseEpubFile } from './services/parsers/epubParser';
 import { parseTxtFile } from './services/parsers/txtParser';
 import {
+  applyBackupRestoreFromFile,
+  inspectBackupFile,
+  type InspectedBackupFile
+} from './services/libraryBackup';
+import {
   commitStagedImportToLibrary,
   parseBookmarkletJsonPackage,
   parseBookmarkletPayloadObject,
@@ -348,6 +353,8 @@ export default function App() {
   const [deleteTarget, setDeleteTarget] = useState<Book | null>(null);
   const [statsModalOpen, setStatsModalOpen] = useState(false);
   const [backupModalOpen, setBackupModalOpen] = useState(false);
+  const [pendingBackupForModal, setPendingBackupForModal] =
+    useState<InspectedBackupFile | null>(null);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [settingsResetVersion, setSettingsResetVersion] = useState(0);
   const [accessPinModalOpen, setAccessPinModalOpen] = useState(false);
@@ -976,12 +983,73 @@ export default function App() {
         return;
       }
 
+      // Route single .zip (.oblivion-book.zip / .oblivion.zip) backups:
+      // - New single-book backup -> import directly with all notes, progress & glossary
+      // - Conflicting book or multi-book backup -> open LibraryBackupModal for Keep/Update decision
+      if (files.length === 1 && files[0].name.toLowerCase().endsWith('.zip')) {
+        setLoadingMessage(`Yedek inceleniyor: ${files[0].name}`);
+        try {
+          const inspected = await inspectBackupFile(files[0], books, (label) => {
+            setLoadingMessage(label);
+          });
+          if (
+            inspected.kind === 'oblivion-zip' &&
+            inspected.isSingleBookZip &&
+            inspected.totalBooks > 0 &&
+            inspected.conflictBookCount === 0
+          ) {
+            await applyBackupRestoreFromFile(inspected, books, 'skip', (prog) => {
+              setLoadingMessage(prog.label);
+            });
+            await loadLibrary();
+            showToast(
+              `"${inspected.singleBookTitle || 'Kitap'}" (tüm notlar, ilerleme ve sözlüğüyle) kütüphaneye aktarıldı.`
+            );
+          } else {
+            setPendingBackupForModal(inspected);
+            setBackupModalOpen(true);
+          }
+        } catch (err) {
+          showToast(
+            err instanceof Error
+              ? err.message
+              : 'Bu ZIP dosyası geçerli bir OBLIVION yedeği değil. EPUB kitapları için .epub uzantılı dosya seçin.',
+            true
+          );
+        } finally {
+          setLoadingMessage(null);
+        }
+        return;
+      }
+
       setLoadingMessage(files.length > 1 ? `${files.length} kitap işleniyor...` : 'Kitap hazırlanıyor...');
+      let deferredBackupModal: InspectedBackupFile | null = null;
 
       try {
         for (const file of files) {
           const ext = file.name.split('.').pop()?.toLowerCase() || '';
           try {
+            if (ext === 'zip') {
+              setLoadingMessage(`Yedek inceleniyor: ${file.name}`);
+              const inspected = await inspectBackupFile(file, books, (label) => {
+                setLoadingMessage(label);
+              });
+              if (
+                inspected.kind === 'oblivion-zip' &&
+                inspected.isSingleBookZip &&
+                inspected.totalBooks > 0 &&
+                inspected.conflictBookCount === 0
+              ) {
+                await applyBackupRestoreFromFile(inspected, books, 'skip', (prog) => {
+                  setLoadingMessage(prog.label);
+                });
+                addedCount++;
+              } else {
+                deferredBackupModal = inspected;
+              }
+              continue;
+            }
+
             let parsed: ParsedBookResult;
             if (ext === 'epub') {
               setLoadingMessage(`EPUB ayrıştırılıyor: ${file.name}`);
@@ -1020,6 +1088,11 @@ export default function App() {
 
       await loadLibrary();
 
+      if (deferredBackupModal) {
+        setPendingBackupForModal(deferredBackupModal);
+        setBackupModalOpen(true);
+      }
+
       if (addedCount > 0 && !lastError) {
         if (importWarnings.length > 0) {
           showToast(importWarnings[0], true);
@@ -1048,6 +1121,7 @@ export default function App() {
     [
       autoDownloadTranslatedEpubOnImport,
       autoTranslateOnImport,
+      books,
       importTranslationStyle,
       loadLibrary,
       showToast
@@ -1893,6 +1967,7 @@ export default function App() {
   });
   useBackHistory('modal-backup', backupModalOpen, () => {
     setBackupModalOpen(false);
+    setPendingBackupForModal(null);
   });
   useBackHistory('modal-confirm-delete', Boolean(deleteTarget), () => {
     setDeleteTarget(null);
@@ -2362,7 +2437,11 @@ export default function App() {
       <LibraryBackupModal
         open={backupModalOpen}
         existingBooks={books}
-        onClose={() => setBackupModalOpen(false)}
+        initialInspectedBackup={pendingBackupForModal}
+        onClose={() => {
+          setBackupModalOpen(false);
+          setPendingBackupForModal(null);
+        }}
         onRestoreCompleted={async () => {
           await loadLibrary();
         }}

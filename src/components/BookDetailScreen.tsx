@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Archive,
   ArrowRight,
   BookA,
   Bookmark,
@@ -29,6 +30,7 @@ import type { BackgroundDownloadJob } from '../services/backgroundScraper';
 import type { StartTranslationOptions, TranslationJob } from '../services/translationEngine';
 import { generateAutoCoverDataUrl } from '../services/coverGenerator';
 import * as FenrirDB from '../services/db';
+import { exportSingleBookBackupZipBlob } from '../services/libraryBackup';
 import {
   computeRecapChapterRange,
   generateBookRecap,
@@ -52,6 +54,7 @@ import {
   sanitizeHttpUrl
 } from '../utils/bookSourceUrl';
 import { useBookCoverState } from '../utils/useBookCoverUrl';
+import { triggerJsonDownload } from '../utils/chapterEditorUtils';
 import { getBookGlossary, subscribeBookGlossary } from '../services/autoGlossary';
 import { AutoGlossaryModal } from './AutoGlossaryModal';
 import { BackgroundDownloadBanner } from './BackgroundDownloadBanner';
@@ -239,6 +242,32 @@ export function BookDetailScreen({
   const [sourceDraft, setSourceDraft] = useState('');
   const [sourceError, setSourceError] = useState<string | null>(null);
   const [savingSource, setSavingSource] = useState(false);
+  const [exportingBookBackup, setExportingBookBackup] = useState(false);
+  const [exportBookBackupProgress, setExportBookBackupProgress] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
+
+  const handleExportSingleBookBackup = useCallback(async () => {
+    if (exportingBookBackup) return;
+    setExportingBookBackup(true);
+    setExportBookBackupProgress({ done: 0, total: Math.max(1, book.totalChapters || 1) });
+    try {
+      const result = await exportSingleBookBackupZipBlob(book.id, (done, total) => {
+        setExportBookBackupProgress({ done, total });
+      });
+      triggerJsonDownload(result.blob, result.filename);
+      onShowToast?.(`"${book.title}" tam kitap yedeği (.oblivion-book.zip) indirildi.`);
+    } catch (err) {
+      onShowToast?.(
+        err instanceof Error ? err.message : 'Tam kitap yedeği oluşturulamadı.',
+        true
+      );
+    } finally {
+      setExportingBookBackup(false);
+      setExportBookBackupProgress(null);
+    }
+  }, [book.id, book.title, book.totalChapters, exportingBookBackup, onShowToast]);
 
   const detailSectionRef = useRef<HTMLElement>(null);
   const detailSlideBodyRef = useRef<HTMLDivElement>(null);
@@ -1700,6 +1729,37 @@ export function BookDetailScreen({
             >
               <SlidersHorizontal className="w-4 h-4 text-[#A855F7]" aria-hidden="true" />
               <span>Bölüm ve Terim Editörü (Sesli Testli)</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={exportingBookBackup}
+              onClick={() => void handleExportSingleBookBackup()}
+              className="min-h-[54px] w-full px-4 py-2.5 rounded-xl bg-[#12101E]/85 hover:bg-[#1A172B] border border-[#2A2442] hover:border-[#8B5CF6]/55 cream:bg-[#F3EDE2] cream:hover:bg-[#EBE2D3] cream:border-[#E2D8C8] cream:hover:border-[#7C3AED]/55 neon-green:bg-[#0E1713] neon-green:hover:bg-[#14221C] neon-green:border-[#00E676]/25 neon-green:hover:border-[#00E676]/55 disabled:opacity-60 text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#ECFDF5] inline-flex items-center justify-center gap-2.5 transition-colors"
+            >
+              {exportingBookBackup ? (
+                <Loader2
+                  className="w-4 h-4 animate-spin text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0"
+                  aria-hidden="true"
+                />
+              ) : (
+                <Archive
+                  className="w-4 h-4 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0"
+                  aria-hidden="true"
+                />
+              )}
+              <span className="min-w-0 flex flex-col items-start text-left leading-tight">
+                <span className="text-sm font-medium truncate max-w-full">
+                  {exportingBookBackup
+                    ? exportBookBackupProgress && exportBookBackupProgress.total > 0
+                      ? `Hazırlanıyor (${exportBookBackupProgress.done}/${exportBookBackupProgress.total})...`
+                      : 'Hazırlanıyor...'
+                    : 'Bu Kitabı Yedekle / Dışa Aktar (.zip)'}
+                </span>
+                <span className="text-[11px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] truncate max-w-full">
+                  Bölümler, çeviriler, görseller, notlar, yer imleri ve sözlük dahil
+                </span>
+              </span>
             </button>
 
             <div className="space-y-2">

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
+  Archive,
   CheckCircle2,
   DatabaseBackup,
   Download,
@@ -20,13 +21,13 @@ import {
 import * as FenrirDB from '../services/db';
 import {
   applyBackupRestoreFromFile,
-  exportLibraryBackupBlob,
-  exportQuickProgressBackupBlob,
+  exportLibraryBackupZipBlob,
+  exportProgressOnlyBackupBlob,
   inspectBackupFile,
-  isNativeGzipSupported,
   unlockEncryptedCredentialsEnvelope,
   type BackupStreamProgress,
-  type InspectedBackupFile
+  type InspectedBackupFile,
+  type ProgressRestoreMode
 } from '../services/libraryBackup';
 import type { Book } from '../types';
 import { triggerJsonDownload } from '../utils/chapterEditorUtils';
@@ -41,10 +42,13 @@ import {
 interface LibraryBackupModalProps {
   open: boolean;
   existingBooks: Book[];
+  initialInspectedBackup?: InspectedBackupFile | null;
   onClose: () => void;
   onRestoreCompleted: () => Promise<void>;
   onShowToast: (message: string, isError?: boolean) => void;
 }
+
+type ExportMode = 'full_zip' | 'progress_only';
 
 function formatCompactSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
@@ -54,19 +58,30 @@ function formatCompactSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1).replace('.', ',')} MB`;
 }
 
+function formatBackupDateSafe(raw?: string): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return parsed.toLocaleDateString('tr-TR', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric'
+  });
+}
+
 export function LibraryBackupModal({
   open,
   existingBooks,
+  initialInspectedBackup = null,
   onClose,
   onRestoreCompleted,
   onShowToast
 }: LibraryBackupModalProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const gzipSupported = useMemo(() => isNativeGzipSupported(), []);
-  const backupExtLabel = gzipSupported ? '.oblivion.gz' : '.oblivion.ndjson';
 
+  // Export mode selector (Full .oblivion.zip vs Lightweight Progress & Settings .json)
+  const [exportMode, setExportMode] = useState<ExportMode>('full_zip');
   const [exporting, setExporting] = useState(false);
-  const [exportingQuick, setExportingQuick] = useState(false);
   const [exportProgress, setExportProgress] = useState<BackupStreamProgress | null>(null);
 
   // Smart folder backup state (File System Access API + IndexedDB saved handle)
@@ -84,22 +99,28 @@ export function LibraryBackupModal({
   const [showEncryptionPassword, setShowEncryptionPassword] = useState(false);
 
   // Restore state
-  const [scanningFile, setScanningFile] = useState(false);
-  const [scanLabel, setScanLabel] = useState('');
+  const [parsingFile, setParsingFile] = useState(false);
+  const [parseLabel, setParseLabel] = useState('');
   const [inspectedBackup, setInspectedBackup] = useState<InspectedBackupFile | null>(null);
   const [conflictStrategy, setConflictStrategy] = useState<'skip' | 'update'>('skip');
+  const [progressRestoreMode, setProgressRestoreMode] =
+    useState<ProgressRestoreMode>('merge_furthest');
   const [restoreKeyPassword, setRestoreKeyPassword] = useState('');
   const [showRestoreKeyPassword, setShowRestoreKeyPassword] = useState(false);
   const [unlockedKeyNotice, setUnlockedKeyNotice] = useState<string | null>(null);
   const [restoring, setRestoring] = useState(false);
   const [restoreProgress, setRestoreProgress] = useState<BackupStreamProgress | null>(null);
 
+  const isBusy = exporting || parsingFile || restoring;
+
   useEffect(() => {
     if (!open) {
+      setExportMode('full_zip');
       setInspectedBackup(null);
-      setScanningFile(false);
-      setScanLabel('');
+      setParsingFile(false);
+      setParseLabel('');
       setConflictStrategy('skip');
+      setProgressRestoreMode('merge_furthest');
       setExportProgress(null);
       setRestoreProgress(null);
       setIncludeEncryptedKeys(false);
@@ -110,6 +131,14 @@ export function LibraryBackupModal({
       setShowRestoreKeyPassword(false);
       setUnlockedKeyNotice(null);
       return;
+    }
+
+    if (initialInspectedBackup) {
+      setInspectedBackup(initialInspectedBackup);
+      setConflictStrategy('skip');
+      setProgressRestoreMode('merge_furthest');
+      setRestoreKeyPassword('');
+      setUnlockedKeyNotice(null);
     }
 
     if (fsSupported) {
@@ -128,11 +157,22 @@ export function LibraryBackupModal({
           setSavedFolder(null);
         });
     }
-  }, [fsSupported, open]);
+  }, [fsSupported, initialInspectedBackup, open]);
+
+  // Escape key closes the modal when not busy
+  useEffect(() => {
+    if (!open) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isBusy) {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [open, isBusy, onClose]);
 
   if (!open) return null;
-
-  const isBusy = exporting || exportingQuick || scanningFile || restoring;
 
   const validateEncryptionOptions = (): boolean => {
     if (!includeEncryptedKeys) return true;
@@ -188,26 +228,42 @@ export function LibraryBackupModal({
     }
   };
 
-  const handleQuickProgressExport = async () => {
+  const handleProgressOnlyExport = async () => {
     if (isBusy) return;
-    setExportingQuick(true);
+    if (!validateEncryptionOptions()) return;
+
+    setExporting(true);
+    setExportProgress({
+      done: 50,
+      total: 100,
+      chaptersDone: 0,
+      chaptersTotal: 0,
+      booksDone: existingBooks.length,
+      booksTotal: existingBooks.length,
+      label: 'İlerleme ve ayarlar yedeği hazırlanıyor...'
+    });
     try {
-      const result = await exportQuickProgressBackupBlob();
+      const result = await exportProgressOnlyBackupBlob({
+        includeEncryptedKeys,
+        encryptionPassword
+      });
       triggerJsonDownload(result.blob, result.filename);
       onShowToast(
-        `Hızlı ilerleme yedeği indirildi (${result.bookCount} kitap · ${formatCompactSize(result.blob.size)}).`
+        `İlerleme ve ayarlar yedeği indirildi (${result.bookCount} kitap · ${formatCompactSize(result.blob.size)}).`
       );
     } catch (err) {
       onShowToast(
-        err instanceof Error ? err.message : 'Hızlı ilerleme yedeği oluşturulamadı.',
+        err instanceof Error ? err.message : 'İlerleme yedeği oluşturulamadı.',
         true
       );
     } finally {
-      setExportingQuick(false);
+      setExporting(false);
+      setExportProgress(null);
     }
   };
 
-  const handleSmartFolderBackup = async () => {
+  const handleSmartFolderZipBackup = async () => {
+    if (isBusy) return;
     if (existingBooks.length === 0) {
       onShowToast('Yedeklenecek kitap bulunamadı.', true);
       return;
@@ -230,15 +286,15 @@ export function LibraryBackupModal({
     setExporting(true);
     setExportProgress({
       done: 0,
-      total: 1,
+      total: Math.max(1, existingBooks.length),
       chaptersDone: 0,
       chaptersTotal: 0,
       booksDone: 0,
       booksTotal: existingBooks.length,
-      label: 'Akışlı yedek hazırlanıyor...'
+      label: 'Kütüphane ZIP yedeği hazırlanıyor...'
     });
     try {
-      const result = await exportLibraryBackupBlob(
+      const result = await exportLibraryBackupZipBlob(
         (_done, _total, detail) => {
           if (detail) setExportProgress(detail);
         },
@@ -257,7 +313,7 @@ export function LibraryBackupModal({
       } else {
         triggerJsonDownload(result.blob, result.filename);
         onShowToast(
-          `${result.bookCount} kitap (${result.chapterCount.toLocaleString('tr-TR')} bölüm · ${formatCompactSize(result.blob.size)}) tam yedek olarak indirildi.`
+          `${result.bookCount} kitap (${result.chapterCount.toLocaleString('tr-TR')} bölüm · ${formatCompactSize(result.blob.size)}) .oblivion.zip yedeği olarak indirildi.`
         );
       }
     } catch (err) {
@@ -271,7 +327,8 @@ export function LibraryBackupModal({
     }
   };
 
-  const handleClassicDownloadExport = async () => {
+  const handleDownloadZipExport = async () => {
+    if (isBusy) return;
     if (existingBooks.length === 0) {
       onShowToast('Yedeklenecek kitap bulunamadı.', true);
       return;
@@ -281,15 +338,15 @@ export function LibraryBackupModal({
     setExporting(true);
     setExportProgress({
       done: 0,
-      total: 1,
+      total: Math.max(1, existingBooks.length),
       chaptersDone: 0,
       chaptersTotal: 0,
       booksDone: 0,
       booksTotal: existingBooks.length,
-      label: 'Akışlı yedek hazırlanıyor...'
+      label: 'Kütüphane ZIP yedeği hazırlanıyor...'
     });
     try {
-      const result = await exportLibraryBackupBlob(
+      const result = await exportLibraryBackupZipBlob(
         (_done, _total, detail) => {
           if (detail) setExportProgress(detail);
         },
@@ -300,11 +357,11 @@ export function LibraryBackupModal({
       );
       triggerJsonDownload(result.blob, result.filename);
       onShowToast(
-        `${result.bookCount} kitap (${result.chapterCount.toLocaleString('tr-TR')} bölüm · ${formatCompactSize(result.blob.size)}) ${result.compressed ? 'sıkıştırılmış ' : ''}tam yedek olarak indirildi.`
+        `${result.bookCount} kitap (${result.chapterCount.toLocaleString('tr-TR')} bölüm · ${formatCompactSize(result.blob.size)}) .oblivion.zip yedeği olarak indirildi.`
       );
     } catch (err) {
       onShowToast(
-        err instanceof Error ? err.message : 'Yedek dosyası oluşturulamadı.',
+        err instanceof Error ? err.message : 'ZIP yedek dosyası oluşturulamadı.',
         true
       );
     } finally {
@@ -314,15 +371,16 @@ export function LibraryBackupModal({
   };
 
   const handleFileSelected = async (file: File) => {
-    setScanningFile(true);
-    setScanLabel('Yedek dosyası taranıyor...');
+    setParsingFile(true);
+    setParseLabel('Yedek dosyası inceleniyor...');
     setInspectedBackup(null);
     try {
       const inspected = await inspectBackupFile(file, existingBooks, (label) => {
-        setScanLabel(label);
+        setParseLabel(label);
       });
       setInspectedBackup(inspected);
       setConflictStrategy('skip');
+      setProgressRestoreMode('merge_furthest');
       setRestoreKeyPassword('');
       setUnlockedKeyNotice(null);
     } catch (err) {
@@ -331,8 +389,8 @@ export function LibraryBackupModal({
         true
       );
     } finally {
-      setScanningFile(false);
-      setScanLabel('');
+      setParsingFile(false);
+      setParseLabel('');
     }
   };
 
@@ -393,14 +451,17 @@ export function LibraryBackupModal({
       label:
         inspectedBackup.kind === 'quick-progress'
           ? 'İlerleme ve ayarlar geri yükleniyor...'
-          : 'Yedek akışlı olarak geri yükleniyor...'
+          : inspectedBackup.kind === 'oblivion-zip'
+          ? 'ZIP yedeği kitap kitap geri yükleniyor...'
+          : 'Yedek geri yükleniyor...'
     });
     try {
       const summary = await applyBackupRestoreFromFile(
         inspectedBackup,
         existingBooks,
         conflictStrategy,
-        (prog) => setRestoreProgress(prog)
+        (prog) => setRestoreProgress(prog),
+        progressRestoreMode
       );
       await onRestoreCompleted();
 
@@ -410,7 +471,7 @@ export function LibraryBackupModal({
           parts.push(`${summary.updatedCount} kitabın okuma ilerlemesi güncellendi`);
         }
         if (summary.skippedCount > 0) {
-          parts.push(`${summary.skippedCount} kitap kütüphanede bulunmadığı için atlandı`);
+          parts.push(`${summary.skippedCount} kitap bu cihazda bulunamadığı için atlandı`);
         }
       } else {
         if (summary.addedCount > 0) parts.push(`${summary.addedCount} yeni kitap eklendi`);
@@ -425,6 +486,9 @@ export function LibraryBackupModal({
       }
       if (summary.restoredGlossaryBooks > 0) {
         parts.push(`${summary.restoredGlossaryBooks} terim sözlüğü geri yüklendi`);
+      }
+      if (summary.restoredSettings) {
+        parts.push('uygulama ayarları uygulandı');
       }
 
       onShowToast(parts.join(', ') || 'Geri yükleme tamamlandı.');
@@ -452,6 +516,12 @@ export function LibraryBackupModal({
       ? Math.min(100, Math.round((restoreProgress.done / restoreProgress.total) * 100))
       : 0;
 
+  const formattedBackupDate = formatBackupDateSafe(inspectedBackup?.exportedAt);
+  const matchedQuickCount = inspectedBackup?.matchedQuickBookCount ?? 0;
+  const unmatchedQuickCount =
+    inspectedBackup?.unmatchedQuickBookCount ??
+    Math.max(0, (inspectedBackup?.totalBooks ?? 0) - matchedQuickCount);
+
   return (
     <div
       className="fixed inset-0 z-50 bg-black/75 cream:bg-[#241E1A]/45 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4"
@@ -465,6 +535,7 @@ export function LibraryBackupModal({
       }}
     >
       <div className="w-full max-w-lg bg-[#12101E]/96 cream:bg-[#FBF7F0] neon-green:bg-[#0B120F] backdrop-blur-xl border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/25 rounded-2xl overflow-hidden shadow-[0_16px_48px_rgba(0,0,0,0.7)] cream:shadow-[0_18px_48px_rgba(36,30,26,0.18)] neon-green:shadow-[0_18px_52px_rgba(0,0,0,0.82)] flex flex-col max-h-[90dvh]">
+        {/* Header */}
         <div className="px-4 py-3.5 border-b border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <DatabaseBackup
@@ -472,7 +543,7 @@ export function LibraryBackupModal({
               aria-hidden="true"
             />
             <h2 className="font-brand-gothic text-sm sm:text-base font-bold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] truncate">
-              Yedekle / Geri Yükle (Akışlı Gzip)
+              Yedekle / Geri Yükle
             </h2>
           </div>
 
@@ -488,116 +559,134 @@ export function LibraryBackupModal({
         </div>
 
         <div className="p-4 space-y-4 overflow-y-auto flex-1">
-          {/* Quick Progress Backup Card (< 1 MB) */}
-          <div className="p-3.5 rounded-xl bg-[#0D0B16]/90 cream:bg-[#F3EDE2] neon-green:bg-[#0E1713] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/22 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="space-y-0.5 min-w-0">
-              <div className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]">
-                <Zap
-                  className="w-3.5 h-3.5 text-amber-400 cream:text-amber-600 neon-green:text-[#00E676] shrink-0"
-                  aria-hidden="true"
-                />
-                <span>Hızlı İlerleme Yedeği (&lt; 1 MB)</span>
-              </div>
-              <p className="text-[11px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] leading-snug">
-                Bölüm metinlerini dahil etmeden yalnızca kaldığınız yerleri, yer imlerini,
-                istatistikleri, sözlükleri ve ayarları saniyede yedekler.
-              </p>
-            </div>
-            <button
-              type="button"
-              disabled={isBusy}
-              onClick={() => void handleQuickProgressExport()}
-              className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] cream:bg-[#FFFFFF] cream:hover:bg-[#EFE7D9] neon-green:bg-[#13201A] neon-green:hover:bg-[#1A2B23] border border-[#8B5CF6]/45 cream:border-[#7C3AED]/40 neon-green:border-[#00E676]/35 disabled:opacity-45 text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors shrink-0"
-            >
-              {exportingQuick ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#C4B5FD] cream:text-[#7C3AED] neon-green:text-[#00E676]" />
-              ) : (
-                <Zap className="w-3.5 h-3.5 text-amber-400 cream:text-amber-600 neon-green:text-[#00E676]" />
-              )}
-              <span>Hızlı Yedek Al</span>
-            </button>
-          </div>
-
-          {/* Full Streaming Gzip Export Backup */}
-          <div className="p-4 rounded-xl bg-[#0D0B16]/90 cream:bg-[#F3EDE2] neon-green:bg-[#0E1713] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/22 space-y-3">
-            <div className="space-y-1">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="text-sm font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]">
-                  Tam Kütüphane Yedeği Al ({backupExtLabel})
-                </h3>
-                <span className="text-[10.5px] font-semibold px-2 py-0.5 rounded bg-[#8B5CF6]/15 cream:bg-[#7C3AED]/12 neon-green:bg-[#00E676]/15 border border-[#8B5CF6]/35 cream:border-[#7C3AED]/30 neon-green:border-[#00E676]/30 text-[#C4B5FD] cream:text-[#6D28D9] neon-green:text-[#00E676] shrink-0">
-                  {gzipSupported ? 'Gzip Sıkıştırmalı' : 'Akışlı NDJSON'}
-                </span>
-              </div>
-              <p className="text-xs text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] leading-relaxed">
-                10.000+ bölümlük büyük kütüphanelerde belleği şişirmeden tüm kitapları, bölümleri,
-                kapakları, ilerlemeleri, istatistikleri, telaffuz kurallarını ve sözlükleri akışlı
-                olarak sıkıştırıp kaydeder.
-              </p>
+          {/* EXPORT SECTION — 2-Option Mode Selector */}
+          <div className="p-4 rounded-xl bg-[#0D0B16]/90 cream:bg-[#F3EDE2] neon-green:bg-[#0E1713] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/22 space-y-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]">
+                Yedek Oluştur
+              </h3>
+              <span className="text-[10.5px] font-semibold px-2 py-0.5 rounded bg-[#8B5CF6]/15 cream:bg-[#7C3AED]/12 neon-green:bg-[#00E676]/15 border border-[#8B5CF6]/35 cream:border-[#7C3AED]/30 neon-green:border-[#00E676]/30 text-[#C4B5FD] cream:text-[#6D28D9] neon-green:text-[#00E676] shrink-0">
+                {exportMode === 'full_zip' ? '.oblivion.zip' : '.json (<200 KB)'}
+              </span>
             </div>
 
-            {/* Smart Folder Status Card (when supported) */}
-            {canUseFolderOverwrite ? (
-              <div className="p-3 rounded-xl bg-[#12101E] cream:bg-[#FDFBF7] neon-green:bg-[#0A110E] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <FolderCheck
-                      className="w-4 h-4 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0"
-                      aria-hidden="true"
-                    />
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] truncate">
-                        {savedFolder
-                          ? `Hedef Klasör: ${savedFolder.folderName}`
-                          : 'Akıllı Klasör Yedekleme (Tek Dosya Üzerine Yaz)'}
-                      </div>
-                      <div className="text-[11px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] truncate">
-                        {savedFolder
-                          ? `Her yedekte "${SMART_BACKUP_FILENAME}" doğrulanarak güncellenir`
-                          : `İlk seçimden sonra "${SMART_BACKUP_FILENAME}" dosyası üzerine yazar`}
-                      </div>
-                    </div>
-                  </div>
-
-                  {savedFolder && (
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => void handleSelectBackupFolder()}
-                        title="Klasörü Değiştir"
-                        aria-label="Klasörü Değiştir"
-                        className="w-8 h-8 rounded-lg bg-[#1A172B] hover:bg-[#231F3A] cream:bg-[#FFFFFF] cream:hover:bg-[#EFE7D9] neon-green:bg-[#13201A] neon-green:hover:bg-[#1A2B23] border border-[#2A2442] cream:border-[#D8CCB8] neon-green:border-[#00E676]/25 text-[#CBD5E1] cream:text-[#241E1A] neon-green:text-[#E8F3EC] flex items-center justify-center transition-colors"
-                      >
-                        <FolderCog className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => void handleClearSavedFolder()}
-                        title="Klasör Bağlantısını Kaldır"
-                        aria-label="Klasör Bağlantısını Kaldır"
-                        className="w-8 h-8 rounded-lg bg-[#1A172B] hover:bg-red-500/20 cream:bg-[#FFFFFF] cream:hover:bg-red-500/12 neon-green:bg-[#13201A] neon-green:hover:bg-red-500/20 border border-[#2A2442] cream:border-[#D8CCB8] neon-green:border-[#00E676]/25 text-[#94A3B8] hover:text-red-300 cream:text-[#6B6056] cream:hover:text-red-600 neon-green:text-[#8AA696] neon-green:hover:text-red-300 flex items-center justify-center transition-colors"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  )}
+            {/* Mode Cards */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5" role="radiogroup" aria-label="Yedekleme türü">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={exportMode === 'full_zip'}
+                disabled={isBusy}
+                onClick={() => setExportMode('full_zip')}
+                className={`text-left p-3 rounded-xl border transition-all disabled:opacity-50 ${
+                  exportMode === 'full_zip'
+                    ? 'bg-[#8B5CF6]/15 cream:bg-[#7C3AED]/10 neon-green:bg-[#00E676]/14 border-[#8B5CF6] cream:border-[#7C3AED] neon-green:border-[#00E676] shadow-[0_0_16px_rgba(139,92,246,0.2)] cream:shadow-none neon-green:shadow-[0_0_14px_rgba(0,230,118,0.18)]'
+                    : 'bg-[#12101E] hover:bg-[#181528] cream:bg-[#FDFBF7] cream:hover:bg-[#EFE7D9]/70 neon-green:bg-[#0A110E] neon-green:hover:bg-[#111E18] border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/20'
+                }`}
+              >
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]">
+                  <Archive
+                    className="w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span>Tam Kütüphane (.oblivion.zip)</span>
                 </div>
-              </div>
-            ) : (
-              <div className="px-3 py-2 rounded-xl bg-[#12101E] cream:bg-[#FDFBF7] neon-green:bg-[#0A110E] border border-[#2A2442]/80 cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 text-[11px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696]">
-                Bu cihaz/tarayıcı doğrudan klasör üzerine yazmayı desteklemiyor; yedekler klasik
-                indirme yöntemiyle kaydedilir.
-              </div>
-            )}
+                <p className="mt-1 text-[11px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] leading-snug">
+                  Tüm kitaplar, bölümler, görseller, orijinaller, ilerleme ve ayarlar (sıkıştırılmış,
+                  düşük RAM)
+                </p>
+              </button>
 
-            {/* Encrypted API Keys Toggle (Default OFF) */}
+              <button
+                type="button"
+                role="radio"
+                aria-checked={exportMode === 'progress_only'}
+                disabled={isBusy}
+                onClick={() => setExportMode('progress_only')}
+                className={`text-left p-3 rounded-xl border transition-all disabled:opacity-50 ${
+                  exportMode === 'progress_only'
+                    ? 'bg-[#8B5CF6]/15 cream:bg-[#7C3AED]/10 neon-green:bg-[#00E676]/14 border-[#8B5CF6] cream:border-[#7C3AED] neon-green:border-[#00E676] shadow-[0_0_16px_rgba(139,92,246,0.2)] cream:shadow-none neon-green:shadow-[0_0_14px_rgba(0,230,118,0.18)]'
+                    : 'bg-[#12101E] hover:bg-[#181528] cream:bg-[#FDFBF7] cream:hover:bg-[#EFE7D9]/70 neon-green:bg-[#0A110E] neon-green:hover:bg-[#111E18] border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/20'
+                }`}
+              >
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]">
+                  <Zap
+                    className="w-3.5 h-3.5 text-amber-400 cream:text-amber-600 neon-green:text-[#00E676] shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span>Sadece İlerleme &amp; Ayarlar (.json)</span>
+                </div>
+                <p className="mt-1 text-[11px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] leading-snug">
+                  Çok hafif (&lt;200 KB) · Okuma yerleri, yer imleri, notlar, puanlar, istatistikler
+                  ve ayarlar
+                </p>
+              </button>
+            </div>
+
+            {/* Smart Folder Status Card (only shown in Full Library .oblivion.zip mode) */}
+            {exportMode === 'full_zip' &&
+              (canUseFolderOverwrite ? (
+                <div className="p-3 rounded-xl bg-[#12101E] cream:bg-[#FDFBF7] neon-green:bg-[#0A110E] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <FolderCheck
+                        className="w-4 h-4 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0"
+                        aria-hidden="true"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] truncate">
+                          {savedFolder
+                            ? `Hedef Klasör: ${savedFolder.folderName}`
+                            : 'Akıllı Klasör Yedekleme (Tek Dosya Üzerine Yaz)'}
+                        </div>
+                        <div className="text-[11px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] truncate">
+                          {savedFolder
+                            ? `Her yedekte "${SMART_BACKUP_FILENAME}" doğrulanarak güncellenir`
+                            : `İlk seçimden sonra "${SMART_BACKUP_FILENAME}" dosyası üzerine yazar`}
+                        </div>
+                      </div>
+                    </div>
+
+                    {savedFolder && (
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleSelectBackupFolder()}
+                          title="Klasörü Değiştir"
+                          aria-label="Klasörü Değiştir"
+                          className="w-8 h-8 rounded-lg bg-[#1A172B] hover:bg-[#231F3A] cream:bg-[#FFFFFF] cream:hover:bg-[#EFE7D9] neon-green:bg-[#13201A] neon-green:hover:bg-[#1A2B23] border border-[#2A2442] cream:border-[#D8CCB8] neon-green:border-[#00E676]/25 text-[#CBD5E1] cream:text-[#241E1A] neon-green:text-[#E8F3EC] flex items-center justify-center transition-colors"
+                        >
+                          <FolderCog className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleClearSavedFolder()}
+                          title="Klasör Bağlantısını Kaldır"
+                          aria-label="Klasör Bağlantısını Kaldır"
+                          className="w-8 h-8 rounded-lg bg-[#1A172B] hover:bg-red-500/20 cream:bg-[#FFFFFF] cream:hover:bg-red-500/12 neon-green:bg-[#13201A] neon-green:hover:bg-red-500/20 border border-[#2A2442] cream:border-[#D8CCB8] neon-green:border-[#00E676]/25 text-[#94A3B8] hover:text-red-300 cream:text-[#6B6056] cream:hover:text-red-600 neon-green:text-[#8AA696] neon-green:hover:text-red-300 flex items-center justify-center transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="px-3 py-2 rounded-xl bg-[#12101E] cream:bg-[#FDFBF7] neon-green:bg-[#0A110E] border border-[#2A2442]/80 cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 text-[11px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696]">
+                  Bu cihaz/tarayıcı doğrudan klasör üzerine yazmayı desteklemiyor; yedekler klasik
+                  indirme yöntemiyle kaydedilir.
+                </div>
+              ))}
+
+            {/* Encrypted API Keys Toggle (Default OFF — works for both modes) */}
             <div className="p-3 rounded-xl bg-[#12101E] cream:bg-[#FDFBF7] neon-green:bg-[#0A110E] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 space-y-2.5">
               <label className="flex items-start gap-2.5 cursor-pointer select-none">
                 <input
                   type="checkbox"
                   checked={includeEncryptedKeys}
+                  disabled={isBusy}
                   onChange={(e) => {
                     setIncludeEncryptedKeys(e.target.checked);
                     if (!e.target.checked) {
@@ -659,6 +748,7 @@ export function LibraryBackupModal({
               )}
             </div>
 
+            {/* Export Progress Bar */}
             {exporting && exportProgress && (
               <div className="p-2.5 rounded-xl bg-[#12101E] cream:bg-[#FDFBF7] neon-green:bg-[#0A110E] border border-[#8B5CF6]/35 cream:border-[#7C3AED]/30 neon-green:border-[#00E676]/30 space-y-1.5">
                 <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] tabular-nums">
@@ -670,18 +760,38 @@ export function LibraryBackupModal({
                 <div className="w-full h-1.5 rounded-full bg-[#09080E] cream:bg-[#E7DEC8] neon-green:bg-[#070C0A] overflow-hidden">
                   <div
                     className="h-full rounded-full bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] neon-green:from-[#00E676] neon-green:to-[#2DD4BF] transition-all duration-150"
-                    style={{ width: `${Math.max(2, exportPct)}%` }}
+                    style={{ width: `${Math.max(4, exportPct)}%` }}
                   />
                 </div>
               </div>
             )}
 
-            {canUseFolderOverwrite ? (
+            {/* Export Action Buttons */}
+            {exportMode === 'progress_only' ? (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => void handleProgressOnlyExport()}
+                className="min-h-[44px] w-full px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] cream:from-[#7C3AED] cream:to-[#8B5CF6] cream:hover:from-[#6D28D9] cream:hover:to-[#7C3AED] neon-green:from-[#00E676] neon-green:to-[#2DD4BF] neon-green:hover:from-[#2DD4BF] neon-green:hover:to-[#00E676] disabled:opacity-45 text-white neon-green:text-[#04130B] text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-[0_0_18px_rgba(139,92,246,0.35)] cream:shadow-[0_4px_14px_rgba(124,58,237,0.25)] neon-green:shadow-[0_0_18px_rgba(0,230,118,0.32)] transition-all"
+              >
+                {exporting ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                    <span>Hazırlanıyor...</span>
+                  </>
+                ) : (
+                  <>
+                    <Zap className="w-4 h-4 shrink-0" />
+                    <span>İlerleme &amp; Ayarları İndir ({existingBooks.length} kitap · .json)</span>
+                  </>
+                )}
+              </button>
+            ) : canUseFolderOverwrite ? (
               <div className="flex flex-col sm:flex-row gap-2">
                 <button
                   type="button"
                   disabled={isBusy || existingBooks.length === 0}
-                  onClick={() => void handleSmartFolderBackup()}
+                  onClick={() => void handleSmartFolderZipBackup()}
                   className="min-h-[44px] flex-1 px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] cream:from-[#7C3AED] cream:to-[#8B5CF6] cream:hover:from-[#6D28D9] cream:hover:to-[#7C3AED] neon-green:from-[#00E676] neon-green:to-[#2DD4BF] neon-green:hover:from-[#2DD4BF] neon-green:hover:to-[#00E676] disabled:opacity-45 text-white neon-green:text-[#04130B] text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-[0_0_18px_rgba(139,92,246,0.35)] cream:shadow-[0_4px_14px_rgba(124,58,237,0.25)] neon-green:shadow-[0_0_18px_rgba(0,230,118,0.32)] transition-all"
                 >
                   {exporting ? (
@@ -706,18 +816,18 @@ export function LibraryBackupModal({
                 <button
                   type="button"
                   disabled={isBusy || existingBooks.length === 0}
-                  onClick={() => void handleClassicDownloadExport()}
+                  onClick={() => void handleDownloadZipExport()}
                   className="min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] cream:bg-[#FFFFFF] cream:hover:bg-[#EFE7D9] neon-green:bg-[#13201A] neon-green:hover:bg-[#1A2B23] border border-[#2A2442] cream:border-[#D8CCB8] neon-green:border-[#00E676]/25 disabled:opacity-45 text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors shrink-0"
                 >
                   <Download className="w-4 h-4 text-[#C4B5FD] cream:text-[#7C3AED] neon-green:text-[#00E676]" />
-                  <span>İndir ({backupExtLabel})</span>
+                  <span>İndir (.oblivion.zip)</span>
                 </button>
               </div>
             ) : (
               <button
                 type="button"
                 disabled={isBusy || existingBooks.length === 0}
-                onClick={() => void handleClassicDownloadExport()}
+                onClick={() => void handleDownloadZipExport()}
                 className="min-h-[44px] w-full px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] cream:from-[#7C3AED] cream:to-[#8B5CF6] cream:hover:from-[#6D28D9] cream:hover:to-[#7C3AED] neon-green:from-[#00E676] neon-green:to-[#2DD4BF] neon-green:hover:from-[#2DD4BF] neon-green:hover:to-[#00E676] disabled:opacity-45 text-white neon-green:text-[#04130B] text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-[0_0_18px_rgba(139,92,246,0.35)] cream:shadow-[0_4px_14px_rgba(124,58,237,0.25)] neon-green:shadow-[0_0_18px_rgba(0,230,118,0.32)] transition-all"
               >
                 {exporting ? (
@@ -731,7 +841,7 @@ export function LibraryBackupModal({
                   <>
                     <Download className="w-4 h-4 shrink-0" />
                     <span>
-                      Tam Yedeği İndir ({existingBooks.length} kitap · {backupExtLabel})
+                      Tam Yedeği İndir ({existingBooks.length} kitap · .oblivion.zip)
                     </span>
                   </>
                 )}
@@ -739,7 +849,7 @@ export function LibraryBackupModal({
             )}
           </div>
 
-          {/* Restore Backup */}
+          {/* RESTORE SECTION */}
           <div className="p-4 rounded-xl bg-[#0D0B16]/90 cream:bg-[#F3EDE2] neon-green:bg-[#0E1713] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/22 space-y-3">
             <div className="space-y-1">
               <h3 className="text-sm font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]">
@@ -748,24 +858,24 @@ export function LibraryBackupModal({
               <p className="text-xs text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] leading-relaxed">
                 Yeni{' '}
                 <span className="font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]">
-                  .oblivion.gz / .ndjson
+                  .oblivion.zip
                 </span>{' '}
-                yedeklerini,{' '}
+                arşivlerini,{' '}
                 <span className="font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]">
-                  Hızlı İlerleme
+                  İlerleme &amp; Ayarlar (.json)
                 </span>{' '}
                 yedeklerini ve eski{' '}
                 <span className="font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]">
-                  .json
+                  .json / .gz
                 </span>{' '}
                 yedeklerini otomatik tanır ve geri yükler.
               </p>
             </div>
 
-            {scanningFile ? (
+            {parsingFile ? (
               <div className="p-3.5 rounded-xl bg-[#12101E] cream:bg-[#FDFBF7] neon-green:bg-[#0A110E] border border-[#8B5CF6]/35 cream:border-[#7C3AED]/30 neon-green:border-[#00E676]/30 flex items-center gap-2.5 text-xs text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]">
                 <Loader2 className="w-4 h-4 animate-spin text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0" />
-                <span className="truncate">{scanLabel || 'Yedek dosyası taranıyor...'}</span>
+                <span className="truncate">{parseLabel || 'Yedek dosyası inceleniyor...'}</span>
               </div>
             ) : !inspectedBackup ? (
               <>
@@ -776,12 +886,12 @@ export function LibraryBackupModal({
                   className="min-h-[44px] w-full px-4 py-2.5 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] cream:bg-[#FFFFFF] cream:hover:bg-[#EFE7D9] neon-green:bg-[#13201A] neon-green:hover:bg-[#1A2B23] border border-[#2A2442] cream:border-[#D8CCB8] neon-green:border-[#00E676]/25 disabled:opacity-45 text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
                 >
                   <Upload className="w-4 h-4 text-emerald-400 cream:text-[#7C3AED] neon-green:text-[#00E676]" />
-                  <span>Yedek Dosyası Seç (.oblivion.gz / .ndjson / .json)</span>
+                  <span>Yedek Dosyası Seç (.oblivion.zip / .json)</span>
                 </button>
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept=".gz,.ndjson,.jsonl,.json,application/gzip,application/x-gzip,application/json"
+                  accept=".zip,.json,.gz,.ndjson,.jsonl,application/zip,application/json,application/gzip,application/x-gzip"
                   hidden
                   onChange={(e) => {
                     const file = e.target.files?.[0];
@@ -792,38 +902,44 @@ export function LibraryBackupModal({
               </>
             ) : (
               <div className="space-y-3 pt-1">
-                <div className="p-3 rounded-xl bg-[#12101E] cream:bg-[#FDFBF7] neon-green:bg-[#0A110E] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 space-y-1.5 text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 font-semibold text-emerald-300 cream:text-emerald-700 neon-green:text-[#00E676]">
-                      <CheckCircle2 className="w-4 h-4 shrink-0" />
-                      <span>
-                        {inspectedBackup.kind === 'quick-progress'
-                          ? 'Hızlı İlerleme Yedeği Hazır'
-                          : inspectedBackup.kind === 'ndjson-stream'
-                          ? inspectedBackup.isGzip
-                            ? 'Akışlı Gzip Yedek Hazır (.oblivion.gz)'
-                            : 'Akışlı NDJSON Yedek Hazır'
-                          : 'Klasik JSON Yedek Hazır'}
-                      </span>
-                    </div>
+                {/* Adaptive Preview Card */}
+                <div className="p-3 rounded-xl bg-[#12101E] cream:bg-[#FDFBF7] neon-green:bg-[#0A110E] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    {inspectedBackup.kind === 'quick-progress' ? (
+                      <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-amber-500/15 cream:bg-amber-600/12 neon-green:bg-[#00E676]/15 border border-amber-400/35 cream:border-amber-600/30 neon-green:border-[#00E676]/35 font-semibold text-amber-300 cream:text-amber-800 neon-green:text-[#00E676]">
+                        <Zap className="w-3.5 h-3.5 shrink-0" />
+                        <span>Hafif İlerleme &amp; Ayarlar Yedeği</span>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-2 font-semibold text-emerald-300 cream:text-emerald-700 neon-green:text-[#00E676]">
+                        <CheckCircle2 className="w-4 h-4 shrink-0" />
+                        <span>
+                          {inspectedBackup.kind === 'oblivion-zip'
+                            ? inspectedBackup.isSingleBookZip
+                              ? 'Tek Kitap Yedeği (.oblivion-book.zip)'
+                              : 'Tam Kütüphane ZIP Yedeği (.oblivion.zip)'
+                            : inspectedBackup.kind === 'ndjson-stream'
+                            ? inspectedBackup.isGzip
+                              ? 'Akışlı Gzip Yedek (.oblivion.gz)'
+                              : 'Akışlı NDJSON Yedek'
+                            : 'Klasik JSON Kütüphane Yedeği'}
+                        </span>
+                      </div>
+                    )}
                     <span className="text-[11px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] tabular-nums shrink-0">
                       {formatCompactSize(inspectedBackup.fileSizeBytes)}
+                      {formattedBackupDate ? ` · ${formattedBackupDate}` : ''}
                     </span>
                   </div>
 
                   {inspectedBackup.kind === 'quick-progress' ? (
                     <>
-                      <div className="text-[#CBD5E1] cream:text-[#241E1A] neon-green:text-[#E8F3EC] tabular-nums">
-                        {inspectedBackup.totalBooks} kitap kaydı ·{' '}
-                        {inspectedBackup.matchedQuickBookCount ?? 0} mevcut kitapla eşleşiyor
-                        {inspectedBackup.exportedAt
-                          ? ` · Tarih: ${new Date(inspectedBackup.exportedAt).toLocaleDateString('tr-TR')}`
-                          : ''}
+                      <div className="text-[#CBD5E1] cream:text-[#241E1A] neon-green:text-[#E8F3EC] tabular-nums font-medium">
+                        {matchedQuickCount} kitap kütüphanenizle eşleşti · {unmatchedQuickCount}{' '}
+                        kitap bu cihazda bulunamadı (atlanacak)
                       </div>
                       <div className="text-[11px] text-emerald-300/90 cream:text-emerald-700 neon-green:text-[#2DD4BF]">
-                        Bölüm metinleriniz kesinlikle silinmez veya değiştirilmez; yalnızca eşleşen
-                        kitapların kaldığı yer, okundu listesi, yer imleri, ayarlar ve istatistikler
-                        güncellenir.
+                        Hiçbir kitabınız silinmez ve bölüm metinlerine kesinlikle dokunulmaz.
                       </div>
                     </>
                   ) : inspectedBackup.largeLegacyJsonWarning ? (
@@ -837,18 +953,20 @@ export function LibraryBackupModal({
                           Bu eski tek parça .json yedeği 60 MB&apos;tan büyük olduğu için mobil
                           cihazlarda geçici olarak yüksek RAM kullanabilir. Geri yükleme bölümleri
                           küçük parçalar halinde yazacaktır; işlem sonrası yeni{' '}
-                          <strong>.oblivion.gz</strong> biçiminde yedek almanız önerilir.
+                          <strong>.oblivion.zip</strong> biçiminde yedek almanız önerilir.
                         </p>
                       </div>
                     </div>
                   ) : (
                     <>
+                      {inspectedBackup.isSingleBookZip && inspectedBackup.singleBookTitle && (
+                        <div className="font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] truncate">
+                          {inspectedBackup.singleBookTitle}
+                        </div>
+                      )}
                       <div className="text-[#CBD5E1] cream:text-[#241E1A] neon-green:text-[#E8F3EC] tabular-nums">
                         Toplam {inspectedBackup.totalBooks} kitap ·{' '}
                         {inspectedBackup.totalChapters.toLocaleString('tr-TR')} bölüm
-                        {inspectedBackup.exportedAt
-                          ? ` · Tarih: ${new Date(inspectedBackup.exportedAt).toLocaleDateString('tr-TR')}`
-                          : ''}
                       </div>
                       <div className="text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] tabular-nums">
                         {inspectedBackup.newBookCount} yeni kitap ·{' '}
@@ -857,21 +975,26 @@ export function LibraryBackupModal({
                     </>
                   )}
 
-                  {(inspectedBackup.statsDaysCount > 0 || inspectedBackup.glossaryBookCount > 0) && (
+                  {(inspectedBackup.statsDaysCount > 0 ||
+                    inspectedBackup.glossaryBookCount > 0 ||
+                    inspectedBackup.hasUiSettings) && (
                     <div className="text-[#C4B5FD] cream:text-[#6D28D9] neon-green:text-[#2DD4BF] tabular-nums">
-                      {inspectedBackup.statsDaysCount > 0
-                        ? `Okuma istatistikleri: ${inspectedBackup.statsDaysCount} gün`
-                        : ''}
-                      {inspectedBackup.statsDaysCount > 0 && inspectedBackup.glossaryBookCount > 0
-                        ? ' · '
-                        : ''}
-                      {inspectedBackup.glossaryBookCount > 0
-                        ? `Otomatik sözlük: ${inspectedBackup.glossaryBookCount} kitap`
-                        : ''}
+                      {[
+                        inspectedBackup.statsDaysCount > 0
+                          ? `Okuma istatistikleri: ${inspectedBackup.statsDaysCount} gün`
+                          : null,
+                        inspectedBackup.glossaryBookCount > 0
+                          ? `Otomatik sözlük: ${inspectedBackup.glossaryBookCount} kitap`
+                          : null,
+                        inspectedBackup.hasUiSettings ? 'Tema & tipografi ayarları dahil' : null
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
                     </div>
                   )}
                 </div>
 
+                {/* Encrypted Credentials Unlock Section */}
                 {inspectedBackup.encryptedCredentials && (
                   <div className="p-3 rounded-xl bg-[#12101E] cream:bg-[#FDFBF7] neon-green:bg-[#0A110E] border border-[#8B5CF6]/40 cream:border-[#7C3AED]/35 neon-green:border-[#00E676]/35 space-y-2">
                     <div className="flex items-center gap-1.5 text-xs font-semibold text-[#C4B5FD] cream:text-[#6D28D9] neon-green:text-[#00E676]">
@@ -886,7 +1009,7 @@ export function LibraryBackupModal({
                       <>
                         <p className="text-[11px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696]">
                           Anahtarları da geri yüklemek için yedekleme parolasını girin (yalnızca
-                          kitapları yüklemek için boş bırakabilirsiniz).
+                          verileri yüklemek için boş bırakabilirsiniz).
                         </p>
                         <div className="flex items-center gap-2">
                           <div className="relative flex-1">
@@ -927,8 +1050,60 @@ export function LibraryBackupModal({
                   </div>
                 )}
 
+                {/* Progress-Only Restore Mode Selector */}
+                {inspectedBackup.kind === 'quick-progress' && (
+                  <div className="space-y-2">
+                    <div className="text-xs font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]">
+                      Eşleşen kitaplar nasıl güncellensin?
+                    </div>
+
+                    <label className="flex items-start gap-2.5 p-2.5 rounded-xl bg-[#12101E] cream:bg-[#FDFBF7] neon-green:bg-[#0A110E] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="progress-restore-mode"
+                        checked={progressRestoreMode === 'merge_furthest'}
+                        onChange={() => setProgressRestoreMode('merge_furthest')}
+                        className="mt-0.5 accent-[#8B5CF6] cream:accent-[#7C3AED] neon-green:accent-[#00E676]"
+                      />
+                      <div className="text-xs space-y-0.5">
+                        <div className="font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] flex items-center gap-1.5 flex-wrap">
+                          <span>Akıllı Birleştir — Daha ileri konumu koru</span>
+                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/15 cream:bg-emerald-600/12 neon-green:bg-[#00E676]/15 text-emerald-300 cream:text-emerald-700 neon-green:text-[#00E676]">
+                            Önerilen
+                          </span>
+                        </div>
+                        <div className="text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696]">
+                          Hangi cihazda daha ilerideyseniz o konum korunur; okundu listesi, yer
+                          imleri ve terim sözlükleri birleştirilir, boş not ve puanlar doldurulur.
+                        </div>
+                      </div>
+                    </label>
+
+                    <label className="flex items-start gap-2.5 p-2.5 rounded-xl bg-[#12101E] cream:bg-[#FDFBF7] neon-green:bg-[#0A110E] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="progress-restore-mode"
+                        checked={progressRestoreMode === 'overwrite_matched'}
+                        onChange={() => setProgressRestoreMode('overwrite_matched')}
+                        className="mt-0.5 accent-[#8B5CF6] cream:accent-[#7C3AED] neon-green:accent-[#00E676]"
+                      />
+                      <div className="text-xs space-y-0.5">
+                        <div className="font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]">
+                          Yedekteki konum ve notları uygula
+                        </div>
+                        <div className="text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696]">
+                          Eşleşen kitapların okuma konumu, not, puan, raf durumu, yer imleri ve
+                          sözlüğü yedektekiyle değiştirilir.
+                        </div>
+                      </div>
+                    </label>
+                  </div>
+                )}
+
+                {/* Full Backup Conflict Strategy Selector */}
                 {inspectedBackup.kind !== 'quick-progress' &&
-                  (inspectedBackup.conflictBookCount > 0 || inspectedBackup.largeLegacyJsonWarning) && (
+                  (inspectedBackup.conflictBookCount > 0 ||
+                    inspectedBackup.largeLegacyJsonWarning) && (
                     <div className="space-y-2">
                       <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-300 cream:text-amber-700 neon-green:text-amber-300">
                         <AlertCircle className="w-3.5 h-3.5 shrink-0" />
@@ -952,7 +1127,8 @@ export function LibraryBackupModal({
                             Mevcut kitapları koru, sadece yenileri ekle
                           </div>
                           <div className="text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696]">
-                            Şu an kütüphanede olan kitaplara dokunulmaz, sadece eksik kitaplar geri yüklenir.
+                            Şu an kütüphanede olan kitaplara dokunulmaz, sadece eksik kitaplar geri
+                            yüklenir.
                           </div>
                         </div>
                       </label>
@@ -970,13 +1146,15 @@ export function LibraryBackupModal({
                             Aynı kitapları yedektekiyle güncelle
                           </div>
                           <div className="text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696]">
-                            Eşleşen kitapların bölümleri ve notları yedektekiyle güncellenir; mevcut okuma ilerlemeniz korunur.
+                            Eşleşen kitapların bölümleri ve notları yedektekiyle güncellenir; mevcut
+                            okuma ilerlemeniz korunur.
                           </div>
                         </div>
                       </label>
                     </div>
                   )}
 
+                {/* Restore Progress Bar */}
                 {restoring && restoreProgress && (
                   <div className="p-2.5 rounded-xl bg-[#12101E] cream:bg-[#FDFBF7] neon-green:bg-[#0A110E] border border-emerald-500/35 neon-green:border-[#00E676]/35 space-y-1.5">
                     <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] tabular-nums">
@@ -988,12 +1166,13 @@ export function LibraryBackupModal({
                     <div className="w-full h-1.5 rounded-full bg-[#09080E] cream:bg-[#E7DEC8] neon-green:bg-[#070C0A] overflow-hidden">
                       <div
                         className="h-full rounded-full bg-emerald-500 neon-green:bg-[#00E676] transition-all duration-150"
-                        style={{ width: `${Math.max(2, restorePct)}%` }}
+                        style={{ width: `${Math.max(4, restorePct)}%` }}
                       />
                     </div>
                   </div>
                 )}
 
+                {/* Restore Action Buttons */}
                 <div className="flex items-center gap-2 pt-1">
                   <button
                     type="button"

@@ -475,7 +475,7 @@ export function LibraryScreen({
         <input
           ref={fileInputRef}
           type="file"
-          accept=".epub,.txt,.json"
+          accept=".epub,.txt,.json,.zip"
           multiple
           hidden
           onChange={(e) => {
@@ -1166,9 +1166,9 @@ export function LibraryScreen({
       </main>
 
       {isDragging && (
-        <div className="fixed inset-3 z-50 rounded-2xl bg-[#09080E]/92 backdrop-blur-md border-2 border-dashed border-[#8B5CF6] shadow-[0_0_32px_rgba(139,92,246,0.3)] flex items-center justify-center pointer-events-none">
-          <p className="font-brand-gothic text-base font-semibold text-[#E2E8F0]">
-            Kitap eklemek için dosyayı bırakın (.epub / .txt)
+        <div className="fixed inset-3 z-50 rounded-2xl bg-[#09080E]/92 cream:bg-[#FBF7F0]/94 neon-green:bg-[#070C0A]/94 backdrop-blur-md border-2 border-dashed border-[#8B5CF6] cream:border-[#7C3AED] neon-green:border-[#00E676] shadow-[0_0_32px_rgba(139,92,246,0.3)] cream:shadow-[0_12px_32px_rgba(36,30,26,0.16)] neon-green:shadow-[0_0_32px_rgba(0,230,118,0.28)] flex items-center justify-center pointer-events-none px-4 text-center">
+          <p className="font-brand-gothic text-base font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]">
+            Kitap eklemek için dosyayı bırakın (.epub / .txt / .json / .zip)
           </p>
         </div>
       )}
