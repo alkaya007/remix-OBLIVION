@@ -2,6 +2,10 @@ import { useMemo, useRef, useState } from 'react';
 import { BookOpen, Info, Plus, Trash2, Upload } from 'lucide-react';
 import { generateAutoCoverDataUrl } from '../services/coverGenerator';
 import type { Book } from '../types';
+import {
+  useBookCoverPalette,
+  useDynamicAtmosphereEnabled
+} from '../utils/bookPalette';
 import { useAppTheme, type AppTheme } from '../utils/theme';
 import { useBookCoverState } from '../utils/useBookCoverUrl';
 
@@ -247,6 +251,223 @@ function getAmbientGlowStyle(theme: AppTheme): React.CSSProperties | undefined {
   return undefined;
 }
 
+interface SecretSpotlightCardProps {
+  book: Book;
+  appTheme: AppTheme;
+  styles: VaultThemeStyles;
+  dynamicAtmosphereEnabled: boolean;
+  onOpenBookInReader: (bookId: string) => void;
+  onSelectBook: (bookId: string) => void;
+  onDeleteBook: (book: Book) => void;
+}
+
+function SecretSpotlightCard({
+  book,
+  appTheme,
+  styles,
+  dynamicAtmosphereEnabled,
+  onOpenBookInReader,
+  onSelectBook,
+  onDeleteBook
+}: SecretSpotlightCardProps) {
+  const { current, total, pct } = getBookProgressMetrics(book);
+  const { coverUrl, isLoading, handleImageError } = useBookCoverState(book);
+  const fallbackCanvasCover = useMemo(() => {
+    if (coverUrl || isLoading) return null;
+    return generateAutoCoverDataUrl(book.title, book.author || 'Bilinmeyen Yazar');
+  }, [book.author, book.title, coverUrl, isLoading]);
+
+  const coverSrc = coverUrl || fallbackCanvasCover;
+  const coverPalette = useBookCoverPalette(coverSrc, appTheme, {
+    enabled: dynamicAtmosphereEnabled,
+    seedTitle: book.title
+  });
+
+  const spotlightHaloOpacities = useMemo(() => {
+    switch (appTheme) {
+      case 'oled':
+        return { primary: 0.16, secondary: 0.09 };
+      case 'cream':
+        return { primary: 0.12, secondary: 0.08 };
+      case 'neon-green':
+        return { primary: 0.17, secondary: 0.10 };
+      case 'oblivion':
+      default:
+        return { primary: 0.22, secondary: 0.14 };
+    }
+  }, [appTheme]);
+
+  return (
+    <section
+      aria-label="Son Okunan Eser"
+      className={`secret-vault-rise relative overflow-hidden rounded-2xl border p-4 sm:p-6 ${styles.cardBg} ${styles.cardBorder} ${styles.cardShadow}`}
+      style={
+        coverPalette
+          ? {
+              borderColor: `rgba(${coverPalette.primaryRgb}, ${
+                appTheme === 'cream' ? 0.30 : 0.36
+              })`
+            }
+          : undefined
+      }
+    >
+      {/* Contained Dynamic Cover Aura (privacy-safe in-memory palette) */}
+      <div
+        aria-hidden="true"
+        className={`pointer-events-none absolute inset-0 z-0 overflow-hidden transition-opacity duration-500 ease-out motion-reduce:transition-none ${
+          coverPalette ? 'opacity-100' : 'opacity-0'
+        }`}
+        style={
+          coverPalette
+            ? {
+                backgroundImage: `radial-gradient(ellipse 68% 78% at 14% 24%, rgba(${coverPalette.primaryRgb}, ${spotlightHaloOpacities.primary}), transparent 70%), radial-gradient(ellipse 56% 64% at 88% 82%, rgba(${coverPalette.secondaryRgb}, ${spotlightHaloOpacities.secondary}), transparent 72%)`
+              }
+            : undefined
+        }
+      />
+
+      <div className="relative z-10 flex flex-col sm:flex-row items-start sm:items-stretch gap-5 sm:gap-7">
+        {/* Sharp 2:3 Cover */}
+        <button
+          type="button"
+          onClick={() => onOpenBookInReader(book.id)}
+          aria-label={`${book.title} okumaya devam et`}
+          className={`group relative w-[128px] sm:w-[152px] md:w-[168px] aspect-[2/3] rounded-xl overflow-hidden border shrink-0 self-center sm:self-start shadow-[0_14px_30px_rgba(0,0,0,0.42)] transition-transform duration-200 hover:scale-[1.015] active:scale-[0.99] ${styles.coverFrameBorder}`}
+          style={
+            coverPalette
+              ? {
+                  borderColor: `rgba(${coverPalette.primaryRgb}, ${
+                    appTheme === 'cream' ? 0.34 : 0.44
+                  })`,
+                  boxShadow:
+                    appTheme === 'cream'
+                      ? `0 14px 28px -6px rgba(${coverPalette.primaryRgb}, 0.34), 0 4px 10px rgba(36, 30, 26, 0.14)`
+                      : `0 16px 34px -6px rgba(${coverPalette.primaryRgb}, 0.46), 0 6px 16px rgba(0, 0, 0, 0.48)`
+                }
+              : undefined
+          }
+        >
+          {coverSrc ? (
+            <img
+              src={coverSrc}
+              alt={book.title}
+              referrerPolicy="no-referrer"
+              loading="lazy"
+              onError={() => {
+                handleImageError();
+              }}
+              className="w-full h-full object-cover"
+            />
+          ) : (
+            <div className="w-full h-full p-4 flex flex-col justify-between bg-gradient-to-br from-[#1C1630] via-[#12101E] to-[#07050E]">
+              <div className="font-brand-gothic text-sm font-semibold leading-snug text-[#E2E8F0] line-clamp-4">
+                {book.title}
+              </div>
+              <div className="text-xs text-[#94A3B8] truncate">
+                {book.author || 'Bilinmeyen Yazar'}
+              </div>
+            </div>
+          )}
+        </button>
+
+        {/* Spotlight Metadata & Actions */}
+        <div className="flex-1 min-w-0 w-full flex flex-col justify-between gap-4">
+          <div className="space-y-2 min-w-0">
+            <div
+              className={`text-[11px] font-semibold uppercase tracking-[0.14em] ${styles.accentText}`}
+              style={coverPalette ? { color: coverPalette.softTextHex } : undefined}
+            >
+              SON OKUNAN
+            </div>
+
+            <h2
+              className={`font-brand-gothic text-lg sm:text-2xl font-bold leading-snug line-clamp-2 [text-wrap:balance] ${styles.titleColor}`}
+            >
+              {book.title}
+            </h2>
+
+            {book.author && (
+              <p className={`text-xs sm:text-sm truncate ${styles.mutedColor}`}>
+                {book.author}
+              </p>
+            )}
+          </div>
+
+          <div className="space-y-4">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-3 text-xs font-medium tabular-nums">
+                <span className={styles.mutedColor}>
+                  Bölüm {current} / {total}
+                </span>
+                <span
+                  className={styles.accentText}
+                  style={coverPalette ? { color: coverPalette.softTextHex } : undefined}
+                >
+                  %{pct}
+                </span>
+              </div>
+              <div
+                className={`w-full h-1.5 rounded-full overflow-hidden ${styles.progressTrack}`}
+              >
+                <div
+                  className={`h-full rounded-full transition-all duration-300 ${styles.progressFill}`}
+                  style={{
+                    width: `${Math.max(pct, pct > 0 ? 3 : 0)}%`,
+                    ...(coverPalette
+                      ? {
+                          backgroundImage: `linear-gradient(90deg, ${coverPalette.accentHex}, ${coverPalette.secondaryHex})`
+                        }
+                      : {})
+                  }}
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 pt-0.5">
+              <button
+                type="button"
+                onClick={() => onOpenBookInReader(book.id)}
+                style={
+                  coverPalette
+                    ? {
+                        boxShadow: `0 8px 22px -4px rgba(${coverPalette.primaryRgb}, ${
+                          appTheme === 'cream' ? 0.30 : 0.42
+                        })`
+                      }
+                    : undefined
+                }
+                className={`flex-1 sm:flex-none min-h-[44px] px-5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-all active:scale-[0.98] whitespace-nowrap ${styles.primaryBtn}`}
+              >
+                <BookOpen className="w-4 h-4" aria-hidden="true" />
+                <span>Okumaya Devam Et</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onSelectBook(book.id)}
+                className={`min-h-[44px] px-4 py-2.5 rounded-xl text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${styles.secondaryBtn}`}
+              >
+                <Info className="w-4 h-4" aria-hidden="true" />
+                <span>Detaylar</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onDeleteBook(book)}
+                aria-label={`${book.title} kitabını sil`}
+                title="Kitabı sil"
+                className={`min-h-[44px] min-w-[44px] rounded-xl inline-flex items-center justify-center transition-colors shrink-0 ${styles.deleteBtn}`}
+              >
+                <Trash2 className="w-4 h-4" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 export function SecretVaultLibrary({
   books,
   ttsMiniVisible = false,
@@ -257,6 +478,7 @@ export function SecretVaultLibrary({
   onDeleteBook
 }: SecretVaultLibraryProps) {
   const [appTheme] = useAppTheme();
+  const dynamicAtmosphereEnabled = useDynamicAtmosphereEnabled();
   const styles = getVaultThemeStyles(appTheme);
   const ambientGlow = getAmbientGlowStyle(appTheme);
 
@@ -406,99 +628,15 @@ export function SecretVaultLibrary({
         ) : (
           <div className="space-y-8 sm:space-y-10">
             {/* 1. Featured "Son Okunan" Spotlight Showcase */}
-            {(() => {
-              const { current, total, pct } = getBookProgressMetrics(spotlightBook);
-              return (
-                <section
-                  aria-label="Son Okunan Eser"
-                  className={`secret-vault-rise rounded-2xl border p-4 sm:p-6 ${styles.cardBg} ${styles.cardBorder} ${styles.cardShadow}`}
-                >
-                  <div className="flex flex-col sm:flex-row items-start sm:items-stretch gap-5 sm:gap-7">
-                    {/* Sharp 2:3 Cover */}
-                    <button
-                      type="button"
-                      onClick={() => onOpenBookInReader(spotlightBook.id)}
-                      aria-label={`${spotlightBook.title} okumaya devam et`}
-                      className={`group relative w-[128px] sm:w-[152px] md:w-[168px] aspect-[2/3] rounded-xl overflow-hidden border shrink-0 self-center sm:self-start shadow-[0_14px_30px_rgba(0,0,0,0.42)] transition-transform duration-200 hover:scale-[1.015] active:scale-[0.99] ${styles.coverFrameBorder}`}
-                    >
-                      <SecretBookCover book={spotlightBook} />
-                    </button>
-
-                    {/* Spotlight Metadata & Actions */}
-                    <div className="flex-1 min-w-0 w-full flex flex-col justify-between gap-4">
-                      <div className="space-y-2 min-w-0">
-                        <div
-                          className={`text-[11px] font-semibold uppercase tracking-[0.14em] ${styles.accentText}`}
-                        >
-                          SON OKUNAN
-                        </div>
-
-                        <h2
-                          className={`font-brand-gothic text-lg sm:text-2xl font-bold leading-snug line-clamp-2 [text-wrap:balance] ${styles.titleColor}`}
-                        >
-                          {spotlightBook.title}
-                        </h2>
-
-                        {spotlightBook.author && (
-                          <p className={`text-xs sm:text-sm truncate ${styles.mutedColor}`}>
-                            {spotlightBook.author}
-                          </p>
-                        )}
-                      </div>
-
-                      <div className="space-y-4">
-                        <div className="space-y-2">
-                          <div className="flex items-center justify-between gap-3 text-xs font-medium tabular-nums">
-                            <span className={styles.mutedColor}>
-                              Bölüm {current} / {total}
-                            </span>
-                            <span className={styles.accentText}>%{pct}</span>
-                          </div>
-                          <div
-                            className={`w-full h-1.5 rounded-full overflow-hidden ${styles.progressTrack}`}
-                          >
-                            <div
-                              className={`h-full rounded-full transition-all duration-300 ${styles.progressFill}`}
-                              style={{ width: `${Math.max(pct, pct > 0 ? 3 : 0)}%` }}
-                            />
-                          </div>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-2.5 pt-0.5">
-                          <button
-                            type="button"
-                            onClick={() => onOpenBookInReader(spotlightBook.id)}
-                            className={`flex-1 sm:flex-none min-h-[44px] px-5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-all active:scale-[0.98] whitespace-nowrap ${styles.primaryBtn}`}
-                          >
-                            <BookOpen className="w-4 h-4" aria-hidden="true" />
-                            <span>Okumaya Devam Et</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => onSelectBook(spotlightBook.id)}
-                            className={`min-h-[44px] px-4 py-2.5 rounded-xl text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${styles.secondaryBtn}`}
-                          >
-                            <Info className="w-4 h-4" aria-hidden="true" />
-                            <span>Detaylar</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => onDeleteBook(spotlightBook)}
-                            aria-label={`${spotlightBook.title} kitabını sil`}
-                            title="Kitabı sil"
-                            className={`min-h-[44px] min-w-[44px] rounded-xl inline-flex items-center justify-center transition-colors shrink-0 ${styles.deleteBtn}`}
-                          >
-                            <Trash2 className="w-4 h-4" aria-hidden="true" />
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                </section>
-              );
-            })()}
+            <SecretSpotlightCard
+              book={spotlightBook}
+              appTheme={appTheme}
+              styles={styles}
+              dynamicAtmosphereEnabled={dynamicAtmosphereEnabled}
+              onOpenBookInReader={onOpenBookInReader}
+              onSelectBook={onSelectBook}
+              onDeleteBook={onDeleteBook}
+            />
 
             {/* 2. Remaining Hidden Books Boutique Gallery */}
             {galleryBooks.length > 0 && (

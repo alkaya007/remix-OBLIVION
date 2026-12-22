@@ -1,8 +1,13 @@
 import { clearAllLocalGeminiKeys } from '../services/localKeyPool';
+import {
+  DYNAMIC_ATMOSPHERE_STORAGE_KEY,
+  resetDynamicAtmosphereSetting
+} from './bookPalette';
 import { resetReaderTypography } from './readerTypography';
 
 const SETTINGS_STORAGE_KEYS = [
   'oblivion_reader_theme',
+  DYNAMIC_ATMOSPHERE_STORAGE_KEY,
   'oblivion_reader_typography_v1',
   'oblivion_library_sort_v1',
   'fenrir_reader_font_family',
@@ -50,6 +55,7 @@ export function resetAllAppSettings(options?: { clearApiKeys?: boolean }): void 
   }
 
   resetReaderTypography();
+  resetDynamicAtmosphereSetting();
 
   try {
     if (options?.clearApiKeys) {

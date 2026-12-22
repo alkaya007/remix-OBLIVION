@@ -61,6 +61,11 @@ import {
 } from '../services/tts';
 import type { PitchProfileId, TtsStatus } from '../types';
 import { useBackHistory } from '../utils/backHistory';
+import {
+  useBookCoverPalette,
+  useDynamicAtmosphereEnabled
+} from '../utils/bookPalette';
+import { useAppTheme } from '../utils/theme';
 
 export type SleepTimerMode = 'off' | '15' | '30' | '45' | 'chapter';
 
@@ -70,6 +75,7 @@ interface TtsPlayerSheetProps {
   barsHidden?: boolean;
   bottomOffsetClass?: string;
   isOled: boolean;
+  coverSrc?: string | null;
   bookTitle: string;
   chapterTitle: string;
   ttsStatus: TtsStatus;
@@ -145,6 +151,7 @@ export function TtsPlayerSheet({
   barsHidden = false,
   bottomOffsetClass = 'bottom-[calc(64px+var(--safe-bottom))]',
   isOled,
+  coverSrc = null,
   bookTitle,
   chapterTitle,
   ttsStatus,
@@ -202,10 +209,37 @@ export function TtsPlayerSheet({
   onSwitchToViewingBook,
   onOpenPronunciationRules
 }: TtsPlayerSheetProps) {
+  const [appTheme] = useAppTheme();
+  const dynamicAtmosphereEnabled = useDynamicAtmosphereEnabled();
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [speedPickerOpen, setSpeedPickerOpen] = useState(false);
   const [scrubSentenceIdx, setScrubSentenceIdx] = useState<number | null>(null);
   const [dragOffsetY, setDragOffsetY] = useState(0);
+  const [coverImgFailed, setCoverImgFailed] = useState(false);
+
+  useEffect(() => {
+    setCoverImgFailed(false);
+  }, [coverSrc]);
+
+  const effectiveCoverSrc = coverSrc && !coverImgFailed ? coverSrc : null;
+  const coverPalette = useBookCoverPalette(effectiveCoverSrc, appTheme, {
+    enabled: dynamicAtmosphereEnabled && visible,
+    seedTitle: bookTitle
+  });
+
+  const sheetHaloOpacities = useMemo(() => {
+    switch (appTheme) {
+      case 'oled':
+        return { primary: 0.16, secondary: 0.09 };
+      case 'cream':
+        return { primary: 0.12, secondary: 0.07 };
+      case 'neon-green':
+        return { primary: 0.16, secondary: 0.10 };
+      case 'oblivion':
+      default:
+        return { primary: 0.22, secondary: 0.14 };
+    }
+  }, [appTheme]);
 
   const trackRef = useRef<HTMLDivElement>(null);
   const sheetDialogRef = useRef<HTMLDivElement>(null);
@@ -629,6 +663,23 @@ export function TtsPlayerSheet({
                 ? 'bg-[#08080C]/86 border-white/14 shadow-[0_12px_32px_rgba(0,0,0,0.85),inset_0_1px_0_rgba(255,255,255,0.08)]'
                 : 'bg-[#140E22]/82 border-[#8B5CF6]/35 shadow-[0_12px_34px_rgba(0,0,0,0.58),0_0_22px_rgba(139,92,246,0.18),inset_0_1px_0_rgba(196,181,253,0.14)]'
             } cream:bg-[#FBF7F0]/86 cream:border-[#DDD0BC]/95 cream:shadow-[0_12px_32px_rgba(36,30,26,0.14),inset_0_1px_0_rgba(255,255,255,0.8)] neon-green:bg-[#0A1410]/84 neon-green:border-[#00E676]/28 neon-green:shadow-[0_12px_34px_rgba(0,0,0,0.72),0_0_22px_rgba(0,230,118,0.14),inset_0_1px_0_rgba(0,230,118,0.16)]`}
+            style={
+              coverPalette
+                ? {
+                    borderColor: `rgba(${coverPalette.primaryRgb}, ${
+                      appTheme === 'cream' ? 0.34 : 0.42
+                    })`,
+                    boxShadow:
+                      appTheme === 'cream'
+                        ? `0 12px 30px rgba(36, 30, 26, 0.13), 0 0 18px rgba(${coverPalette.primaryRgb}, 0.15), inset 0 1px 0 rgba(255,255,255,0.8)`
+                        : `0 12px 34px rgba(0, 0, 0, ${
+                            isOled ? '0.85' : '0.6'
+                          }), 0 0 22px rgba(${coverPalette.primaryRgb}, ${
+                            isOled ? 0.18 : 0.24
+                          }), inset 0 1px 0 rgba(${coverPalette.primaryRgb}, 0.16)`
+                  }
+                : undefined
+            }
             role="region"
             aria-label="Sesli Okuma Mini Oynatıcı"
           >
@@ -636,7 +687,14 @@ export function TtsPlayerSheet({
             <div className="w-full h-[2.5px] bg-white/10 cream:bg-[#DFD4C2]/80 neon-green:bg-[#00E676]/14">
               <div
                 className="h-full bg-gradient-to-r from-[#7C3AED] to-[#A855F7] neon-green:from-[#00E676] neon-green:to-[#2DD4BF] transition-all duration-200"
-                style={{ width: `${progressPct}%` }}
+                style={{
+                  width: `${progressPct}%`,
+                  ...(coverPalette
+                    ? {
+                        backgroundImage: `linear-gradient(90deg, ${coverPalette.accentHex}, ${coverPalette.secondaryHex})`
+                      }
+                    : {})
+                }}
               />
             </div>
 
@@ -762,14 +820,42 @@ export function TtsPlayerSheet({
         <div
           onClick={(e) => e.stopPropagation()}
           style={{
-            transform: dragOffsetY > 0 ? `translateY(${dragOffsetY}px)` : undefined
+            transform: dragOffsetY > 0 ? `translateY(${dragOffsetY}px)` : undefined,
+            ...(coverPalette
+              ? {
+                  borderColor: `rgba(${coverPalette.primaryRgb}, ${
+                    appTheme === 'cream' ? 0.30 : 0.42
+                  })`,
+                  boxShadow:
+                    appTheme === 'cream'
+                      ? `0 -14px 42px rgba(36, 30, 26, 0.14), 0 -6px 28px rgba(${coverPalette.primaryRgb}, 0.16)`
+                      : `0 -16px 52px rgba(${coverPalette.primaryRgb}, ${
+                          isOled ? 0.20 : 0.28
+                        })`
+                }
+              : {})
           }}
-          className={`w-full max-w-[640px] rounded-t-3xl border-t border-x px-5 pt-2 pb-[calc(20px+var(--safe-bottom))] transition-transform duration-150 ${
+          className={`relative overflow-hidden max-h-[92dvh] flex flex-col w-full max-w-[640px] rounded-t-3xl border-t border-x px-5 pt-2 pb-[calc(20px+var(--safe-bottom))] transition-transform duration-150 ${
             isOled
               ? 'bg-[#09080E]/98 border-[#2A2442] shadow-[0_-12px_48px_rgba(139,92,246,0.22)]'
               : 'bg-gradient-to-b from-[#12101E] via-[#0D0B16] to-[#09080E] border-[#8B5CF6]/40 shadow-[0_-16px_52px_rgba(139,92,246,0.28)]'
           } cream:bg-none cream:bg-[#FBF7F0] cream:border-[#E2D8C8] cream:shadow-[0_-14px_42px_rgba(36,30,26,0.16)] neon-green:bg-none neon-green:bg-[#070C0A] neon-green:border-[#00E676]/30 neon-green:shadow-[0_-16px_48px_rgba(0,230,118,0.14)]`}
         >
+          {/* Dynamic Cover Ambient Glow (top half only, GPU opacity transition) */}
+          <div
+            aria-hidden="true"
+            className={`pointer-events-none absolute inset-x-0 top-0 h-[56%] z-0 rounded-t-3xl overflow-hidden transition-opacity duration-500 ease-out motion-reduce:transition-none ${
+              coverPalette ? 'opacity-100' : 'opacity-0'
+            }`}
+            style={
+              coverPalette
+                ? {
+                    backgroundImage: `radial-gradient(ellipse 82% 62% at 50% 4%, rgba(${coverPalette.primaryRgb}, ${sheetHaloOpacities.primary}), transparent 72%), radial-gradient(ellipse 62% 52% at 84% 28%, rgba(${coverPalette.secondaryRgb}, ${sheetHaloOpacities.secondary}), transparent 74%)`
+                  }
+                : undefined
+            }
+          />
+
           {/* Draggable Handle Header */}
           <div
             onPointerDown={handleSheetDragStart}
@@ -777,10 +863,19 @@ export function TtsPlayerSheet({
             onPointerUp={handleSheetDragEnd}
             onPointerCancel={handleSheetDragCancel}
             onLostPointerCapture={handleSheetDragCancel}
-            className="touch-none py-2 cursor-grab active:cursor-grabbing flex flex-col items-center gap-2"
+            className="relative z-10 shrink-0 touch-none py-2 cursor-grab active:cursor-grabbing flex flex-col items-center gap-2"
           >
             <div
               className="w-11 h-1.5 rounded-full bg-[#3A315C] cream:bg-[#D4C7B4] neon-green:bg-[#1E3B2D]"
+              style={
+                coverPalette
+                  ? {
+                      backgroundColor: `rgba(${coverPalette.primaryRgb}, ${
+                        appTheme === 'cream' ? 0.36 : 0.48
+                      })`
+                    }
+                  : undefined
+              }
               aria-hidden="true"
             />
             <div className="w-full flex items-center justify-between">
@@ -817,8 +912,41 @@ export function TtsPlayerSheet({
             </div>
           </div>
 
+          <div className="relative z-10 overflow-y-auto overscroll-contain -mx-1 px-1">
           {/* Chapter Title & Book Badge */}
           <div className="mt-1 mb-4 flex flex-col items-center text-center gap-2 px-2">
+            {effectiveCoverSrc && (
+              <div
+                className="w-[68px] h-[100px] sm:w-[76px] sm:h-[112px] rounded-xl overflow-hidden border border-white/15 cream:border-[#D8CCB8] shrink-0 mb-1"
+                style={
+                  coverPalette
+                    ? {
+                        borderColor: `rgba(${coverPalette.primaryRgb}, ${
+                          appTheme === 'cream' ? 0.36 : 0.46
+                        })`,
+                        boxShadow:
+                          appTheme === 'cream'
+                            ? `0 12px 26px -6px rgba(${coverPalette.primaryRgb}, 0.34), 0 4px 10px rgba(36, 30, 26, 0.14)`
+                            : `0 14px 32px -4px rgba(${coverPalette.primaryRgb}, 0.50), 0 4px 12px rgba(0, 0, 0, 0.48)`
+                      }
+                    : {
+                        boxShadow:
+                          appTheme === 'cream'
+                            ? '0 10px 24px rgba(36, 30, 26, 0.15)'
+                            : '0 10px 24px rgba(0, 0, 0, 0.48)'
+                      }
+                }
+              >
+                <img
+                  src={effectiveCoverSrc}
+                  alt={bookTitle}
+                  referrerPolicy="no-referrer"
+                  onError={() => setCoverImgFailed(true)}
+                  className="w-full h-full object-cover"
+                />
+              </div>
+            )}
+
             <h2 className="font-brand-gothic text-base sm:text-lg font-bold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] leading-snug line-clamp-2 max-w-md">
               {chapterTitle || 'Bölüm'}
             </h2>
@@ -886,18 +1014,44 @@ export function TtsPlayerSheet({
               <div className="w-full h-1.5 rounded-full bg-[#1D1833] cream:bg-[#E2D8C8] neon-green:bg-[#13201A] border border-[#2A2442]/70 cream:border-[#D6C8B4] neon-green:border-[#00E676]/20 overflow-hidden">
                 <div
                   className="h-full bg-gradient-to-r from-[#7C3AED] to-[#A855F7] neon-green:from-[#00E676] neon-green:to-[#2DD4BF] shadow-[0_0_12px_rgba(168,85,247,0.7)] cream:shadow-none neon-green:shadow-[0_0_12px_rgba(0,230,118,0.55)]"
-                  style={{ width: `${progressPct}%` }}
+                  style={{
+                    width: `${progressPct}%`,
+                    ...(coverPalette
+                      ? {
+                          backgroundImage: `linear-gradient(90deg, ${coverPalette.accentHex}, ${coverPalette.secondaryHex})`,
+                          boxShadow:
+                            appTheme === 'cream'
+                              ? 'none'
+                              : `0 0 12px rgba(${coverPalette.primaryRgb}, 0.65)`
+                        }
+                      : {})
+                  }}
                 />
               </div>
 
               <div
                 className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-4 h-4 rounded-full bg-white cream:bg-[#7C3AED] neon-green:bg-[#00E676] ring-2 ring-[#A855F7] cream:ring-[#FBF7F0] neon-green:ring-[#04130B] shadow-[0_0_14px_rgba(168,85,247,0.9)] cream:shadow-[0_2px_8px_rgba(124,58,237,0.4)] neon-green:shadow-[0_0_14px_rgba(0,230,118,0.75)] transition-transform group-active:scale-125 pointer-events-none"
-                style={{ left: `${progressPct}%` }}
+                style={{
+                  left: `${progressPct}%`,
+                  ...(coverPalette
+                    ? {
+                        backgroundColor:
+                          appTheme === 'cream' ? coverPalette.accentHex : '#FFFFFF',
+                        boxShadow:
+                          appTheme === 'cream'
+                            ? `0 0 0 2px #FBF7F0, 0 2px 8px rgba(${coverPalette.primaryRgb}, 0.45)`
+                            : `0 0 0 2px ${coverPalette.accentHex}, 0 0 14px rgba(${coverPalette.primaryRgb}, 0.85)`
+                      }
+                    : {})
+                }}
               />
             </div>
 
             <div className="flex items-center justify-between text-xs tabular-nums">
-              <span className="text-[#C4B5FD] cream:text-[#7C3AED] neon-green:text-[#00E676] font-medium">
+              <span
+                className="text-[#C4B5FD] cream:text-[#7C3AED] neon-green:text-[#00E676] font-medium"
+                style={coverPalette ? { color: coverPalette.softTextHex } : undefined}
+              >
                 {formatMmSs(displayedElapsedSec)}
               </span>
               <span className="text-[11px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696]">
@@ -939,6 +1093,26 @@ export function TtsPlayerSheet({
               type="button"
               onClick={onTogglePlay}
               aria-label={ttsStatus === 'playing' ? 'Duraklat' : 'Oynat'}
+              style={
+                coverPalette
+                  ? {
+                      backgroundImage: `linear-gradient(135deg, ${coverPalette.accentHex}, ${coverPalette.secondaryHex})`,
+                      color: coverPalette.accentContrastHex,
+                      boxShadow:
+                        ttsStatus === 'playing'
+                          ? `0 0 30px rgba(${coverPalette.primaryRgb}, ${
+                              appTheme === 'cream' ? 0.36 : 0.62
+                            }), 0 0 0 2px rgba(${coverPalette.primaryRgb}, ${
+                              appTheme === 'cream' ? 0.28 : 0.56
+                            })`
+                          : `0 0 24px rgba(${coverPalette.primaryRgb}, ${
+                              appTheme === 'cream' ? 0.30 : 0.50
+                            }), 0 0 0 2px rgba(${coverPalette.primaryRgb}, ${
+                              appTheme === 'cream' ? 0.22 : 0.42
+                            })`
+                    }
+                  : undefined
+              }
               className={`w-[74px] h-[74px] sm:w-20 sm:h-20 shrink-0 rounded-full text-white neon-green:text-[#04130B] flex items-center justify-center active:scale-95 transition-all ${
                 ttsStatus === 'playing'
                   ? 'bg-gradient-to-br from-[#7C3AED] to-[#A855F7] ring-2 ring-[#DDD6FE]/70 shadow-[0_0_30px_rgba(168,85,247,0.65)] cream:ring-[#7C3AED]/30 cream:shadow-[0_8px_24px_rgba(124,58,237,0.34)] neon-green:from-[#00E676] neon-green:to-[#2DD4BF] neon-green:ring-[#00E676]/60 neon-green:shadow-[0_0_28px_rgba(0,230,118,0.5)]'
@@ -1086,6 +1260,7 @@ export function TtsPlayerSheet({
             >
               <MoreHorizontal className="w-5 h-5" />
             </button>
+          </div>
           </div>
         </div>
       </div>

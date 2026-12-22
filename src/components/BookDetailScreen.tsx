@@ -49,10 +49,15 @@ import type {
 } from '../types';
 import { useBackHistory } from '../utils/backHistory';
 import {
+  useBookCoverPalette,
+  useDynamicAtmosphereEnabled
+} from '../utils/bookPalette';
+import {
   formatSourceDomain,
   resolveBookSourceUrl,
   sanitizeHttpUrl
 } from '../utils/bookSourceUrl';
+import { useAppTheme } from '../utils/theme';
 import { useBookCoverState } from '../utils/useBookCoverUrl';
 import { triggerJsonDownload } from '../utils/chapterEditorUtils';
 import { getBookGlossary, subscribeBookGlossary } from '../services/autoGlossary';
@@ -967,12 +972,45 @@ export function BookDetailScreen({
     });
   }, [book.id]);
 
+  const [appTheme] = useAppTheme();
+  const dynamicAtmosphereEnabled = useDynamicAtmosphereEnabled();
   const { coverUrl, isLoading: coverLoading, handleImageError } = useBookCoverState(book);
   const coverSrc =
     coverUrl ||
     (!coverLoading
       ? generateAutoCoverDataUrl(title || book.title, book.author || 'Bilinmeyen Yazar')
       : null);
+  const coverPalette = useBookCoverPalette(coverSrc, appTheme, {
+    enabled: dynamicAtmosphereEnabled,
+    seedTitle: title || book.title,
+    cacheOnly: isUnderlay
+  });
+  const detailHaloOpacities = useMemo(() => {
+    switch (appTheme) {
+      case 'oled':
+        return { primary: 0.16, secondary: 0.10 };
+      case 'cream':
+        return { primary: 0.12, secondary: 0.08 };
+      case 'neon-green':
+        return { primary: 0.18, secondary: 0.11 };
+      case 'oblivion':
+      default:
+        return { primary: 0.24, secondary: 0.15 };
+    }
+  }, [appTheme]);
+  const ctaAmbientShadow = useMemo(
+    () =>
+      coverPalette
+        ? {
+            boxShadow: `0 8px 24px -4px rgba(${coverPalette.primaryRgb}, ${
+              appTheme === 'cream' ? 0.30 : 0.44
+            }), 0 0 18px rgba(${coverPalette.secondaryRgb}, ${
+              appTheme === 'cream' ? 0.14 : 0.22
+            })`
+          }
+        : undefined,
+    [appTheme, coverPalette]
+  );
   const shelfStatus: ReadingShelfStatus = book.shelfStatus || 'reading';
   const total = Math.max(1, book.totalChapters || chaptersList.length || 1);
   const current = Math.min(total, (book.currentChapterIndex || 0) + 1);
@@ -1150,8 +1188,32 @@ export function BookDetailScreen({
       className="min-h-dvh w-full flex flex-col oblivion-backdrop touch-pan-y"
       aria-label="Kitap Detayları"
     >
-      <div ref={detailSlideBodyRef} className="flex-1 flex flex-col will-change-transform">
-      <header className="sticky top-0 z-20 h-[calc(52px+var(--safe-top))] pt-[var(--safe-top)] bg-[#09080E]/88 backdrop-blur-xl border-b border-[#2A2442] px-3 sm:px-6 flex items-center justify-between gap-2 shrink-0">
+      <div ref={detailSlideBodyRef} className="relative flex-1 flex flex-col will-change-transform">
+      <div
+        aria-hidden="true"
+        className={`pointer-events-none absolute inset-x-0 top-0 h-[440px] z-0 overflow-hidden transition-opacity duration-500 ease-out motion-reduce:transition-none ${
+          coverPalette ? 'opacity-100' : 'opacity-0'
+        }`}
+        style={
+          coverPalette
+            ? {
+                backgroundImage: `radial-gradient(ellipse 76% 54% at 24% 8%, rgba(${coverPalette.primaryRgb}, ${detailHaloOpacities.primary}), transparent 72%), radial-gradient(ellipse 64% 48% at 80% 18%, rgba(${coverPalette.secondaryRgb}, ${detailHaloOpacities.secondary}), transparent 74%)`
+              }
+            : undefined
+        }
+      />
+      <header
+        className="sticky top-0 z-20 h-[calc(52px+var(--safe-top))] pt-[var(--safe-top)] bg-[#09080E]/88 backdrop-blur-xl border-b border-[#2A2442] px-3 sm:px-6 flex items-center justify-between gap-2 shrink-0"
+        style={
+          coverPalette
+            ? {
+                borderBottomColor: `rgba(${coverPalette.primaryRgb}, ${
+                  appTheme === 'cream' ? 0.22 : 0.30
+                })`
+              }
+            : undefined
+        }
+      >
         <button
           type="button"
           onClick={handleBack}
@@ -1177,14 +1239,38 @@ export function BookDetailScreen({
         </button>
       </header>
 
-      <main className="flex-1 w-full max-w-3xl mx-auto px-4 sm:px-6 py-4 sm:py-5 pb-[calc(88px+var(--safe-bottom))] md:pb-10 flex flex-col gap-5">
+      <main className="relative z-10 flex-1 w-full max-w-3xl mx-auto px-4 sm:px-6 py-4 sm:py-5 pb-[calc(88px+var(--safe-bottom))] md:pb-10 flex flex-col gap-5">
         {/* 1. Compact Top Book Header: Cover + Title + Progress + Cover Pick + Full-Width Rating Bar */}
         <section
           aria-label="Kitap Özeti"
           className="rounded-2xl bg-[#12101E]/85 cream:bg-[#F3EDE2] border border-[#2A2442] cream:border-[#E2D8C8] p-3.5 sm:p-4 flex flex-col gap-3.5 shadow-[0_8px_28px_rgba(0,0,0,0.28)] cream:shadow-xs"
+          style={
+            coverPalette
+              ? {
+                  borderColor: `rgba(${coverPalette.primaryRgb}, ${
+                    appTheme === 'cream' ? 0.28 : 0.34
+                  })`
+                }
+              : undefined
+          }
         >
           <div className="flex items-stretch gap-3.5 sm:gap-5">
-            <div className="w-[92px] sm:w-[116px] aspect-[2/3] rounded-xl sm:rounded-2xl bg-[#0D0B16] cream:bg-[#EFE7D9] border border-[#2A2442] cream:border-[#E2D8C8] overflow-hidden flex items-center justify-center shadow-[0_6px_20px_rgba(0,0,0,0.45)] cream:shadow-sm shrink-0 self-start">
+            <div
+              className="w-[92px] sm:w-[116px] aspect-[2/3] rounded-xl sm:rounded-2xl bg-[#0D0B16] cream:bg-[#EFE7D9] border border-[#2A2442] cream:border-[#E2D8C8] overflow-hidden flex items-center justify-center shadow-[0_6px_20px_rgba(0,0,0,0.45)] cream:shadow-sm shrink-0 self-start"
+              style={
+                coverPalette
+                  ? {
+                      borderColor: `rgba(${coverPalette.primaryRgb}, ${
+                        appTheme === 'cream' ? 0.32 : 0.42
+                      })`,
+                      boxShadow:
+                        appTheme === 'cream'
+                          ? `0 10px 26px -6px rgba(${coverPalette.primaryRgb}, 0.34), 0 4px 10px rgba(36, 30, 26, 0.12)`
+                          : `0 12px 32px -6px rgba(${coverPalette.primaryRgb}, 0.44), 0 4px 12px rgba(0, 0, 0, 0.42)`
+                    }
+                  : undefined
+              }
+            >
               {coverSrc ? (
                 <img
                   src={coverSrc}
@@ -1210,7 +1296,10 @@ export function BookDetailScreen({
                     {book.author}
                   </p>
                 )}
-                <div className="text-xs text-[#C4B5FD] cream:text-[#6D28D9] font-medium tabular-nums">
+                <div
+                  className="text-xs text-[#C4B5FD] cream:text-[#6D28D9] font-medium tabular-nums"
+                  style={coverPalette ? { color: coverPalette.softTextHex } : undefined}
+                >
                   Bölüm {current}/{total} · {readCount} okundu · %{pct}
                 </div>
               </div>
@@ -1231,6 +1320,7 @@ export function BookDetailScreen({
                 <button
                   type="button"
                   onClick={handleContinue}
+                  style={ctaAmbientShadow}
                   className="hidden md:inline-flex min-h-[40px] ml-auto px-4 py-1.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] active:scale-[0.98] text-white text-xs font-bold items-center gap-1.5 shadow-[0_0_16px_rgba(139,92,246,0.35)] transition-all whitespace-nowrap"
                 >
                   <BookOpen className="w-3.5 h-3.5" aria-hidden="true" />
@@ -1914,6 +2004,7 @@ export function BookDetailScreen({
             <button
               type="button"
               onClick={handleContinue}
+              style={ctaAmbientShadow}
               className="hidden md:flex min-h-[56px] w-full px-5 py-3 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] active:scale-[0.99] text-white flex-col items-center justify-center gap-0.5 shadow-[0_0_20px_rgba(139,92,246,0.4)] transition-all"
             >
               <span className="text-base font-bold">Devam Et</span>
@@ -2003,10 +2094,20 @@ export function BookDetailScreen({
       <div
         ref={detailBottomCtaRef}
         className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-[#09080E]/92 cream:bg-[#FBF7F0]/95 backdrop-blur-xl border-t border-[#2A2442] cream:border-[#E2D8C8] px-4 py-2 pb-[calc(8px+var(--safe-bottom))] will-change-transform"
+        style={
+          coverPalette
+            ? {
+                borderTopColor: `rgba(${coverPalette.primaryRgb}, ${
+                  appTheme === 'cream' ? 0.22 : 0.28
+                })`
+              }
+            : undefined
+        }
       >
         <button
           type="button"
           onClick={handleContinue}
+          style={ctaAmbientShadow}
           className="h-12 w-full px-4 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] active:scale-[0.99] text-white flex items-center justify-between gap-2 shadow-[0_0_18px_rgba(139,92,246,0.4)] transition-all"
         >
           <span className="text-sm font-bold whitespace-nowrap">Okumaya Devam Et</span>

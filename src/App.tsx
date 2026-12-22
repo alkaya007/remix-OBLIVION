@@ -203,6 +203,7 @@ const GlobalTtsHost = memo(function GlobalTtsHost({
           barsHidden={screen === 'reader' ? readerBarsHidden : false}
           bottomOffsetClass={ttsBottomOffsetClass}
           isOled={screen === 'reader' ? readerIsOled : appTheme === 'oled'}
+          coverSrc={activeTtsSession.coverSrc}
           bookTitle={activeTtsSession.bookTitle}
           chapterTitle={activeTtsSession.chapterTitle}
           ttsStatus={activeTtsSession.status}

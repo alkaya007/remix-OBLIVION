@@ -14,6 +14,7 @@ import {
   Loader2,
   Minus,
   Moon,
+  Palette,
   Play,
   Plus,
   Radar,
@@ -87,6 +88,10 @@ import {
   useReaderTypography,
   type ReaderMarginPreset
 } from '../utils/readerTypography';
+import {
+  setDynamicAtmosphereEnabled,
+  useDynamicAtmosphereEnabled
+} from '../utils/bookPalette';
 import { useAppTheme, type AppTheme } from '../utils/theme';
 import { PWAInstallButton } from './PWAInstallButton';
 import type { StorageOverview } from '../types';
@@ -264,6 +269,7 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>('general');
   const [readerTheme, setAppTheme] = useAppTheme();
+  const dynamicAtmosphereEnabled = useDynamicAtmosphereEnabled();
   const typography = useReaderTypography();
   const isTypographyDefault = isDefaultReaderTypography(typography);
   const pagerViewportRef = useRef<HTMLDivElement>(null);
@@ -1257,6 +1263,36 @@ export function SettingsModal({
                     <span className="leading-tight text-[11px] font-semibold">Neon Yeşil</span>
                   </button>
                 </div>
+              </div>
+
+              {/* Dynamic Cover Atmosphere Toggle */}
+              <div className="rounded-xl bg-[#0D0B16]/85 border border-[#2A2442] p-3.5 flex items-center justify-between gap-3">
+                <div className="space-y-0.5 min-w-0">
+                  <div className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-[#E2E8F0]">
+                    <Palette className="w-3.5 h-3.5 text-[#A855F7] shrink-0" aria-hidden="true" />
+                    <span>Dinamik Kapak Atmosferi</span>
+                  </div>
+                  <p className="text-[11px] text-[#94A3B8] leading-snug">
+                    Kitap detayında ve ses oynatıcıda, kitabın kapak renklerine uyumlu yumuşak ışık
+                    atmosferi oluşturur.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={dynamicAtmosphereEnabled}
+                  aria-label="Dinamik Kapak Atmosferi"
+                  onClick={() => setDynamicAtmosphereEnabled(!dynamicAtmosphereEnabled)}
+                  className={`w-11 h-6 rounded-full p-0.5 transition-colors shrink-0 ${
+                    dynamicAtmosphereEnabled ? 'bg-[#8B5CF6]' : 'bg-[#2A2442]'
+                  }`}
+                >
+                  <span
+                    className={`block w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                      dynamicAtmosphereEnabled ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
               </div>
 
               {/* Font Size & Family */}
