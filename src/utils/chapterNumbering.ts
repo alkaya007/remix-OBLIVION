@@ -91,7 +91,11 @@ export function extractChapterNumber(
     }
 
     // 3. Prologue / Intro -> 0
-    if (/(?:^|[\s\-–—:|/])(önsöz|onsoz|prologue|prolog|giriş|giris|introduction)(?:$|[\s\-–—:|/])/i.test(cleanTitle)) {
+    if (
+      /(?:^|[\s\-–—:|/])(önsöz|onsoz|prologue|prolog|giriş|giris|introduction)(?:$|[\s\-–—:|/])/i.test(
+        cleanTitle
+      )
+    ) {
       return 0;
     }
   }
@@ -156,19 +160,40 @@ export function getPlainTextLengthFromHtml(html: string | null | undefined): num
     .trim().length;
 }
 
+/**
+ * Preserves the incoming/source natural order so unnumbered chapters (specials,
+ * announcements, interludes) are NEVER dumped to the end of a book.
+ */
 export function compareChaptersByNumber<T extends { chapterNumber: number | null; order: number }>(
   a: T,
   b: T
 ): number {
-  if (a.chapterNumber !== null && b.chapterNumber !== null) {
-    if (a.chapterNumber !== b.chapterNumber) {
-      return a.chapterNumber - b.chapterNumber;
-    }
-    return a.order - b.order;
-  }
-  if (a.chapterNumber !== null) return -1;
-  if (b.chapterNumber !== null) return 1;
   return a.order - b.order;
+}
+
+/**
+ * Orients a batch of chapters chronologically without disturbing unnumbered chapters:
+ * only reverses the whole list once if the first numbered chapter is greater than the last.
+ */
+function orientIncomingChronologically<T extends { chapterNumber: number | null }>(items: T[]): T[] {
+  let firstNum: number | null = null;
+  let lastNum: number | null = null;
+  for (let i = 0; i < items.length; i++) {
+    if (items[i].chapterNumber !== null) {
+      firstNum = items[i].chapterNumber;
+      break;
+    }
+  }
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (items[i].chapterNumber !== null) {
+      lastNum = items[i].chapterNumber;
+      break;
+    }
+  }
+  if (firstNum !== null && lastNum !== null && firstNum > lastNum) {
+    return items.slice().reverse();
+  }
+  return items;
 }
 
 async function inlineEmbeddedImagesForIncomingChapters(
@@ -198,11 +223,18 @@ async function inlineEmbeddedImagesForIncomingChapters(
 }
 
 /**
- * Merges incoming chapters into an existing book with:
- * - Internal batch deduplication (by chapterNumber, sourceUrl, or normalized title)
- * - Existing book deduplication (skips duplicates when existing content >= 100 chars; repairs empty/partial < 100 chars)
- * - Natural numerical sorting via `extractChapterNumber` (1, 2, ..., 10, 12.5, ..., 824; unnumbered kept at end)
- * - Automatic preservation of `currentChapterIndex`, `readChapters`, `highlights`, and translations via `FenrirDB.replaceBookChapters`.
+ * Safely merges incoming chapters into an existing book WITHOUT ever reordering existing chapters:
+ * 1. Existing book order is strictly preserved (unnumbered chapters stay locked in place).
+ * 2. Exact deduplication by normalized sourceUrl, normalized title, or matching numeric chapterNumber.
+ *    - Existing healthy chapter (>= 100 chars): skip duplicate (preserves translation, readChapters, highlights).
+ *    - Existing empty/partial chapter (< 100 chars or corrupt): repair in place when incoming is fuller.
+ * 3. Safe positional insertion for each accepted new chapter:
+ *    - Numbered chapter: inserted right after the LAST existing chapter with a smaller chapterNumber
+ *      (or right before the first larger numbered chapter if smaller than all existing numbered chapters).
+ *    - Unnumbered chapter: inserted right after its immediate neighbor from the incoming batch if present,
+ *      otherwise appended at the end.
+ * 4. Atomically commits via `FenrirDB.replaceBookChapters`, remapping `currentChapterIndex`,
+ *    `readingProgress`, `readChapters`, and `highlights` cleanly.
  */
 export async function smartMergeChaptersIntoBook(params: {
   bookId: string;
@@ -236,10 +268,10 @@ export async function smartMergeChaptersIntoBook(params: {
     order: number;
   }
 
-  const dedupedIncoming: NormalizedIncoming[] = [];
-  const inByNum = new Map<number, number>();
+  const dedupedIncomingRaw: NormalizedIncoming[] = [];
   const inByUrl = new Map<string, number>();
   const inByTitle = new Map<string, number>();
+  const inByNum = new Map<number, number>();
 
   preparedIncoming.forEach((raw, idx) => {
     const title = (raw.title || '').trim() || `Bölüm ${idx + 1}`;
@@ -251,15 +283,15 @@ export async function smartMergeChaptersIntoBook(params: {
     const plainLen = getPlainTextLengthFromHtml(content);
 
     const existingBatchIdx =
-      (chapterNumber !== null ? inByNum.get(chapterNumber) : undefined) ??
       (normUrl ? inByUrl.get(normUrl) : undefined) ??
-      (normTitle ? inByTitle.get(normTitle) : undefined);
+      (normTitle ? inByTitle.get(normTitle) : undefined) ??
+      (chapterNumber !== null ? inByNum.get(chapterNumber) : undefined);
 
     if (existingBatchIdx !== undefined) {
       skippedCount++;
-      const prev = dedupedIncoming[existingBatchIdx];
+      const prev = dedupedIncomingRaw[existingBatchIdx];
       if (plainLen > prev.plainLen) {
-        dedupedIncoming[existingBatchIdx] = {
+        dedupedIncomingRaw[existingBatchIdx] = {
           ...prev,
           title,
           content,
@@ -270,8 +302,8 @@ export async function smartMergeChaptersIntoBook(params: {
       return;
     }
 
-    const pos = dedupedIncoming.length;
-    dedupedIncoming.push({
+    const pos = dedupedIncomingRaw.length;
+    dedupedIncomingRaw.push({
       title,
       content,
       sourceUrl,
@@ -281,16 +313,21 @@ export async function smartMergeChaptersIntoBook(params: {
       plainLen,
       order: idx
     });
-    if (chapterNumber !== null) inByNum.set(chapterNumber, pos);
     if (normUrl) inByUrl.set(normUrl, pos);
     if (normTitle) inByTitle.set(normTitle, pos);
+    if (chapterNumber !== null) inByNum.set(chapterNumber, pos);
   });
 
-  // Step 2: Load existing chapters & metadata (for sourceUrl) and index by number, sourceUrl, normalized title
-  const [existingChapters, existingMetaList] = await Promise.all([
+  // Orient incoming batch chronologically (if reversed newest->oldest) without disturbing unnumbered items
+  const dedupedIncoming = orientIncomingChronologically(dedupedIncomingRaw);
+
+  // Step 2: Load existing chapters & metadata in EXACT stored order (never reorder existing chapters!)
+  const [existingChaptersRaw, existingMetaList] = await Promise.all([
     FenrirDB.getAllBookChapters(bookId),
     FenrirDB.getBookChaptersList(bookId)
   ]);
+  const existingChapters = existingChaptersRaw.slice().sort((a, b) => a.index - b.index);
+
   const metaSourceUrlByIndex = new Map<number, string | null>();
   existingMetaList.forEach((m) => {
     if (typeof m.index === 'number' && m.sourceUrl) {
@@ -307,15 +344,14 @@ export async function smartMergeChaptersIntoBook(params: {
     plainLen: number;
     isCorruptOrEmpty: boolean;
     isNewlyAdded: boolean;
-    order: number;
   }
 
   const mergedSlots: MergedSlot[] = [];
-  const exByNum = new Map<number, MergedSlot>();
   const exByUrl = new Map<string, MergedSlot>();
   const exByTitle = new Map<string, MergedSlot>();
+  const exByNum = new Map<number, MergedSlot>();
 
-  existingChapters.forEach((ex, idx) => {
+  existingChapters.forEach((ex) => {
     const existingSourceUrl = metaSourceUrlByIndex.get(ex.index) || null;
     const chapterNumber = extractChapterNumber(ex.title, existingSourceUrl);
     const plainLen = getPlainTextLengthFromHtml(ex.content);
@@ -330,14 +366,10 @@ export async function smartMergeChaptersIntoBook(params: {
       chapterNumber,
       plainLen,
       isCorruptOrEmpty,
-      isNewlyAdded: false,
-      order: idx
+      isNewlyAdded: false
     };
     mergedSlots.push(slot);
 
-    if (chapterNumber !== null && !exByNum.has(chapterNumber)) {
-      exByNum.set(chapterNumber, slot);
-    }
     const normUrl = normalizeChapterUrlKey(existingSourceUrl);
     if (normUrl && !exByUrl.has(normUrl)) {
       exByUrl.set(normUrl, slot);
@@ -346,24 +378,30 @@ export async function smartMergeChaptersIntoBook(params: {
     if (normTitle && !exByTitle.has(normTitle)) {
       exByTitle.set(normTitle, slot);
     }
+    if (chapterNumber !== null && !exByNum.has(chapterNumber)) {
+      exByNum.set(chapterNumber, slot);
+    }
   });
 
   let addedCount = 0;
   let updatedCount = 0;
+  let lastAnchorSlot: MergedSlot | null = null;
 
-  // Step 3: Match incoming against existing (skip healthy duplicates, repair empty/partial, accept new)
+  // Step 3: Exact deduplication & safe positional insertion (preserving existing book order 100%)
   for (let i = 0; i < dedupedIncoming.length; i++) {
     const inc = dedupedIncoming[i];
+
+    // Check all 3 deduplication rules: (a) sourceUrl, (b) normalized title, (c) numeric chapterNumber
     const matched =
-      (inc.chapterNumber !== null ? exByNum.get(inc.chapterNumber) : undefined) ||
       (inc.normUrl ? exByUrl.get(inc.normUrl) : undefined) ||
-      (inc.normTitle ? exByTitle.get(inc.normTitle) : undefined);
+      (inc.normTitle ? exByTitle.get(inc.normTitle) : undefined) ||
+      (inc.chapterNumber !== null ? exByNum.get(inc.chapterNumber) : undefined);
 
     if (matched) {
-      if (matched.isCorruptOrEmpty && inc.plainLen >= 100 && inc.plainLen > matched.plainLen) {
+      if (matched.isCorruptOrEmpty && inc.plainLen > matched.plainLen && inc.plainLen >= 80) {
         matched.content = inc.content;
         matched.plainLen = inc.plainLen;
-        matched.isCorruptOrEmpty = false;
+        matched.isCorruptOrEmpty = inc.plainLen < 100;
         if (inc.sourceUrl && !matched.sourceUrl) {
           matched.sourceUrl = inc.sourceUrl;
         }
@@ -371,6 +409,7 @@ export async function smartMergeChaptersIntoBook(params: {
       } else {
         skippedCount++;
       }
+      lastAnchorSlot = matched;
       continue;
     }
 
@@ -382,14 +421,57 @@ export async function smartMergeChaptersIntoBook(params: {
       chapterNumber: inc.chapterNumber,
       plainLen: inc.plainLen,
       isCorruptOrEmpty: inc.plainLen < 100,
-      isNewlyAdded: true,
-      order: existingChapters.length + i
+      isNewlyAdded: true
     };
-    mergedSlots.push(newSlot);
 
-    if (inc.chapterNumber !== null) exByNum.set(inc.chapterNumber, newSlot);
+    let insertAt = mergedSlots.length;
+
+    if (inc.chapterNumber !== null) {
+      // Find the LAST chapter in mergedSlots whose numeric chapterNumber is strictly smaller
+      let lastSmallerIdx = -1;
+      for (let k = mergedSlots.length - 1; k >= 0; k--) {
+        const slotNum = mergedSlots[k].chapterNumber;
+        if (slotNum !== null && slotNum < inc.chapterNumber) {
+          lastSmallerIdx = k;
+          break;
+        }
+      }
+
+      if (lastSmallerIdx !== -1) {
+        insertAt = lastSmallerIdx + 1;
+        // If the immediately preceding item in the incoming batch was an unnumbered chapter
+        // placed right after lastSmallerIdx, stay behind it to preserve incoming neighbor order
+        if (
+          lastAnchorSlot &&
+          lastAnchorSlot.chapterNumber === null &&
+          mergedSlots[insertAt] === lastAnchorSlot
+        ) {
+          insertAt++;
+        }
+      } else {
+        // Smaller than all existing numbered chapters -> place right before the first larger numbered chapter
+        const firstLargerIdx = mergedSlots.findIndex(
+          (slot) => slot.chapterNumber !== null && slot.chapterNumber > inc.chapterNumber!
+        );
+        if (firstLargerIdx !== -1) {
+          insertAt = firstLargerIdx;
+        }
+      }
+    } else if (lastAnchorSlot) {
+      // Unnumbered chapter: place immediately after its incoming neighbor if that neighbor is in the book
+      const anchorIdx = mergedSlots.indexOf(lastAnchorSlot);
+      if (anchorIdx !== -1) {
+        insertAt = anchorIdx + 1;
+      }
+    }
+
+    mergedSlots.splice(insertAt, 0, newSlot);
+
     if (inc.normUrl) exByUrl.set(inc.normUrl, newSlot);
     if (inc.normTitle) exByTitle.set(inc.normTitle, newSlot);
+    if (inc.chapterNumber !== null) exByNum.set(inc.chapterNumber, newSlot);
+
+    lastAnchorSlot = newSlot;
     addedCount++;
   }
 
@@ -403,10 +485,7 @@ export async function smartMergeChaptersIntoBook(params: {
     };
   }
 
-  // Step 4: Sort combined chapter list numerically by extractChapterNumber
-  mergedSlots.sort(compareChaptersByNumber);
-
-  // Step 5: Atomically replace chapters while preserving currentChapterIndex, readChapters, highlights & translations
+  // Step 4: Atomically commit chapters (remapping currentChapterIndex, readChapters, highlights, translations)
   const replacedBook = await FenrirDB.replaceBookChapters(
     bookId,
     mergedSlots.map((slot) => ({
@@ -416,17 +495,17 @@ export async function smartMergeChaptersIntoBook(params: {
     }))
   );
 
-  // Step 6: Stamp sourceUrl metadata onto newly inserted chapters at their exact sorted indices
+  // Step 5: Stamp sourceUrl metadata onto newly inserted chapters at their exact indices
   const newlyAddedWithUrls: Array<{
     chapterIndex: number;
     title: string;
     content: string;
     sourceUrl: string;
   }> = [];
-  mergedSlots.forEach((slot, sortedIdx) => {
+  mergedSlots.forEach((slot, finalIdx) => {
     if (slot.isNewlyAdded && slot.sourceUrl) {
       newlyAddedWithUrls.push({
-        chapterIndex: sortedIdx,
+        chapterIndex: finalIdx,
         title: slot.title,
         content: slot.content,
         sourceUrl: slot.sourceUrl

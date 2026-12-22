@@ -991,9 +991,9 @@ export default function App() {
           showToast(`"${result.title}" (${result.addedCount} bölüm) kütüphaneye eklendi.`);
         } else {
           const msgParts: string[] = [];
-          if (result.addedCount > 0) msgParts.push(`${result.addedCount} yeni bölüm sırayla eklendi`);
-          if (result.updatedCount > 0) msgParts.push(`${result.updatedCount} boş bölüm onarıldı`);
-          if (result.skippedCount > 0) msgParts.push(`${result.skippedCount} mükerrer bölüm atlandı`);
+          if (result.addedCount > 0) msgParts.push(`${result.addedCount} yeni bölüm eklendi`);
+          if (result.updatedCount > 0) msgParts.push(`${result.updatedCount} boş bölüm güncellendi`);
+          if (result.skippedCount > 0) msgParts.push(`${result.skippedCount} mükerrer atlandı`);
           showToast(
             msgParts.length > 0
               ? `"${result.title}": ${msgParts.join(', ')}.`
@@ -1186,9 +1186,9 @@ export default function App() {
         void loadLibrary();
 
         const msgParts: string[] = [];
-        if (res.addedCount > 0) msgParts.push(`${res.addedCount} yeni bölüm sırayla eklendi`);
-        if (res.updatedCount > 0) msgParts.push(`${res.updatedCount} boş bölüm onarıldı`);
-        if (res.skippedCount > 0) msgParts.push(`${res.skippedCount} mükerrer bölüm atlandı`);
+        if (res.addedCount > 0) msgParts.push(`${res.addedCount} yeni bölüm eklendi`);
+        if (res.updatedCount > 0) msgParts.push(`${res.updatedCount} boş bölüm güncellendi`);
+        if (res.skippedCount > 0) msgParts.push(`${res.skippedCount} mükerrer atlandı`);
         showToast(
           msgParts.length > 0
             ? `${msgParts.join(', ')}.`

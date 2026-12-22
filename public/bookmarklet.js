@@ -59,6 +59,18 @@
       .replace(/[ \t\f\v]+/g, ' ')
       .trim();
 
+  const normalizeAsciiTr = (s) =>
+    tx(s)
+      .toLocaleLowerCase('tr-TR')
+      .replace(/ı/g, 'i')
+      .replace(/ğ/g, 'g')
+      .replace(/ü/g, 'u')
+      .replace(/ş/g, 's')
+      .replace(/ö/g, 'o')
+      .replace(/ç/g, 'c')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+
   const mk = (tag, css, parent, text) => {
     const el = document.createElement(tag);
     if (css) el.style.cssText = css;
@@ -71,6 +83,21 @@
     if (!raw) return null;
     const n = Number(String(raw).replace(',', '.').trim());
     return Number.isFinite(n) && n >= 0 ? n : null;
+  };
+
+  const canonicalUrlKey = (rawUrl) => {
+    try {
+      const u = new URL(rawUrl);
+      const path = u.pathname.replace(/\/+$/, '').toLowerCase();
+      return u.origin.toLowerCase() + path + (u.search || '');
+    } catch {
+      return String(rawUrl || '').trim().replace(/\/+$/, '');
+    }
+  };
+
+  const trunc = (str, maxLen) => {
+    const s = tx(str);
+    return s.length > maxLen ? s.slice(0, maxLen - 1) + '…' : s;
   };
 
   /**
@@ -148,16 +175,32 @@
     return null;
   };
 
-  const sortChapterLinksAscending = (arr) =>
-    arr.slice().sort((a, b) => {
-      if (a.n !== null && b.n !== null) {
-        if (a.n !== b.n) return a.n - b.n;
-        return a.order - b.order;
+  /**
+   * Preserves the site's REAL chronological order (keeping unnumbered specials/announcements
+   * right in their original place!) instead of dumping unnumbered chapters to the end.
+   * Only reverses the entire array once when firstNum > lastNum (newest-first listing -> oldest-first).
+   */
+  const orientChronologicalLinks = (rawArr) => {
+    const arr = rawArr.slice();
+    let firstNum = null;
+    let lastNum = null;
+    for (let i = 0; i < arr.length; i++) {
+      if (arr[i].n !== null) {
+        firstNum = arr[i].n;
+        break;
       }
-      if (a.n !== null) return -1;
-      if (b.n !== null) return 1;
-      return a.order - b.order;
-    });
+    }
+    for (let i = arr.length - 1; i >= 0; i--) {
+      if (arr[i].n !== null) {
+        lastNum = arr[i].n;
+        break;
+      }
+    }
+    if (firstNum !== null && lastNum !== null && firstNum > lastNum) {
+      arr.reverse();
+    }
+    return arr;
+  };
 
   const PRIORITY_SELECTORS = [
     '#chapter-content',
@@ -237,6 +280,25 @@
   const GENERIC_CATEGORY_RE =
     /^(ana sayfa|anasayfa|home|novels?|noveller|books?|romanlar|kitaplar|bölümler|bolumler|chapters?|index|kütüphane|kitaplık|kitaplik|library|all novels|tüm romanlar|series|seri|seriler|liste|menu|menü|keşfet|kesfet|explore|sıralama|siralama|ranking|rankings|bildirim|bildirimler|notifications?|profil|profile|giriş|giris|giriş yap|login|kayıt|kayit|kayıt ol|register|ara|arama|search|manga|mangalar|manhwa|webtoon|webtoons|favoriler|favorites|yer imleri|bookmarks?|duyurular|announcements?|son eklenenler|latest|popüler|popular|türler|genres?|discord|destek|bağış|donate)$/i;
 
+  // Shortcut action buttons ("Son Bölüm", "İlk Bölüm", "Okumaya Başla", etc.) that must NEVER overwrite real chapters
+  const SHORTCUT_EXACT_RE =
+    /^(ilk bolum|son bolum|okumaya basla|devam et|okumaya devam et|first chapter|last chapter|latest chapter|read first|read latest|start reading|continue reading|onceki bolum|sonraki bolum|previous|previous chapter|prev|prev chapter|next|next chapter)$/i;
+
+  const SHORTCUT_PREFIX_RE =
+    /^(ilk bolum|son bolum|okumaya basla|devam et|okumaya devam et|first chapter|last chapter|latest chapter|read first|read latest|start reading|continue reading|onceki bolum|sonraki bolum|previous chapter|next chapter)(?:\s*[:\-–—•|·(]|\s+\d|\s*$)/i;
+
+  const isShortcutNavText = (rawText, inChapterContainer) => {
+    const norm = normalizeAsciiTr(rawText)
+      .replace(/[«»‹›→←➔➜▶◀►◄]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!norm) return true;
+    if (SHORTCUT_EXACT_RE.test(norm)) return true;
+    // Outside a real chapter list container, shortcut buttons like "Son Bölüm • 824" or "İlk Bölüm (1)" must be skipped
+    if (!inChapterContainer && SHORTCUT_PREFIX_RE.test(norm)) return true;
+    return false;
+  };
+
   const PURE_CHAPTER_RE =
     /^(bölüm|bolum|chapter|ch\.?|blm\.?|episode|ep\.?|part|kısım|cilt)\s*#?\d+(\s*[:.\-–—]\s*.*)?$/i;
 
@@ -303,7 +365,7 @@
       currentPath
     );
 
-    // 1. On TOC / novel detail pages, prefer real H1 / novel-title first (avoids picking "Noveller" breadcrumb!)
+    // 1. On TOC / novel detail pages, prefer real H1 / novel-title first
     if (!isChapterPageUrl) {
       const primaryEls = doc.querySelectorAll(PRIMARY_BOOK_TITLE_SELECTORS);
       for (let i = 0; i < primaryEls.length; i++) {
@@ -314,7 +376,7 @@
       }
     }
 
-    // 2. Check breadcrumbs / novel-title links (strictly ignoring generic categories like "Noveller", "Romanlar", "Home")
+    // 2. Check breadcrumbs / novel-title links (ignoring generic categories)
     const crumbEls = doc.querySelectorAll(BREADCRUMB_BOOK_SELECTORS);
     for (let i = 0; i < crumbEls.length; i++) {
       const el = crumbEls[i];
@@ -339,7 +401,11 @@
             ) {
               continue;
             }
-            if (/^\/?(novels?|noveller|romanlar|seriler|books?|kitaplar|manga|kesfet|siralama|kitaplik)?$/i.test(linkPath)) {
+            if (
+              /^\/?(novels?|noveller|romanlar|seriler|books?|kitaplar|manga|kesfet|siralama|kitaplik)?$/i.test(
+                linkPath
+              )
+            ) {
               continue;
             }
           } catch {
@@ -377,6 +443,118 @@
     return extractTitleFromSlug(pageUrl);
   };
 
+  /**
+   * Cleans a chapter list anchor title by removing inner date/time/badge nodes and stripping
+   * leading list badges (`BLM 829`) and trailing relative dates (`2 gün önce`, `3 days ago`, etc.).
+   */
+  const cleanChapterTitleText = (rawText) => {
+    let s = tx(rawText);
+    if (!s) return '';
+
+    // Strip trailing relative timestamps & dates (repeat in case multiple badges exist)
+    for (let pass = 0; pass < 3; pass++) {
+      const next = s
+        .replace(
+          /\s*[•·|\-–—]?\s*\d+\s+(?:saniye|sn|dakika|dk|saat|gün|gun|hafta|ay|yıl|yil|second|sec|minute|min|hour|hr|day|week|wk|month|mo|year|yr)s?\s*(?:önce|once|ago)\s*$/i,
+          ''
+        )
+        .replace(
+          /\s*[•·|\-–—]?\s*(?:az önce|az once|bugün|bugun|dün|dun|just now|today|yesterday)\s*$/i,
+          ''
+        )
+        .replace(
+          /\s*[•·|\-–—]?\s*(?:\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|\d{4}[./-]\d{1,2}[./-]\d{1,2})\s*$/i,
+          ''
+        )
+        .replace(
+          /\s*[•·|\-–—]?\s*(?:ocak|şubat|subat|mart|nisan|mayıs|mayis|haziran|temmuz|ağustos|agustos|eylül|eylul|ekim|kasım|kasim|aralık|aralik|jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-zğüşıöç]*\s+\d{1,2}(?:,?\s*\d{2,4})?\s*$/i,
+          ''
+        )
+        .replace(/\s*[•·|\-–—]\s*(?:yeni|new|hot|free|ücretsiz|ucretsiz)\s*$/i, '')
+        .replace(/\s*[•·|]\s*$/, '')
+        .trim();
+      if (next === s || next.length < 2) break;
+      s = next;
+    }
+
+    // Strip leading list counter badge (`BLM 829 Bölüm 824: Elbette...` -> `Bölüm 824: Elbette...`,
+    // `BLM 412 Kurabiyelerle İyileşti` -> `Kurabiyelerle İyileşti`), ONLY when meaningful title follows
+    const strippedBlm = s.replace(
+      /^(?:blm\.?\s*#?\d+(?:[.,]\d+)?)\s*[-–—:|•·]?\s+(?=\S{2,})/i,
+      ''
+    );
+    if (strippedBlm && strippedBlm.length >= 2) {
+      s = strippedBlm.trim();
+    }
+
+    // Also strip leading standalone numeric index badge when followed by explicit `Bölüm/Chapter` label
+    // e.g. `829 Bölüm 824: Elbette...` -> `Bölüm 824: Elbette...`
+    const strippedIdx = s.replace(
+      /^\d+\s*[-–—:|•·]?\s+(?=(?:bölüm|bolum|chapter|ch\.?|episode|ep\.?)\s*#?\d+)/i,
+      ''
+    );
+    if (strippedIdx && strippedIdx.length >= 2) {
+      s = strippedIdx.trim();
+    }
+
+    return tx(s);
+  };
+
+  const extractCleanAnchorTitle = (a) => {
+    try {
+      const clone = a.cloneNode(true);
+      const metaNodes = clone.querySelectorAll(
+        'time,[class*="date" i],[class*="time" i],[class*="ago" i],[class*="views" i],[class*="view-count" i],[class*="release" i],svg'
+      );
+      for (let i = 0; i < metaNodes.length; i++) {
+        if (metaNodes[i].parentNode) metaNodes[i].parentNode.removeChild(metaNodes[i]);
+      }
+
+      // Separate block/flex children with spaces so spans don't glue together (`BLM 829Bölüm 824`)
+      const childEls = clone.querySelectorAll('span,div,p,small,strong,em,b');
+      for (let i = 0; i < childEls.length; i++) {
+        const el = childEls[i];
+        const rawPiece = tx(el.textContent);
+        if (
+          /^(?:\d+\s+(?:saniye|dakika|saat|gün|gun|hafta|ay|yıl|yil|second|minute|hour|day|week|month|year)s?\s*(?:önce|once|ago)|az önce|dün|bugün|yesterday|today|just now)$/i.test(
+            rawPiece
+          )
+        ) {
+          if (el.parentNode) el.parentNode.removeChild(el);
+          continue;
+        }
+        el.insertAdjacentText && el.insertAdjacentText('beforebegin', ' ');
+        el.insertAdjacentText && el.insertAdjacentText('afterend', ' ');
+      }
+
+      const cleanedFromClone = cleanChapterTitleText(clone.textContent || '');
+      if (cleanedFromClone.length >= 2) return cleanedFromClone;
+    } catch {
+      // Fallback to plain textContent cleaning
+    }
+
+    return cleanChapterTitleText(a.textContent || a.getAttribute('title') || '');
+  };
+
+  const scoreChapterTitle = (title, inChapterContainer) => {
+    const s = tx(title);
+    if (!s) return -1000;
+    if (isShortcutNavText(s, false) || GENERIC_CATEGORY_RE.test(s)) return -1000;
+
+    let score = 0;
+    if (/^(?:bölüm|bolum|chapter|ch\.?|episode|ep\.?)\s*#?\d+/i.test(s)) score += 60;
+    else if (/(?:bölüm|bolum|chapter|ch\.?|episode|ep\.?)\s*#?\d+/i.test(s)) score += 40;
+
+    // Bonus for descriptive subtitle (`Bölüm 824: Elbette...`)
+    if (/[:\-–—]\s*[a-zA-Z\u00c0-\u024f]{3,}/.test(s)) score += 25;
+    if (inChapterContainer) score += 20;
+    score += Math.min(s.length, 70) * 0.35;
+
+    // Slight penalty if relative date or BLM badge remained
+    if (/\b(?:gün önce|hafta önce|ay önce|days? ago|blm\s+\d+)\b/i.test(s)) score -= 25;
+    return score;
+  };
+
   const extractChapterTitle = (doc, fallbackTitle, bookTitle) => {
     const selectors = [
       '.chapter-title',
@@ -393,20 +571,21 @@
       for (let i = 0; i < els.length; i++) {
         const el = els[i];
         if (el.closest('header,nav,footer,.sidebar,.menu,.navbar')) continue;
-        const t = tx(el.textContent);
+        const t = cleanChapterTitleText(el.textContent || '');
         if (!t || t.length < 2 || t.length > 180) continue;
         if (normalizedBook && t.toLowerCase() === normalizedBook) continue;
+        if (isShortcutNavText(t, false)) continue;
         return t;
       }
     }
 
-    const fb = tx(fallbackTitle);
-    if (fb) return fb;
+    const fb = cleanChapterTitleText(fallbackTitle || '');
+    if (fb && !isShortcutNavText(fb, false)) return fb;
 
     const dt = tx(doc.title);
     if (dt) {
       const m = dt.match(/((?:bölüm|bolum|chapter|ch\.?)\s*#?\d+[^|–—]*)/i);
-      if (m && m[1]) return tx(m[1]);
+      if (m && m[1]) return cleanChapterTitleText(m[1]);
       return dt.slice(0, 120);
     }
     return 'Bölüm';
@@ -589,7 +768,11 @@
     /\/(tag|tags|etiket|category|genre|genres|turler|author|yazar|login|giris|register|kayit|feed|rss|search|ara|arama|contact|iletisim|privacy|about|hakkimizda|comments|yorumlar|share|library|kitaplik|kesfet|explore|siralama|ranking|notifications|bildirim|profil|profile|facebook|twitter|instagram|discord|bookmarks)(\/|$)/i;
 
   const isPaginationAnchor = (a, linkText) => {
-    if (a.closest('.pagination,.page-numbers,[class*="paginat"],[class*="pager"],[aria-label*="page" i]')) {
+    if (
+      a.closest(
+        '.pagination,.page-numbers,[class*="paginat"],[class*="pager"],[aria-label*="page" i]'
+      )
+    ) {
       return true;
     }
     if (/^(«|»|‹|›|önceki|sonraki|prev(ious)?|next|ilk|son|first|last|\d{1,3})$/i.test(linkText)) {
@@ -600,7 +783,8 @@
 
   const discoverLinksFromDoc = (doc, pageUrlStr) => {
     const baseUrl = new URL(pageUrlStr);
-    const seen = new Set();
+    const currentPageKey = canonicalUrlKey(baseUrl.origin + baseUrl.pathname + baseUrl.search);
+    const pageMap = new Map();
     const res = [];
     const anchors = doc.querySelectorAll('a[href]');
 
@@ -608,7 +792,12 @@
       const a = anchors[i];
       if (a.closest('#obl_bm')) continue;
       const href = (a.getAttribute('href') || '').trim();
-      if (!href || href[0] === '#' || href.startsWith('javascript:') || href.startsWith('mailto:')) {
+      if (
+        !href ||
+        href[0] === '#' ||
+        href.startsWith('javascript:') ||
+        href.startsWith('mailto:')
+      ) {
         continue;
       }
       let parsed;
@@ -625,64 +814,115 @@
       }
       parsed.hash = '';
       const canonical = parsed.href;
-      if (canonical === baseUrl.origin + baseUrl.pathname + baseUrl.search || seen.has(canonical)) {
-        continue;
-      }
-
-      const linkText = tx(a.textContent || a.getAttribute('title') || '');
-      if (!linkText || linkText.length > 180) continue;
-      if (GENERIC_CATEGORY_RE.test(linkText)) continue;
-      if (excludePathRe.test(parsed.pathname.toLowerCase())) continue;
-      if (isPaginationAnchor(a, linkText)) continue;
-      if (a.closest('header,nav,footer,.menu,.navbar,.sidebar,.social,[role="navigation"]')) {
-        continue;
-      }
+      const urlKey = canonicalUrlKey(canonical);
+      if (urlKey === currentPageKey) continue;
 
       const inChapterContainer = Boolean(
         a.closest(
           '.chapter-list,.list-chapter,.chapters-list,.wp-manga-chapter,[id="chapterlist"],.eplister,.chapter-item,.chapters'
         )
       );
+
+      const rawText = tx(a.textContent || a.getAttribute('title') || '');
+      if (!rawText || rawText.length > 240) continue;
+      // Reject shortcut buttons ("Son Bölüm", "İlk Bölüm", "Okumaya Başla", etc.) BEFORE anything else
+      if (isShortcutNavText(rawText, inChapterContainer)) continue;
+      if (GENERIC_CATEGORY_RE.test(rawText)) continue;
+      if (excludePathRe.test(parsed.pathname.toLowerCase())) continue;
+      if (isPaginationAnchor(a, rawText)) continue;
+      if (a.closest('header,nav,footer,.menu,.navbar,.sidebar,.social,[role="navigation"]')) {
+        continue;
+      }
+
+      const linkText = extractCleanAnchorTitle(a);
+      if (!linkText || linkText.length > 180) continue;
+      if (isShortcutNavText(linkText, inChapterContainer)) continue;
+      if (GENERIC_CATEGORY_RE.test(linkText)) continue;
+
       const looksLikeChapter =
+        chapterTextRe.test(rawText) ||
         chapterTextRe.test(linkText) ||
         chapterPathRe.test(parsed.pathname) ||
         (inChapterContainer && linkText.length >= 2);
 
-      if (looksLikeChapter) {
-        seen.add(canonical);
-        const chNum = extractChapterNumber(linkText, canonical);
-        res.push({
-          u: canonical,
-          t: linkText,
-          n: chNum,
-          order: res.length
-        });
+      if (!looksLikeChapter) continue;
+
+      const chNum = extractChapterNumber(linkText, canonical);
+      const titleScore = scoreChapterTitle(linkText, inChapterContainer);
+      const existing = pageMap.get(urlKey);
+
+      if (existing) {
+        // Smart URL deduplication: upgrade title if the later occurrence is more descriptive
+        if (
+          titleScore > existing.score ||
+          (titleScore === existing.score && linkText.length > existing.t.length)
+        ) {
+          existing.t = linkText;
+          existing.n = chNum;
+          existing.score = titleScore;
+          existing.inList = existing.inList || inChapterContainer;
+        }
+        continue;
       }
+
+      const entry = {
+        key: urlKey,
+        u: canonical,
+        t: linkText,
+        n: chNum,
+        score: titleScore,
+        inList: inChapterContainer,
+        order: res.length
+      };
+      pageMap.set(urlKey, entry);
+      res.push(entry);
     }
 
     return res;
   };
 
-  // Deduplicated Map-backed collector + ascending chapterNumber sort
+  // Deduplicated Map-backed collector preserving the site's REAL chronological order
+  // (never dumping unnumbered chapters to the end!)
   let seqCounter = 0;
   const collectedMap = new Map();
   let links = [];
+  let userReversed = false;
+
+  const rebuildLinksFromCollector = () => {
+    const rawOrdered = Array.from(collectedMap.values()).sort((a, b) => a.order - b.order);
+    const oriented = orientChronologicalLinks(rawOrdered);
+    if (userReversed) oriented.reverse();
+    links = oriented;
+  };
 
   const mergeDiscoveredIntoCollector = (items) => {
     let added = 0;
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
-      if (!collectedMap.has(it.u)) {
-        collectedMap.set(it.u, {
+      const existing = collectedMap.get(it.key);
+      if (!existing) {
+        collectedMap.set(it.key, {
+          key: it.key,
           u: it.u,
           t: it.t,
           n: it.n,
+          score: it.score,
+          inList: it.inList,
           order: seqCounter++
         });
         added++;
+      } else if (
+        it.score > existing.score ||
+        (it.score === existing.score && it.t.length > existing.t.length)
+      ) {
+        // Smart URL deduplication across pages/containers: always keep the richer real chapter title
+        existing.t = it.t;
+        existing.n = it.n;
+        existing.score = it.score;
+        existing.inList = existing.inList || it.inList;
       }
     }
-    links = sortChapterLinksAscending(Array.from(collectedMap.values()));
+    rebuildLinksFromCollector();
     return added;
   };
 
@@ -922,7 +1162,73 @@
 
   const getCurrentPageChapterSignature = () => {
     const currentList = discoverLinksFromDoc(document, location.href);
-    return currentList.map((x) => x.u).join('|');
+    return currentList.map((x) => x.key).join('|');
+  };
+
+  const wait = (ms) => new Promise((resolve) => window.setTimeout(resolve, ms));
+
+  /**
+   * Fetches a single chapter with automatic retry (up to 2 retries = 3 total attempts)
+   * when HTTP fails (429/5xx/network) or extracted text is shorter than 80 chars.
+   */
+  const fetchChapterWithRetry = async (item, effectiveBookTitle, parser, onRetry) => {
+    const MAX_RETRIES = 2;
+    let lastReason = 'Bilinmeyen hata';
+
+    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+      try {
+        const resp = await fetch(item.u, { credentials: 'include' });
+        if (!resp.ok) {
+          lastReason = 'HTTP ' + resp.status;
+          if (attempt < MAX_RETRIES) {
+            if (onRetry) onRetry(attempt + 1, lastReason);
+            await wait(resp.status === 429 ? 2000 : 1200);
+            continue;
+          }
+          return { ok: false, reason: lastReason };
+        }
+
+        const html = await resp.text();
+        const parsedDoc = parser.parseFromString(html, 'text/html');
+        const extracted = extractChapter(parsedDoc, item.u, item.t, effectiveBookTitle);
+
+        if (!extracted.content || extracted.content.length < 80) {
+          lastReason = 'Metin kısa (' + (extracted.content ? extracted.content.length : 0) + ' kar.)';
+          if (attempt < MAX_RETRIES) {
+            if (onRetry) onRetry(attempt + 1, lastReason);
+            await wait(1200);
+            continue;
+          }
+          return { ok: false, reason: lastReason };
+        }
+
+        const candidateTitle =
+          item.t && !isShortcutNavText(item.t, false) ? item.t : extracted.title;
+        const finalTitle = cleanChapterTitleText(candidateTitle) || extracted.title || 'Bölüm';
+        const resolvedNum =
+          item.n !== null ? item.n : extractChapterNumber(finalTitle, item.u);
+
+        return {
+          ok: true,
+          chapter: {
+            title: finalTitle,
+            content: extracted.content,
+            chapterNumber: resolvedNum,
+            sourceUrl: item.u
+          }
+        };
+      } catch (err) {
+        lastReason = err && err.message ? String(err.message) : 'Ağ hatası';
+        if (attempt < MAX_RETRIES) {
+          if (onRetry) onRetry(attempt + 1, lastReason);
+          await wait(1200);
+          continue;
+        }
+        return { ok: false, reason: lastReason };
+      }
+    }
+
+    return { ok: false, reason: lastReason };
   };
 
   // Build clean OBLIVION overlay UI (zero innerHTML)
@@ -940,7 +1246,7 @@
 
   const card = mk(
     'div',
-    'width:100%;max-width:400px;max-height:92vh;overflow-y:auto;background:#12101e;' +
+    'width:100%;max-width:410px;max-height:92vh;overflow-y:auto;background:#12101e;' +
       border +
       'border-radius:16px;padding:14px;display:flex;flex-direction:column;gap:10px;box-shadow:0 16px 48px rgba(0,0,0,.7)',
     root
@@ -981,12 +1287,12 @@
     'div',
     'font-size:12px;color:#cbd5e1;line-height:1.45;background:#09080e;' +
       border +
-      'border-radius:10px;padding:8px 10px',
+      'border-radius:10px;padding:8px 10px;word-break:break-word',
     card,
     currentChapter.content.length >= 100
       ? 'Hazır: ' + currentChapter.title + ' (~' + currentWordCount + ' kelime)'
       : links.length > 0
-        ? 'İçindekiler algılandı (' + links.length + ' bölüm · 1→N sıralı).'
+        ? 'İçindekiler algılandı (' + links.length + ' bölüm · kronolojik sırada).'
         : 'Uyarı: Bölüm metni sayfada henüz yüklenmemiş, sayfa tam açıldıktan sonra tekrar deneyin.'
   );
 
@@ -1044,7 +1350,12 @@
     if (root.parentNode) root.parentNode.removeChild(root);
   };
 
-  if (links.length > 0 || findSpaNextButton() || findLoadMoreButton() || findNextUrlInDoc(document, location.href)) {
+  if (
+    links.length > 0 ||
+    findSpaNextButton() ||
+    findLoadMoreButton() ||
+    findNextUrlInDoc(document, location.href)
+  ) {
     const batchHeaderRow = mk(
       'div',
       'display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:6px;border-top:1px solid #2a2442',
@@ -1079,8 +1390,40 @@
     );
     startInput.type = 'number';
     endInput.type = 'number';
+    startInput.min = '1';
+    endInput.min = '1';
     startInput.value = '1';
     endInput.value = String(Math.max(1, links.length));
+
+    // Live range preview so user always sees exact first & last chapter title before downloading
+    const rangePreviewEl = mk(
+      'div',
+      'font-size:11px;color:#c4b5fd;background:#0f0d1a;border:1px solid #2a2442;border-radius:8px;padding:6px 8px;line-height:1.35;word-break:break-word',
+      card,
+      ''
+    );
+
+    const updateRangePreview = () => {
+      if (!links.length) {
+        rangePreviewEl.textContent = 'Seçilen (0 bölüm): Bölüm linki bulunamadı.';
+        return;
+      }
+      const s = Math.max(1, Math.min(links.length, Number(startInput.value) || 1));
+      const e = Math.max(s, Math.min(links.length, Number(endInput.value) || links.length));
+      const count = e - s + 1;
+      const firstTitle = trunc(links[s - 1].t, 44);
+      const lastTitle = trunc(links[e - 1].t, 44);
+      rangePreviewEl.textContent =
+        count === 1
+          ? 'Seçilen (1 bölüm): ' + firstTitle
+          : 'Seçilen (' + count + ' bölüm): ' + firstTitle + ' → ' + lastTitle;
+    };
+
+    startInput.addEventListener('input', updateRangePreview);
+    startInput.addEventListener('change', updateRangePreview);
+    endInput.addEventListener('input', updateRangePreview);
+    endInput.addEventListener('change', updateRangePreview);
+    updateRangePreview();
 
     const batchRow = mk('div', 'display:flex;gap:8px', card);
     const revBtn = mk(
@@ -1099,6 +1442,13 @@
     );
     goBtn.type = 'button';
 
+    // Container for post-download actions (Retry Failed / Send to OBLIVION / Download .json)
+    const batchActionsBox = mk('div', 'display:none;flex-direction:column;gap:6px', card);
+
+    const clearNodeChildren = (node) => {
+      while (node.firstChild) node.removeChild(node.firstChild);
+    };
+
     const syncLinkCountsUi = () => {
       batchHeadingEl.textContent = 'Toplu Bölüm İndir (' + links.length + ' link bulundu)';
       subtitleEl.textContent =
@@ -1109,9 +1459,8 @@
         links.length +
         ' bölüm linki';
       endInput.value = String(Math.max(1, links.length));
+      updateRangePreview();
     };
-
-    const wait = (ms) => new Promise((resolve) => window.setTimeout(resolve, ms));
 
     scanAllBtn.onclick = async () => {
       if (running) return;
@@ -1134,13 +1483,14 @@
       let emptyStreak = 0;
 
       const updateScanProgress = (label) => {
-        const pageTag = totalPagesHint > 1 ? 'Sayfa ' + pageNum + '/' + totalPagesHint : 'Sayfa ' + pageNum;
-        statusEl.textContent = pageTag + ' · ' + links.length + ' bölüm' + (label ? ' (' + label + ')' : '');
+        const pageTag =
+          totalPagesHint > 1 ? 'Sayfa ' + pageNum + '/' + totalPagesHint : 'Sayfa ' + pageNum;
+        statusEl.textContent =
+          pageTag + ' · ' + links.length + ' bölüm' + (label ? ' (' + label + ')' : '');
         syncLinkCountsUi();
       };
 
       try {
-        // Re-scan current page first
         mergeDiscoveredIntoCollector(discoverLinksFromDoc(document, location.href));
         updateScanProgress('taranıyor');
 
@@ -1175,7 +1525,7 @@
             if (!stopScan && nextUrl) await wait(250);
           }
         } else {
-          // Mode 3 check first if Load More exists without page numbers, else Mode 2 SPA button pagination
+          // Mode 2: SPA button pagination / Mode 3: Load More
           let loadMoreBtn = findLoadMoreButton();
           let spaNextBtn = findSpaNextButton();
 
@@ -1191,7 +1541,6 @@
                 break;
               }
 
-              // Wait up to 4s (150ms interval) for chapter list DOM to update
               let changed = false;
               for (let tick = 0; tick < 27; tick++) {
                 if (stopScan) break;
@@ -1263,18 +1612,169 @@
         syncLinkCountsUi();
         if (stopScan) {
           statusEl.textContent =
-            'Tarama durduruldu · ' + links.length + ' bölüm 1→N sırasıyla hazır.';
+            'Tarama durduruldu · ' + links.length + ' bölüm kronolojik sırada hazır.';
         } else if (pageNum > 1) {
           statusEl.textContent =
-            'Tarama tamamlandı (' + pageNum + ' sayfa) · ' + links.length + ' bölüm 1→N sırasıyla hazır.';
+            'Tarama tamamlandı (' +
+            pageNum +
+            ' sayfa) · ' +
+            links.length +
+            ' bölüm kronolojik sırada hazır.';
         }
       }
     };
 
     revBtn.onclick = () => {
       if (!running && !scanningPages) {
+        userReversed = !userReversed;
         links.reverse();
-        statusEl.textContent = 'Sıra ters çevrildi. İlk: ' + (links[0] ? links[0].t : '-');
+        updateRangePreview();
+        statusEl.textContent =
+          'Sıra ters çevrildi. İlk: ' + (links[0] ? trunc(links[0].t, 52) : '-');
+      }
+    };
+
+    // Persistent batch session slots so failed chapters can be retried and inserted in exact place
+    let activeBatchSlots = [];
+    let activeBookTitle = detectedBookTitle;
+
+    const renderBatchOutcome = (autoDownloadIfComplete) => {
+      clearNodeChildren(batchActionsBox);
+      if (!activeBatchSlots.length) {
+        batchActionsBox.style.display = 'none';
+        return;
+      }
+
+      const totalReq = activeBatchSlots.length;
+      const succeeded = [];
+      const failedSlots = [];
+      for (let i = 0; i < activeBatchSlots.length; i++) {
+        const slot = activeBatchSlots[i];
+        if (slot.chapter) succeeded.push(slot.chapter);
+        else failedSlots.push(slot);
+      }
+
+      const buildBatchPkg = () => ({
+        format: 'fenrir-novel-package',
+        version: 2,
+        title: tx(bookTitleInput.value) || activeBookTitle,
+        author: location.hostname.replace(/^www\./i, ''),
+        sourceUrl: location.href,
+        lastScrapedChapterUrl: succeeded.length ? succeeded[succeeded.length - 1].sourceUrl : location.href,
+        createdAt: Date.now(),
+        chapters: succeeded
+      });
+
+      if (failedSlots.length === 0) {
+        statusEl.textContent = totalReq + '/' + totalReq + ' bölüm eksiksiz indirildi.';
+        if (autoDownloadIfComplete && succeeded.length > 0) {
+          downloadPackage(buildBatchPkg());
+        }
+      } else {
+        const maxNames = 6;
+        const failedNames = failedSlots
+          .slice(0, maxNames)
+          .map((s) => trunc(s.item.t, 36))
+          .join(', ');
+        const extraSuffix =
+          failedSlots.length > maxNames ? ' (+' + (failedSlots.length - maxNames) + ' diğer)' : '';
+        statusEl.textContent =
+          succeeded.length +
+          '/' +
+          totalReq +
+          ' bölüm indi · Başarısız (' +
+          failedSlots.length +
+          '): ' +
+          failedNames +
+          extraSuffix;
+      }
+
+      batchActionsBox.style.display = 'flex';
+
+      if (failedSlots.length > 0) {
+        const retryBtn = mk(
+          'button',
+          ctrl + 'border:none;background:#f59e0b;color:#1c1917;font-weight:700;cursor:pointer',
+          batchActionsBox,
+          'Eksikleri Tekrar Dene (' + failedSlots.length + ')'
+        );
+        retryBtn.type = 'button';
+        retryBtn.onclick = async () => {
+          if (running || scanningPages) return;
+          running = true;
+          stopped = false;
+          goBtn.textContent = 'Durdur ve Kaydet';
+          goBtn.style.background = '#dc2626';
+          goBtn.style.color = '#fff';
+          retryBtn.disabled = true;
+          retryBtn.style.opacity = '0.6';
+
+          const parser = new DOMParser();
+          const effTitle = tx(bookTitleInput.value) || activeBookTitle;
+          for (let i = 0; i < failedSlots.length; i++) {
+            if (stopped) break;
+            const slot = failedSlots[i];
+            statusEl.textContent =
+              'Tekrar deneniyor ' + (i + 1) + '/' + failedSlots.length + ': ' + slot.item.t;
+            const result = await fetchChapterWithRetry(
+              slot.item,
+              effTitle,
+              parser,
+              (retryNo, reason) => {
+                statusEl.textContent =
+                  'Tekrar ' +
+                  (i + 1) +
+                  '/' +
+                  failedSlots.length +
+                  ' (deneme ' +
+                  (retryNo + 1) +
+                  '/3 · ' +
+                  reason +
+                  '): ' +
+                  slot.item.t;
+              }
+            );
+            if (result.ok) {
+              slot.chapter = result.chapter;
+              slot.reason = '';
+            } else {
+              slot.reason = result.reason;
+            }
+            if (i < failedSlots.length - 1 && !stopped) await wait(350);
+          }
+
+          running = false;
+          goBtn.textContent = 'Bölümleri İndir';
+          goBtn.style.background = '#10b981';
+          goBtn.style.color = '#052e16';
+          renderBatchOutcome(false);
+        };
+      }
+
+      if (succeeded.length > 0) {
+        const actionRow = mk('div', 'display:flex;gap:8px', batchActionsBox);
+        if (APP_ORIGIN) {
+          const sendBatchBtn = mk(
+            'button',
+            ctrl + 'flex:2;border:none;background:#8b5cf6;color:#fff;font-weight:700;cursor:pointer',
+            actionRow,
+            succeeded.length + " Bölümü OBLIVION'a Gönder"
+          );
+          sendBatchBtn.type = 'button';
+          sendBatchBtn.onclick = () => sendPackageToOblivion(buildBatchPkg(), statusEl);
+        }
+
+        const dlBatchBtn = mk(
+          'button',
+          ctrl + border + 'flex:1;background:#1d1930;color:' + fg + ';font-weight:600;cursor:pointer',
+          actionRow,
+          '.json İndir (' + succeeded.length + ')'
+        );
+        dlBatchBtn.type = 'button';
+        dlBatchBtn.onclick = () => {
+          downloadPackage(buildBatchPkg());
+          statusEl.textContent = succeeded.length + ' bölüm .fenrir.json olarak indirildi.';
+        };
       }
     };
 
@@ -1286,53 +1786,65 @@
         return;
       }
 
-      const startIdx = Math.max(1, Number(startInput.value) || 1);
-      const endIdx = Math.min(links.length, Math.max(startIdx, Number(endInput.value) || links.length));
+      const startIdx = Math.max(1, Math.min(links.length, Number(startInput.value) || 1));
+      const endIdx = Math.min(
+        links.length,
+        Math.max(startIdx, Number(endInput.value) || links.length)
+      );
       const targets = links.slice(startIdx - 1, endIdx);
       if (!targets.length) return;
 
       running = true;
       stopped = false;
+      clearNodeChildren(batchActionsBox);
+      batchActionsBox.style.display = 'none';
       goBtn.textContent = 'Durdur ve Kaydet';
       goBtn.style.background = '#dc2626';
       goBtn.style.color = '#fff';
 
-      const chaptersOut = [];
-      const parser = new DOMParser();
-      let failCount = 0;
-      let shortCount = 0;
-      const effectiveBookTitle = tx(bookTitleInput.value) || detectedBookTitle;
+      activeBookTitle = tx(bookTitleInput.value) || detectedBookTitle;
+      activeBatchSlots = targets.map((item, idx) => ({
+        slotIndex: idx,
+        item,
+        chapter: null,
+        reason: ''
+      }));
 
-      for (let i = 0; i < targets.length; i++) {
-        if (stopped) break;
-        const item = targets[i];
-        statusEl.textContent = i + 1 + '/' + targets.length + ': ' + item.t;
-        try {
-          let resp = await fetch(item.u, { credentials: 'include' });
-          if (resp.status === 429) {
-            await wait(3000);
-            resp = await fetch(item.u, { credentials: 'include' });
-          }
-          if (!resp.ok) throw new Error(String(resp.status));
-          const parsedDoc = parser.parseFromString(await resp.text(), 'text/html');
-          const extracted = extractChapter(parsedDoc, item.u, item.t, effectiveBookTitle);
-          if (extracted.content.length < 100) {
-            shortCount++;
-          } else {
-            const finalTitle = item.t || extracted.title;
-            const resolvedNum =
-              item.n !== null ? item.n : extractChapterNumber(finalTitle, item.u);
-            chaptersOut.push({
-              title: finalTitle,
-              content: extracted.content,
-              chapterNumber: resolvedNum,
-              sourceUrl: item.u
-            });
-          }
-        } catch {
-          failCount++;
+      const parser = new DOMParser();
+
+      for (let i = 0; i < activeBatchSlots.length; i++) {
+        if (stopped) {
+          activeBatchSlots[i].reason = 'Durduruldu';
+          continue;
         }
-        if (i < targets.length - 1 && !stopped) await wait(450);
+        const slot = activeBatchSlots[i];
+        statusEl.textContent = i + 1 + '/' + activeBatchSlots.length + ': ' + slot.item.t;
+        const result = await fetchChapterWithRetry(
+          slot.item,
+          activeBookTitle,
+          parser,
+          (retryNo, reason) => {
+            statusEl.textContent =
+              i +
+              1 +
+              '/' +
+              activeBatchSlots.length +
+              ' (yeniden deneme ' +
+              retryNo +
+              '/2 · ' +
+              reason +
+              '): ' +
+              slot.item.t;
+          }
+        );
+
+        if (result.ok) {
+          slot.chapter = result.chapter;
+        } else {
+          slot.reason = result.reason;
+        }
+
+        if (i < activeBatchSlots.length - 1 && !stopped) await wait(350);
       }
 
       running = false;
@@ -1340,39 +1852,7 @@
       goBtn.style.background = '#10b981';
       goBtn.style.color = '#052e16';
 
-      if (chaptersOut.length > 0) {
-        const pkg = {
-          format: 'fenrir-novel-package',
-          version: 2,
-          title: effectiveBookTitle,
-          author: location.hostname.replace(/^www\./i, ''),
-          sourceUrl: location.href,
-          lastScrapedChapterUrl: chaptersOut[chaptersOut.length - 1].sourceUrl,
-          createdAt: Date.now(),
-          chapters: chaptersOut
-        };
-        downloadPackage(pkg);
-        statusEl.textContent =
-          chaptersOut.length +
-          ' bölüm .fenrir.json olarak indirildi' +
-          (shortCount ? ' (' + shortCount + ' boş/kısa atlandı)' : '') +
-          (failCount ? ' (' + failCount + ' hata)' : '') +
-          '.';
-
-        if (APP_ORIGIN) {
-          const sendBatchBtn = mk(
-            'button',
-            ctrl + 'border:none;background:#8b5cf6;color:#fff;font-weight:700;cursor:pointer',
-            card,
-            'İndirilen ' + chaptersOut.length + " Bölümü OBLIVION'a Gönder"
-          );
-          sendBatchBtn.type = 'button';
-          sendBatchBtn.onclick = () => sendPackageToOblivion(pkg, statusEl);
-        }
-      } else {
-        statusEl.textContent =
-          'Geçerli bölüm metni çekilemedi (' + shortCount + ' boş, ' + failCount + ' hata).';
-      }
+      renderBatchOutcome(true);
     };
   }
 
