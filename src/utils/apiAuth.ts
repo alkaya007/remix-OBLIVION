@@ -63,7 +63,11 @@ function isGeminiAiEndpoint(input?: RequestInfo | URL | string): boolean {
       : input instanceof URL
       ? input.pathname
       : input.url;
-  if (rawUrl.includes('/api/tts/free')) {
+  if (
+    rawUrl.includes('/api/tts/free') ||
+    rawUrl.includes('/api/v2/translate/instant') ||
+    rawUrl.includes('/api/summary/status')
+  ) {
     return false;
   }
   return (

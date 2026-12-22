@@ -620,11 +620,12 @@ export async function testLocalGeminiKeyConnection(id: string): Promise<GeminiKe
   const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
   try {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(
-      rec.key
-    )}`;
+    const endpoint = 'https://generativelanguage.googleapis.com/v1beta/models';
     const res = await fetch(endpoint, {
       method: 'GET',
+      headers: {
+        'x-goog-api-key': rec.key
+      },
       signal: controller.signal
     });
     const elapsedMs = Math.max(
@@ -836,17 +837,12 @@ export function applyServerKeyEvents(sentKeys: string[], events: ServerKeyEvent[
       rec.recent429Count = isRepeatedWithinWindow ? (rec.recent429Count || 0) + 1 : 1;
       rec.lastErrorAt = now;
 
-      // Second quick 429 on the same key indicates exhausted daily RPD rather than short RPM burst
+      // Transient RPM 429s should only trigger short cooldown; daily lock is reserved for explicit daily_exhausted events
       const waitSec =
         typeof ev.retryAfterSec === 'number' && ev.retryAfterSec >= 10 && ev.retryAfterSec <= 300
           ? Math.ceil(ev.retryAfterSec)
           : RPM_COOLDOWN_DEFAULT_SEC;
-      if (rec.recent429Count >= 2) {
-        rec.cooldownUntil = 0;
-        rec.dailyResetAt = getNextTrtResetAt(now);
-      } else {
-        rec.cooldownUntil = now + waitSec * 1000;
-      }
+      rec.cooldownUntil = now + waitSec * 1000;
       if (primaryKeyId === rec.id) primaryKeyId = null;
       try {
         recordApiTelemetry({
@@ -855,7 +851,7 @@ export function applyServerKeyEvents(sentKeys: string[], events: ServerKeyEvent[
           statusCode: 429,
           errorMessage: ev.reason || 'Kota soğuması (429)',
           cooldownMs: waitSec * 1000,
-          forceExhausted: rec.recent429Count >= 2
+          forceExhausted: false
         });
       } catch {
         // Ignore telemetry error

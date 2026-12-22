@@ -1260,10 +1260,16 @@ async function selectActiveApiKeyForAttempt(
     suppressJobPatch?: boolean;
     onStatusUpdate?: (statusText: string) => void;
   }
-): Promise<{ keyEntry: OrderedLocalKeyEntry | null; keyLabel: string }> {
+): Promise<{
+  keyEntry: OrderedLocalKeyEntry | null;
+  keyLabel: string;
+  waitedForPoolCooldown: boolean;
+}> {
   if (!hasConfiguredLocalKeys()) {
-    return { keyEntry: null, keyLabel: 'Sunucu Havuzu' };
+    return { keyEntry: null, keyLabel: 'Sunucu Havuzu', waitedForPoolCooldown: false };
   }
+
+  let waitedForPoolCooldown = false;
 
   for (let waitCycle = 0; waitCycle < 3; waitCycle++) {
     const readyEntries = getOrderedReadyLocalKeyEntries();
@@ -1271,7 +1277,8 @@ async function selectActiveApiKeyForAttempt(
       const chosen = readyEntries[0];
       return {
         keyEntry: chosen,
-        keyLabel: `Anahtar #${chosen.keyNumber}`
+        keyLabel: `Anahtar #${chosen.keyNumber}`,
+        waitedForPoolCooldown
       };
     }
 
@@ -1283,6 +1290,7 @@ async function selectActiveApiKeyForAttempt(
         signal,
         waitOptions
       );
+      waitedForPoolCooldown = true;
       continue;
     }
 
@@ -1362,6 +1370,7 @@ async function translateChunkWithRecovery(params: {
   chunkDisplayLabel: string;
 }): Promise<ChunkApiSuccess> {
   let consecutive429 = 0;
+  let awaitingPoolCooldownRound = false;
   let overloadedRetries = 0;
   let transientRetries = 0;
 
@@ -1382,7 +1391,16 @@ async function translateChunkWithRecovery(params: {
   while (true) {
     if (params.signal.aborted) throw new UserAbortError();
 
-    const { keyEntry, keyLabel } = await selectActiveApiKeyForAttempt(params.signal, waitOptions);
+    const { keyEntry, keyLabel, waitedForPoolCooldown } = await selectActiveApiKeyForAttempt(
+      params.signal,
+      waitOptions
+    );
+    if (awaitingPoolCooldownRound) {
+      consecutive429 += 1;
+      awaitingPoolCooldownRound = false;
+    } else if (waitedForPoolCooldown) {
+      consecutive429 += 1;
+    }
     const configuredModel =
       params.preferredModel && params.preferredModel !== 'auto'
         ? params.preferredModel
@@ -1545,37 +1563,75 @@ async function translateChunkWithRecovery(params: {
 
       // 4. Rate limit (429)
       if (err.code === 'RATE_LIMIT') {
-        consecutive429 += 1;
         const totalLocalKeys = getTotalConfiguredLocalKeyCount();
 
-        if (keyEntry) {
+        if (keyEntry && totalLocalKeys > 1) {
           if (err.isDailyQuota) {
             markLocalKeyDailyExhausted(keyEntry.id);
-          } else if (totalLocalKeys > 1) {
+          } else {
             markLocalKeyCooldown(keyEntry.id, Math.max(60, err.retryAfterSec || 60));
           }
 
-          // Multi-key instant rotation
-          if (totalLocalKeys > 1) {
-            const nextReady = getOrderedReadyLocalKeyEntries();
-            if (nextReady.length > 0) {
-              const rotationMsg = `${keyLabel} limit aldı, Anahtar #${nextReady[0].keyNumber} ile devam ediliyor...`;
-              reportStatus(
-                {
-                  activeKeyLabel: `Anahtar #${nextReady[0].keyNumber}`,
-                  statusDetail: rotationMsg
-                },
-                rotationMsg
-              );
-              continue;
-            }
+          // Multi-key instant rotation (do NOT increment consecutive429 per individual key)
+          const nextReady = getOrderedReadyLocalKeyEntries();
+          if (nextReady.length > 0) {
+            const rotationMsg = `${keyLabel} limit aldı, Anahtar #${nextReady[0].keyNumber} ile devam ediliyor...`;
+            reportStatus(
+              {
+                activeKeyLabel: `Anahtar #${nextReady[0].keyNumber}`,
+                statusDetail: rotationMsg
+              },
+              rotationMsg
+            );
+            continue;
           }
+
+          // Entire pool has been rotated: if keys are in cooldown, skip the extra 20s wait
+          // and let selectActiveApiKeyForAttempt wait the real earliest cooldown duration.
+          const earliestCooldownMs = getEarliestCooldownWaitMs();
+          if (earliestCooldownMs !== null && earliestCooldownMs > 0) {
+            if (consecutive429 >= MAX_CONSECUTIVE_429_PER_CHUNK) {
+              throw new ChunkRequestError({
+                code: 'RATE_LIMIT',
+                httpStatus: 429,
+                message:
+                  'Üst üste 4 kez kota limiti (429) alındı — günlük API kotası dolmuş olabilir. Çeviri güvenle duraklatıldı.',
+                detail: err.detail,
+                isDailyQuota: true
+              });
+            }
+            awaitingPoolCooldownRound = true;
+            continue;
+          }
+
+          if (err.isDailyQuota) {
+            throw err;
+          }
+
+          // All remaining keys are daily-exhausted/invalid or just became ready; defer to selector
+          if (consecutive429 >= MAX_CONSECUTIVE_429_PER_CHUNK) {
+            throw new ChunkRequestError({
+              code: 'RATE_LIMIT',
+              httpStatus: 429,
+              message:
+                'Üst üste 4 kez kota limiti (429) alındı — günlük API kotası dolmuş olabilir. Çeviri güvenle duraklatıldı.',
+              detail: err.detail,
+              isDailyQuota: true
+            });
+          }
+          awaitingPoolCooldownRound = true;
+          continue;
+        }
+
+        if (keyEntry && err.isDailyQuota) {
+          markLocalKeyDailyExhausted(keyEntry.id);
         }
 
         if (err.isDailyQuota) {
           throw err;
         }
 
+        consecutive429 += 1;
         if (consecutive429 >= MAX_CONSECUTIVE_429_PER_CHUNK) {
           throw new ChunkRequestError({
             code: 'RATE_LIMIT',
@@ -1874,6 +1930,8 @@ async function runTranslationRequest(req: QueuedTranslationRequest): Promise<voi
     updatedAt: startedAt
   });
 
+  let completedCount = 0;
+
   try {
     for (let tIdx = 0; tIdx < targetIndices.length; tIdx++) {
       if (signal.aborted) throw new UserAbortError();
@@ -1884,7 +1942,10 @@ async function runTranslationRequest(req: QueuedTranslationRequest): Promise<voi
         FenrirDB.getChapterOriginal(book.id, chapterIndex)
       ]);
 
-      if (!chapter) continue;
+      if (!chapter) {
+        completedCount = tIdx + 1;
+        continue;
+      }
 
       // Always translate from pristine original text if available (crucial for repairs!)
       const sourceTitle = (originalRecord?.originalTitle || chapter.title || `Bölüm ${chapterIndex + 1}`).trim();
@@ -1900,6 +1961,7 @@ async function runTranslationRequest(req: QueuedTranslationRequest): Promise<voi
         await FenrirDB.saveTranslatedChapter(book.id, chapterIndex, sourceTitle, sourceHtml, {
           originalWordCount
         });
+        completedCount = tIdx + 1;
         const freshProg = await FenrirDB.getBookTranslationProgress(book.id);
         bookDoneCount = freshProg.translatedCount;
         patchCurrentJob({
@@ -2021,6 +2083,7 @@ async function runTranslationRequest(req: QueuedTranslationRequest): Promise<voi
       await FenrirDB.saveTranslatedChapter(book.id, chapterIndex, finalTitle, finalHtml, {
         originalWordCount
       });
+      completedCount = tIdx + 1;
 
       triggerPostTranslationGlossaryExtract(book.id, sourceHtml, finalHtml);
 
@@ -2132,10 +2195,16 @@ async function runTranslationRequest(req: QueuedTranslationRequest): Promise<voi
       errorDetail = err.name;
     }
 
+    const remainingTargets =
+      Array.isArray(req.targetIndices) && req.targetIndices.length > 0
+        ? targetIndices.slice(completedCount)
+        : undefined;
+
     lastPausedRequest = {
       ...req,
-      // Keep remaining targets if explicit repair indices were used
-      targetIndices: req.targetIndices
+      // Keep only remaining targets if explicit repair indices were used
+      targetIndices:
+        remainingTargets && remainingTargets.length > 0 ? remainingTargets : undefined
     };
 
     await persistBookTranslationState(book.id, {

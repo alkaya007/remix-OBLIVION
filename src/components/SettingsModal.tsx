@@ -27,6 +27,7 @@ import {
   Zap
 } from 'lucide-react';
 import {
+  clearTelemetryStatuses,
   DAILY_REFERENCE_REQUEST_LIMIT,
   getAllKeyTelemetry,
   resetDailyTelemetry,
@@ -992,7 +993,17 @@ export function SettingsModal({
     });
   };
 
-  const hasNonActiveLocalKeys = safeLocalKeys.some((k) => k && k.status !== 'active');
+  const hasNonActiveLocalKeys = safeLocalKeys.some((k) => {
+    if (!k) return false;
+    if (k.status !== 'active') return true;
+    const tel = k.id ? telemetryMap[k.id] : undefined;
+    return Boolean(
+      tel &&
+        (tel.lastStatus === 'exhausted' ||
+          tel.lastStatus === 'cooldown' ||
+          tel.cooldownUntil > telemetryNowMs)
+    );
+  });
 
   // Aggregate daily health & quota metrics for the API Management top summary strip
   const summaryTelemetryRecords: KeyTelemetry[] =
@@ -1137,18 +1148,12 @@ export function SettingsModal({
           <div
             ref={pagerTrackRef}
             className="flex w-[200%] h-full will-change-transform"
-            style={{
-              transform:
-                activeTab === 'general'
-                  ? 'translate3d(0%, 0, 0)'
-                  : 'translate3d(-50%, 0, 0)',
-              transition: 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1)'
-            }}
           >
             <div
               role="tabpanel"
               aria-label="Genel Ayarlar"
               aria-hidden={activeTab !== 'general'}
+              inert={activeTab !== 'general'}
               className="w-1/2 h-full shrink-0 overflow-y-auto overflow-x-hidden overscroll-y-contain p-4 sm:p-5 space-y-4"
             >
               {/* Default App & Reader Theme */}
@@ -1794,6 +1799,7 @@ export function SettingsModal({
               role="tabpanel"
               aria-label="API Yönetimi"
               aria-hidden={activeTab !== 'api'}
+              inert={activeTab !== 'api'}
               className="w-1/2 h-full shrink-0 overflow-y-auto overflow-x-hidden overscroll-y-contain p-4 sm:p-5 space-y-4"
             >
               {/* Top API Key Health & Quota Summary Strip */}
@@ -2217,6 +2223,10 @@ export function SettingsModal({
                           type="button"
                           onClick={() => {
                             resetLocalGeminiKeyStatuses();
+                            clearTelemetryStatuses();
+                            setLocalKeyPool(safeGetLocalKeyPoolSnapshot());
+                            setTelemetryMap(getAllKeyTelemetry());
+                            setTelemetryNowMs(Date.now());
                             setKeyTestResults({});
                             setKeyFeedback({
                               message: 'Tüm yerel anahtarların kota durumları sıfırlandı.',

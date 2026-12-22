@@ -862,14 +862,21 @@ export default function App() {
     ]
   );
 
+  const isBmImportRef = useRef(false);
+  const autoTranslateOnImportRef = useRef(autoTranslateOnImport);
+  autoTranslateOnImportRef.current = autoTranslateOnImport;
+  const importTranslationStyleRef = useRef(importTranslationStyle);
+  importTranslationStyleRef.current = importTranslationStyle;
+  const autoDownloadTranslatedEpubOnImportRef = useRef(autoDownloadTranslatedEpubOnImport);
+  autoDownloadTranslatedEpubOnImportRef.current = autoDownloadTranslatedEpubOnImport;
+
   // Bookmarklet safe postMessage bridge (?bm_import=1) — zero URL length truncation
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    let isBmImport = false;
     try {
       const currentUrl = new URL(window.location.href);
       if (currentUrl.searchParams.get('bm_import') === '1') {
-        isBmImport = true;
+        isBmImportRef.current = true;
         currentUrl.searchParams.delete('bm_import');
         const cleanUrl = `${currentUrl.pathname}${currentUrl.search}${currentUrl.hash}` || '/';
         window.history.replaceState(window.history.state, '', cleanUrl);
@@ -879,10 +886,10 @@ export default function App() {
     }
 
     const handleBookmarkletMessage = (event: MessageEvent) => {
+      if (!isBmImportRef.current || !window.opener || event.source !== window.opener) return;
       if (!event.data || typeof event.data !== 'object') return;
       const msg = event.data as { type?: unknown; payload?: unknown };
       if (msg.type !== 'OBLIVION_BM_PAYLOAD') return;
-      if (window.opener && event.source !== window.opener) return;
 
       try {
         const staged = parseBookmarkletPayloadObject(msg.payload, 'Web Romanı', 'bookmarklet');
@@ -899,9 +906,9 @@ export default function App() {
         setScreen('library');
         setStagedImport({
           staged,
-          autoTranslate: autoTranslateOnImport,
-          translationStyle: importTranslationStyle,
-          autoDownloadTranslatedEpub: autoDownloadTranslatedEpubOnImport
+          autoTranslate: autoTranslateOnImportRef.current,
+          translationStyle: importTranslationStyleRef.current,
+          autoDownloadTranslatedEpub: autoDownloadTranslatedEpubOnImportRef.current
         });
       } catch (err) {
         showToast(
@@ -913,7 +920,7 @@ export default function App() {
 
     window.addEventListener('message', handleBookmarkletMessage);
 
-    if (isBmImport && window.opener) {
+    if (isBmImportRef.current && window.opener) {
       const pingOpener = () => {
         try {
           (window.opener as Window).postMessage({ type: 'OBLIVION_BM_READY' }, '*');
@@ -934,12 +941,7 @@ export default function App() {
     return () => {
       window.removeEventListener('message', handleBookmarkletMessage);
     };
-  }, [
-    autoDownloadTranslatedEpubOnImport,
-    autoTranslateOnImport,
-    importTranslationStyle,
-    showToast
-  ]);
+  }, [showToast]);
 
   const handleStageImportPackage = useCallback(
     (

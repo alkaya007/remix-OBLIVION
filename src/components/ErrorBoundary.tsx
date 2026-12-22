@@ -80,7 +80,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   };
 
   private handleResetSettings = (): void => {
-    resetAllAppSettings({ clearApiKeys: true });
+    resetAllAppSettings({ clearApiKeys: false });
     this.props.onResetSettings?.();
     this.setState({
       hasError: false,

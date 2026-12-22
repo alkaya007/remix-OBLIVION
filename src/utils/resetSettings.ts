@@ -9,11 +9,11 @@ const SETTINGS_STORAGE_KEYS = [
   'oblivion_recap_cache_v1',
   'oblivion_recap_intro_cache_v1',
   'oblivion_auto_radar_startup',
-  'oblivion_radar_links_cache_v1',
+  'oblivion_radar_links_v1',
   'oblivion_download_notifications',
-  'oblivion_tts_rate',
-  'oblivion_tts_voice',
-  'oblivion_tts_pitch',
+  'fenrir_tts_rate',
+  'fenrir_tts_voice',
+  'fenrir_tts_pitch_profile',
   'oblivion_tts_headphone_protect',
   'oblivion_tts_volume_normalize',
   'oblivion_tts_dialogue_sep',
@@ -21,7 +21,11 @@ const SETTINGS_STORAGE_KEYS = [
   'oblivion_tts_notification_panel',
   'oblivion_tts_chapter_end_sleep_check',
   'oblivion_tts_chapter_end_chime',
-  'oblivion_roman_pronunciation'
+  'oblivion_tts_shake_settings_v1',
+  'fenrir_pronunciation_roman_v1',
+  'oblivion_instant_translate_enabled',
+  'oblivion_translation_selected_model_v2',
+  'oblivion_translation_available_models_v2'
 ] as const;
 
 const LOCAL_KEYS_STORAGE_KEY = 'oblivion_local_gemini_keys_v1';

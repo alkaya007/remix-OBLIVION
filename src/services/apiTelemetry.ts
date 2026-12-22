@@ -333,6 +333,30 @@ export function getKeyTelemetry(keyRef: string): KeyTelemetry | null {
   }
 }
 
+export function clearTelemetryStatuses(): void {
+  try {
+    const store = readRawStore();
+    let mutated = false;
+    const nowMs = Date.now();
+    for (const rec of Object.values(store)) {
+      if (!rec) continue;
+      const nextStatus: KeyTelemetryStatus = rec.successToday > 0 ? 'ok' : 'idle';
+      if (rec.cooldownUntil !== 0 || rec.lastStatus !== nextStatus) {
+        rec.cooldownUntil = 0;
+        rec.lastStatus = nextStatus;
+        rec.updatedAt = nowMs;
+        mutated = true;
+      }
+    }
+    if (mutated) {
+      writeRawStore(store);
+      emitTelemetryUpdated();
+    }
+  } catch {
+    // Ignore clear errors
+  }
+}
+
 export function resetDailyTelemetry(): void {
   try {
     writeRawStore({});
