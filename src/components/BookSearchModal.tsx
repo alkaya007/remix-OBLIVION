@@ -59,8 +59,20 @@ export function BookSearchModal({
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setQuery('');
+    setSummary(null);
+    setProgress(null);
+    setErrorMessage(null);
+    setSearching(false);
+  }, [bookId]);
+
+  useEffect(() => {
     if (!open) {
       abortRef.current?.abort();
+      abortRef.current = null;
+      setSearching(false);
       return;
     }
     const timer = window.setTimeout(() => {
@@ -68,6 +80,13 @@ export function BookSearchModal({
     }, 80);
     return () => window.clearTimeout(timer);
   }, [open]);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -109,7 +128,10 @@ export function BookSearchModal({
       if (err instanceof DOMException && err.name === 'AbortError') return;
       setErrorMessage(err instanceof Error ? err.message : 'Arama sırasında hata oluştu.');
     } finally {
-      if (!controller.signal.aborted) {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setSearching(false);
+      } else if (!controller.signal.aborted) {
         setSearching(false);
       }
     }

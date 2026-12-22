@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { memo, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import * as FenrirDB from './services/db';
 import {
   cancelDownloadIfBookMatches,
@@ -48,8 +48,11 @@ import {
   type ImportedPackageResult,
   type StagedImportPackage
 } from './services/packageImporter';
+import { deleteBookGlossary } from './services/autoGlossary';
+import { removeCachedBookAudio } from './services/offlineAudioCache';
 import {
   checkRecapAvailability,
+  clearBookRecapCaches,
   loadRecapSettingEnabled
 } from './services/recapService';
 import { createSampleNovel } from './services/sampleNovel';
@@ -105,6 +108,184 @@ const MAX_FONT_SIZE = 26;
 const DEFAULT_FONT_SIZE = 18;
 
 type ActiveScreen = 'library' | 'detail' | 'reader' | 'editor';
+
+function getTtsMiniVisibleSnapshot(): boolean {
+  const snap = getGlobalTtsSnapshot();
+  return snap.playerVisible && !snap.playerExpanded && Boolean(snap.session);
+}
+
+function getTtsPlayerExpandedSnapshot(): boolean {
+  return getGlobalTtsSnapshot().playerExpanded;
+}
+
+interface GlobalTtsHostProps {
+  screen: ActiveScreen;
+  readerBarsHidden: boolean;
+  readerIsOled: boolean;
+  appTheme: string;
+  readerBook: Book | null;
+  readerChaptersList: ChapterMeta[] | null;
+  onOpenReader: (bookId: string, target?: ReaderJumpTarget | null) => Promise<void>;
+  onShowToast: (message: string, isError?: boolean) => void;
+}
+
+const GlobalTtsHost = memo(function GlobalTtsHost({
+  screen,
+  readerBarsHidden,
+  readerIsOled,
+  appTheme,
+  readerBook,
+  readerChaptersList,
+  onOpenReader,
+  onShowToast
+}: GlobalTtsHostProps) {
+  const ttsSnapshot = useSyncExternalStore(
+    subscribeGlobalTts,
+    getGlobalTtsSnapshot,
+    getGlobalTtsSnapshot
+  );
+  const [pronunciationModalOpen, setPronunciationModalOpen] = useState(false);
+
+  const activeTtsSession = ttsSnapshot.session;
+
+  useBackHistory(
+    'modal-pronunciation',
+    pronunciationModalOpen && Boolean(activeTtsSession),
+    () => {
+      setPronunciationModalOpen(false);
+    }
+  );
+
+  const ttsMiniVisible =
+    ttsSnapshot.playerVisible && !ttsSnapshot.playerExpanded && Boolean(activeTtsSession);
+  const ttsBottomOffsetClass =
+    screen === 'reader'
+      ? 'bottom-[calc(64px+var(--safe-bottom))]'
+      : screen === 'detail'
+      ? 'bottom-[calc(70px+var(--safe-bottom))] md:bottom-[calc(16px+var(--safe-bottom))]'
+      : screen === 'editor'
+      ? 'bottom-[calc(72px+var(--safe-bottom))]'
+      : 'bottom-[calc(64px+var(--safe-bottom))] md:bottom-[calc(16px+var(--safe-bottom))]';
+
+  return (
+    <>
+      {/* Bottom spacer when Global TTS Mini Player is docked outside ReaderScreen & MainTabPager */}
+      {ttsMiniVisible && screen !== 'reader' && screen !== 'library' && (
+        <div className="h-[78px]" aria-hidden="true" />
+      )}
+
+      {/* App-Wide Persistent TTS Mini & Expanded Player */}
+      {activeTtsSession && (
+        <TtsPlayerSheet
+          visible={ttsSnapshot.playerVisible}
+          expanded={ttsSnapshot.playerExpanded}
+          barsHidden={screen === 'reader' ? readerBarsHidden : false}
+          bottomOffsetClass={ttsBottomOffsetClass}
+          isOled={screen === 'reader' ? readerIsOled : appTheme === 'oled'}
+          bookTitle={activeTtsSession.bookTitle}
+          chapterTitle={activeTtsSession.chapterTitle}
+          ttsStatus={activeTtsSession.status}
+          currentSentenceIndex={activeTtsSession.currentSentenceIndex}
+          totalSentences={activeTtsSession.sentences.length}
+          elapsedSec={ttsSnapshot.elapsedSec}
+          totalSec={ttsSnapshot.totalSec}
+          ttsRate={ttsSnapshot.rate}
+          ttsPitch={ttsSnapshot.pitch}
+          ttsVoiceURI={ttsSnapshot.voiceURI}
+          ttsVoices={ttsSnapshot.voices}
+          dialogueSeparation={ttsSnapshot.dialogueSeparation}
+          dialogueVoiceURI={ttsSnapshot.dialogueVoiceURI}
+          headphoneProtect={ttsSnapshot.headphoneProtect}
+          volumeNormalize={ttsSnapshot.volumeNormalize}
+          notificationPanelEnabled={ttsSnapshot.notificationPanelEnabled}
+          notificationApiSupported={ttsSnapshot.notificationApiSupported}
+          sleepTimerMode={ttsSnapshot.sleepTimerMode}
+          sleepRemainingSec={ttsSnapshot.sleepRemainingSec}
+          chapterEndSleepCheckEnabled={ttsSnapshot.chapterEndSleepCheckEnabled}
+          chapterEndChimeEnabled={ttsSnapshot.chapterEndChimeEnabled}
+          wakeCheckActive={ttsSnapshot.wakeCheckActive}
+          wakeCheckRemainingSec={ttsSnapshot.wakeCheckRemainingSec}
+          wakeCheckNextChapterTitle={ttsSnapshot.wakeCheckNextChapterTitle}
+          canPrevChapter={activeTtsSession.chapterIndex > 0}
+          canNextChapter={activeTtsSession.chapterIndex < activeTtsSession.totalChapters - 1}
+          canOpenActiveBook={
+            screen !== 'reader' || readerBook?.id !== activeTtsSession.bookId
+          }
+          viewingBookTitle={
+            screen === 'reader' &&
+            readerBook &&
+            readerBook.id !== activeTtsSession.bookId
+              ? readerBook.title
+              : null
+          }
+          onExpand={() => GlobalTts.setPlayerExpanded(true)}
+          onCollapse={() => GlobalTts.setPlayerExpanded(false)}
+          onCloseMini={() => GlobalTts.hideMiniPlayer()}
+          onTogglePlay={() => GlobalTts.togglePlay()}
+          onStop={() => GlobalTts.stop()}
+          onSeekToSentence={(idx) => GlobalTts.seekToSentence(idx)}
+          onSeekByWords={(deltaWords) => GlobalTts.seekByWords(deltaWords)}
+          onPrevChapter={() => void GlobalTts.goToChapterOffset(-1)}
+          onNextChapter={() => void GlobalTts.goToChapterOffset(1)}
+          onChangeRate={(rate) => GlobalTts.setRate(rate)}
+          onChangePitch={(pitch) => GlobalTts.setPitchProfile(pitch)}
+          onChangeVoice={(uri) => GlobalTts.setVoice(uri)}
+          onToggleDialogueSeparation={() => GlobalTts.toggleDialogueSeparation()}
+          onChangeDialogueVoice={(uri) => GlobalTts.setDialogueVoiceURI(uri)}
+          onToggleHeadphoneProtect={() => GlobalTts.toggleHeadphoneProtect()}
+          onToggleVolumeNormalize={() => GlobalTts.toggleVolumeNormalize()}
+          onToggleNotificationPanel={() => GlobalTts.toggleNotificationPanel()}
+          onChangeSleepTimer={(mode) => GlobalTts.setSleepTimerMode(mode)}
+          onToggleChapterEndSleepCheck={() => GlobalTts.toggleChapterEndSleepCheck()}
+          onToggleChapterEndChime={() => GlobalTts.toggleChapterEndChime()}
+          onConfirmWakeCheck={() => GlobalTts.confirmWakeCheckAndContinue()}
+          onCancelWakeCheck={() => GlobalTts.cancelWakeCheckAndStop()}
+          onOpenActiveBook={() => {
+            void onOpenReader(activeTtsSession.bookId, {
+              chapterIndex: activeTtsSession.chapterIndex,
+              paragraphIndex: activeTtsSession.currentParagraphIndex
+            });
+          }}
+          onSwitchToViewingBook={
+            screen === 'reader' &&
+            readerBook &&
+            readerChaptersList &&
+            readerBook.id !== activeTtsSession.bookId
+              ? () => {
+                  const targetBook = readerBook;
+                  const targetChapters = readerChaptersList;
+                  FenrirTTS.primePlayback();
+                  void FenrirDB.getBook(targetBook.id).then((freshBook) => {
+                    const effectiveBook = freshBook || targetBook;
+                    void GlobalTts.openOrStartBookChapter({
+                      book: effectiveBook,
+                      chaptersList: targetChapters,
+                      chapterIndex: effectiveBook.currentChapterIndex || 0,
+                      startParagraphIndex: effectiveBook.lastParagraphIndex ?? null,
+                      expandPlayer: true,
+                      autoPlay: true
+                    });
+                  });
+                }
+              : undefined
+          }
+          onOpenPronunciationRules={() => setPronunciationModalOpen(true)}
+        />
+      )}
+
+      {/* Global Pronunciation Rules Modal for Active TTS Session */}
+      {activeTtsSession && (
+        <PronunciationRulesModal
+          open={pronunciationModalOpen}
+          bookId={activeTtsSession.bookId}
+          bookTitle={activeTtsSession.bookTitle}
+          onClose={() => setPronunciationModalOpen(false)}
+          onShowToast={onShowToast}
+        />
+      )}
+    </>
+  );
+});
 
 function loadSavedFontSize(): number {
   try {
@@ -168,7 +349,6 @@ export default function App() {
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [settingsResetVersion, setSettingsResetVersion] = useState(0);
   const [accessPinModalOpen, setAccessPinModalOpen] = useState(false);
-  const [pronunciationModalOpen, setPronunciationModalOpen] = useState(false);
   const [readerBarsHidden, setReaderBarsHidden] = useState(false);
   const [readerIsOled, setReaderIsOled] = useState(false);
   const [appTheme] = useAppTheme();
@@ -188,23 +368,34 @@ export default function App() {
     usedRelay: boolean;
   } | null>(null);
 
-  const backgroundJob = useSyncExternalStore(
-    subscribeBackgroundJob,
-    getBackgroundJobSnapshot,
-    getBackgroundJobSnapshot
-  );
+  const [downloadSnapshots, setDownloadSnapshots] = useState(() => ({
+    backgroundJob: getBackgroundJobSnapshot(),
+    backgroundJobs: getAllBackgroundJobsSnapshot(),
+    interruptedJobs: getInterruptedDownloadJobsSnapshot()
+  }));
 
-  const backgroundJobs = useSyncExternalStore(
-    subscribeBackgroundJob,
-    getAllBackgroundJobsSnapshot,
-    getAllBackgroundJobsSnapshot
-  );
+  useEffect(() => {
+    const sync = () => {
+      const nextJob = getBackgroundJobSnapshot();
+      const nextJobs = getAllBackgroundJobsSnapshot();
+      const nextInterrupted = getInterruptedDownloadJobsSnapshot();
+      setDownloadSnapshots((prev) =>
+        prev.backgroundJob === nextJob &&
+        prev.backgroundJobs === nextJobs &&
+        prev.interruptedJobs === nextInterrupted
+          ? prev
+          : {
+              backgroundJob: nextJob,
+              backgroundJobs: nextJobs,
+              interruptedJobs: nextInterrupted
+            }
+      );
+    };
+    sync();
+    return subscribeBackgroundJob(sync);
+  }, []);
 
-  const interruptedJobs = useSyncExternalStore(
-    subscribeBackgroundJob,
-    getInterruptedDownloadJobsSnapshot,
-    getInterruptedDownloadJobsSnapshot
-  );
+  const { backgroundJob, backgroundJobs, interruptedJobs } = downloadSnapshots;
 
   const translationJob = useSyncExternalStore(
     subscribeTranslationJob,
@@ -218,10 +409,16 @@ export default function App() {
     getRadarSnapshot
   );
 
-  const ttsSnapshot = useSyncExternalStore(
+  const ttsMiniVisible = useSyncExternalStore(
     subscribeGlobalTts,
-    getGlobalTtsSnapshot,
-    getGlobalTtsSnapshot
+    getTtsMiniVisibleSnapshot,
+    getTtsMiniVisibleSnapshot
+  );
+
+  const ttsPlayerExpanded = useSyncExternalStore(
+    subscribeGlobalTts,
+    getTtsPlayerExpandedSnapshot,
+    getTtsPlayerExpandedSnapshot
   );
 
   const startupRadarTriggeredRef = useRef(false);
@@ -1079,6 +1276,16 @@ export default function App() {
     GlobalTts.stopIfBookMatches(targetId);
     try {
       await FenrirDB.deleteBook(targetId);
+      deleteBookGlossary(targetId);
+      clearBookRecapCaches(targetId);
+      void clearBookPendingUpdates(targetId).catch(() => {});
+      void removeCachedBookAudio(targetId).catch(() => {});
+
+      if (detailReaderPrefetchRef.current?.bookId === targetId) {
+        detailReaderPrefetchRef.current = null;
+      }
+      setDetailReaderPreview((prev) => (prev && prev.bookId === targetId ? null : prev));
+
       if (detailBook?.id === targetId) {
         setDetailBook(null);
         setScreen('library');
@@ -1087,12 +1294,16 @@ export default function App() {
         setReaderData(null);
         setScreen('library');
       }
+      if (editorBook?.id === targetId) {
+        setEditorBook(null);
+        setScreen('library');
+      }
       showToast('Kitap silindi.');
       await loadLibrary();
     } catch {
       showToast('Kitap silinemedi.', true);
     }
-  }, [deleteTarget, detailBook?.id, loadLibrary, readerData?.book.id, showToast]);
+  }, [deleteTarget, detailBook?.id, editorBook?.id, loadLibrary, readerData?.book.id, showToast]);
 
   const handleChangeShelfStatus = useCallback(
     async (bookId: string, shelfStatus: ReadingShelfStatus) => {
@@ -1735,25 +1946,6 @@ export default function App() {
   useBackHistory('modal-access-pin', accessPinModalOpen, () => {
     resolveAccessPinPrompt(false);
   });
-  useBackHistory(
-    'modal-pronunciation',
-    pronunciationModalOpen && Boolean(ttsSnapshot.session),
-    () => {
-      setPronunciationModalOpen(false);
-    }
-  );
-
-  const activeTtsSession = ttsSnapshot.session;
-  const ttsMiniVisible =
-    ttsSnapshot.playerVisible && !ttsSnapshot.playerExpanded && Boolean(activeTtsSession);
-  const ttsBottomOffsetClass =
-    screen === 'reader'
-      ? 'bottom-[calc(64px+var(--safe-bottom))]'
-      : screen === 'detail'
-      ? 'bottom-[calc(70px+var(--safe-bottom))] md:bottom-[calc(16px+var(--safe-bottom))]'
-      : screen === 'editor'
-      ? 'bottom-[calc(72px+var(--safe-bottom))]'
-      : 'bottom-[calc(64px+var(--safe-bottom))] md:bottom-[calc(16px+var(--safe-bottom))]';
 
   return (
     <div className="min-h-dvh w-full max-w-full overflow-x-clip oblivion-backdrop text-[#E2E8F0] cream:text-[#241E1A] transition-colors duration-200">
@@ -1768,11 +1960,11 @@ export default function App() {
               backupModalOpen ||
               settingsModalOpen ||
               accessPinModalOpen ||
-              pronunciationModalOpen ||
               appendPrompt ||
               updateCheckPrompt ||
+              stagedImport ||
               loadingMessage ||
-              ttsSnapshot.playerExpanded
+              ttsPlayerExpanded
           )}
           libraryPanel={
             <LibraryScreen
@@ -2020,10 +2212,11 @@ export default function App() {
             if (detailBook?.id === updated.id) {
               setDetailBook(updated);
             }
+            const currentTtsSession = getGlobalTtsSnapshot().session;
             if (
-              activeTtsSession &&
-              activeTtsSession.bookId === updated.id &&
-              updated.totalChapters <= activeTtsSession.chapterIndex
+              currentTtsSession &&
+              currentTtsSession.bookId === updated.id &&
+              updated.totalChapters <= currentTtsSession.chapterIndex
             ) {
               GlobalTts.stopIfBookMatches(updated.id);
             }
@@ -2313,119 +2506,16 @@ export default function App() {
         </div>
       )}
 
-      {/* Bottom spacer when Global TTS Mini Player is docked outside ReaderScreen & MainTabPager */}
-      {ttsMiniVisible && screen !== 'reader' && screen !== 'library' && (
-        <div className="h-[78px]" aria-hidden="true" />
-      )}
-
-      {/* App-Wide Persistent TTS Mini & Expanded Player */}
-      {activeTtsSession && (
-        <TtsPlayerSheet
-          visible={ttsSnapshot.playerVisible}
-          expanded={ttsSnapshot.playerExpanded}
-          barsHidden={screen === 'reader' ? readerBarsHidden : false}
-          bottomOffsetClass={ttsBottomOffsetClass}
-          isOled={screen === 'reader' ? readerIsOled : appTheme === 'oled'}
-          bookTitle={activeTtsSession.bookTitle}
-          chapterTitle={activeTtsSession.chapterTitle}
-          ttsStatus={activeTtsSession.status}
-          currentSentenceIndex={activeTtsSession.currentSentenceIndex}
-          totalSentences={activeTtsSession.sentences.length}
-          elapsedSec={ttsSnapshot.elapsedSec}
-          totalSec={ttsSnapshot.totalSec}
-          ttsRate={ttsSnapshot.rate}
-          ttsPitch={ttsSnapshot.pitch}
-          ttsVoiceURI={ttsSnapshot.voiceURI}
-          ttsVoices={ttsSnapshot.voices}
-          dialogueSeparation={ttsSnapshot.dialogueSeparation}
-          dialogueVoiceURI={ttsSnapshot.dialogueVoiceURI}
-          headphoneProtect={ttsSnapshot.headphoneProtect}
-          volumeNormalize={ttsSnapshot.volumeNormalize}
-          notificationPanelEnabled={ttsSnapshot.notificationPanelEnabled}
-          notificationApiSupported={ttsSnapshot.notificationApiSupported}
-          sleepTimerMode={ttsSnapshot.sleepTimerMode}
-          sleepRemainingSec={ttsSnapshot.sleepRemainingSec}
-          chapterEndSleepCheckEnabled={ttsSnapshot.chapterEndSleepCheckEnabled}
-          chapterEndChimeEnabled={ttsSnapshot.chapterEndChimeEnabled}
-          wakeCheckActive={ttsSnapshot.wakeCheckActive}
-          wakeCheckRemainingSec={ttsSnapshot.wakeCheckRemainingSec}
-          wakeCheckNextChapterTitle={ttsSnapshot.wakeCheckNextChapterTitle}
-          canPrevChapter={activeTtsSession.chapterIndex > 0}
-          canNextChapter={activeTtsSession.chapterIndex < activeTtsSession.totalChapters - 1}
-          canOpenActiveBook={
-            screen !== 'reader' || readerData?.book.id !== activeTtsSession.bookId
-          }
-          viewingBookTitle={
-            screen === 'reader' &&
-            readerData &&
-            readerData.book.id !== activeTtsSession.bookId
-              ? readerData.book.title
-              : null
-          }
-          onExpand={() => GlobalTts.setPlayerExpanded(true)}
-          onCollapse={() => GlobalTts.setPlayerExpanded(false)}
-          onCloseMini={() => GlobalTts.hideMiniPlayer()}
-          onTogglePlay={() => GlobalTts.togglePlay()}
-          onStop={() => GlobalTts.stop()}
-          onSeekToSentence={(idx) => GlobalTts.seekToSentence(idx)}
-          onSeekByWords={(deltaWords) => GlobalTts.seekByWords(deltaWords)}
-          onPrevChapter={() => void GlobalTts.goToChapterOffset(-1)}
-          onNextChapter={() => void GlobalTts.goToChapterOffset(1)}
-          onChangeRate={(rate) => GlobalTts.setRate(rate)}
-          onChangePitch={(pitch) => GlobalTts.setPitchProfile(pitch)}
-          onChangeVoice={(uri) => GlobalTts.setVoice(uri)}
-          onToggleDialogueSeparation={() => GlobalTts.toggleDialogueSeparation()}
-          onChangeDialogueVoice={(uri) => GlobalTts.setDialogueVoiceURI(uri)}
-          onToggleHeadphoneProtect={() => GlobalTts.toggleHeadphoneProtect()}
-          onToggleVolumeNormalize={() => GlobalTts.toggleVolumeNormalize()}
-          onToggleNotificationPanel={() => GlobalTts.toggleNotificationPanel()}
-          onChangeSleepTimer={(mode) => GlobalTts.setSleepTimerMode(mode)}
-          onToggleChapterEndSleepCheck={() => GlobalTts.toggleChapterEndSleepCheck()}
-          onToggleChapterEndChime={() => GlobalTts.toggleChapterEndChime()}
-          onConfirmWakeCheck={() => GlobalTts.confirmWakeCheckAndContinue()}
-          onCancelWakeCheck={() => GlobalTts.cancelWakeCheckAndStop()}
-          onOpenActiveBook={() => {
-            void handleOpenReader(activeTtsSession.bookId, {
-              chapterIndex: activeTtsSession.chapterIndex,
-              paragraphIndex: activeTtsSession.currentParagraphIndex
-            });
-          }}
-          onSwitchToViewingBook={
-            screen === 'reader' &&
-            readerData &&
-            readerData.book.id !== activeTtsSession.bookId
-              ? () => {
-                  const targetBook = readerData.book;
-                  const targetChapters = readerData.chaptersList;
-                  FenrirTTS.primePlayback();
-                  void FenrirDB.getBook(targetBook.id).then((freshBook) => {
-                    const effectiveBook = freshBook || targetBook;
-                    void GlobalTts.openOrStartBookChapter({
-                      book: effectiveBook,
-                      chaptersList: targetChapters,
-                      chapterIndex: effectiveBook.currentChapterIndex || 0,
-                      startParagraphIndex: effectiveBook.lastParagraphIndex ?? null,
-                      expandPlayer: true,
-                      autoPlay: true
-                    });
-                  });
-                }
-              : undefined
-          }
-          onOpenPronunciationRules={() => setPronunciationModalOpen(true)}
-        />
-      )}
-
-      {/* Global Pronunciation Rules Modal for Active TTS Session */}
-      {activeTtsSession && (
-        <PronunciationRulesModal
-          open={pronunciationModalOpen}
-          bookId={activeTtsSession.bookId}
-          bookTitle={activeTtsSession.bookTitle}
-          onClose={() => setPronunciationModalOpen(false)}
-          onShowToast={showToast}
-        />
-      )}
+      <GlobalTtsHost
+        screen={screen}
+        readerBarsHidden={readerBarsHidden}
+        readerIsOled={readerIsOled}
+        appTheme={appTheme}
+        readerBook={readerData?.book ?? null}
+        readerChaptersList={readerData?.chaptersList ?? null}
+        onOpenReader={handleOpenReader}
+        onShowToast={showToast}
+      />
 
       {/* Offline Mode Indicator */}
       <OfflineIndicator />

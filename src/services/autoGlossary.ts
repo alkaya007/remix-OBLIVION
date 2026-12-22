@@ -195,6 +195,20 @@ export function saveBookGlossary(bookId: string, data: BookGlossary): void {
   }
 }
 
+export function deleteBookGlossary(bookId: string): void {
+  try {
+    if (!bookId) return;
+    const store = readAllStore();
+    if (Object.prototype.hasOwnProperty.call(store, bookId)) {
+      delete store[bookId];
+      writeAllStore(store);
+      emitGlossaryChange(bookId);
+    }
+  } catch {
+    // Silent failure for fault isolation
+  }
+}
+
 export function upsertGlossaryEntries(
   bookId: string,
   newEntries: Array<

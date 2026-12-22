@@ -61,6 +61,7 @@ export function ChaptersDrawer({
   }, [currentChapterIndex, readSet]);
 
   const filteredChapters = useMemo(() => {
+    if (!open) return [] as ChapterMeta[];
     const base =
       filter === 'read'
         ? chapters.filter((ch) => readSet.has(ch.index))
@@ -76,15 +77,16 @@ export function ChaptersDrawer({
       const titleLower = (ch.title || '').toLocaleLowerCase('tr');
       return displayNo.includes(numericQuery) || titleLower.includes(trimmed);
     });
-  }, [chapters, filter, readSet, searchQuery]);
+  }, [chapters, filter, open, readSet, searchQuery]);
 
   const isSearchActive = searchQuery.trim().length > 0;
   const totalPages = Math.max(1, Math.ceil(filteredChapters.length / DRAWER_CHAPTERS_PER_PAGE));
   const safePageIndex = Math.max(0, Math.min(pageIndex, totalPages - 1));
 
   const activePosInFiltered = useMemo(() => {
+    if (!open) return -1;
     return filteredChapters.findIndex((ch) => ch.index === currentChapterIndex);
-  }, [currentChapterIndex, filteredChapters]);
+  }, [currentChapterIndex, filteredChapters, open]);
 
   const activePageInFiltered =
     activePosInFiltered >= 0
@@ -92,12 +94,13 @@ export function ChaptersDrawer({
       : -1;
 
   const visibleChapters = useMemo(() => {
+    if (!open) return [] as ChapterMeta[];
     if (isSearchActive) {
       return filteredChapters.slice(0, searchVisibleLimit);
     }
     const start = safePageIndex * DRAWER_CHAPTERS_PER_PAGE;
     return filteredChapters.slice(start, start + DRAWER_CHAPTERS_PER_PAGE);
-  }, [filteredChapters, isSearchActive, safePageIndex, searchVisibleLimit]);
+  }, [filteredChapters, isSearchActive, open, safePageIndex, searchVisibleLimit]);
 
   useEffect(() => {
     setSearchVisibleLimit(DRAWER_CHAPTERS_PER_PAGE);
@@ -177,6 +180,7 @@ export function ChaptersDrawer({
       aria-modal="true"
       aria-labelledby="drawer-title"
       aria-hidden={!open}
+      inert={!open}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -303,7 +307,7 @@ export function ChaptersDrawer({
             </button>
           </div>
 
-          {!isSearchActive && totalPages > 1 && (
+          {open && !isSearchActive && totalPages > 1 && (
             <div className="flex items-center justify-between gap-1.5">
               <button
                 type="button"
@@ -370,9 +374,9 @@ export function ChaptersDrawer({
           </div>
         </div>
 
-        {/* Chapters List (Capped to 100 rows per page for 10,000+ chapter speed) */}
+        {/* Chapters List (Capped to 100 rows per page for 10,000+ chapter speed; unmounted while closed) */}
         <ul ref={listRef} className="flex-1 overflow-y-auto p-2 space-y-1">
-          {visibleChapters.length === 0 ? (
+          {!open ? null : visibleChapters.length === 0 ? (
             <li className="py-12 px-4 text-center text-sm text-[#94A3B8]">
               {isSearchActive
                 ? `"${searchQuery.trim()}" ile eşleşen bölüm bulunamadı.`

@@ -44,6 +44,14 @@ export function ChapterListEditor({
 
   const duplicateIds = useMemo(() => findDuplicateChapterIds(chapters), [chapters]);
 
+  const wordCountByChapterId = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const ch of chapters) {
+      counts.set(ch.id, countWordsFromHtml(ch.content));
+    }
+    return counts;
+  }, [chapters]);
+
   const filteredChapters = useMemo(() => {
     const q = search.trim().toLowerCase();
     if (!q) {
@@ -212,7 +220,7 @@ export function ChapterListEditor({
             <>
               {filteredChapters.slice(0, displayLimit).map(({ ch, realIndex }) => {
                 const isDup = duplicateIds.has(ch.id);
-                const wordCount = countWordsFromHtml(ch.content);
+                const wordCount = wordCountByChapterId.get(ch.id) ?? 0;
                 return (
                   <li
                     key={ch.id}

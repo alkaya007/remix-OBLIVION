@@ -58,6 +58,8 @@ export function MainTabPager({
   const onChangeTabRef = useRef(onChangeTab);
   const disabledRef = useRef(disabled);
 
+  const isInitialSyncRef = useRef(true);
+
   activeTabRef.current = activeTab;
   onChangeTabRef.current = onChangeTab;
   disabledRef.current = disabled;
@@ -66,7 +68,9 @@ export function MainTabPager({
   useEffect(() => {
     const track = trackRef.current;
     if (!track) return;
-    track.style.transition = prefersReducedMotion() ? 'none' : SLIDE_TRANSITION;
+    const skipTransition = isInitialSyncRef.current || prefersReducedMotion();
+    isInitialSyncRef.current = false;
+    track.style.transition = skipTransition ? 'none' : SLIDE_TRANSITION;
     track.style.transform =
       activeTab === 'library' ? 'translate3d(0%, 0, 0)' : 'translate3d(-50%, 0, 0)';
   }, [activeTab]);
@@ -216,19 +220,36 @@ export function MainTabPager({
       }
     };
 
+    const cancelActiveDrag = () => {
+      if (mode === 'horizontal') {
+        mode = 'idle';
+        resetVisualToTab(activeTabRef.current);
+        return;
+      }
+      mode = 'idle';
+    };
+
     const onTouchEnd = () => finishDrag(false);
     const onTouchCancel = () => finishDrag(true);
+    const onWindowBlur = () => cancelActiveDrag();
+    const onVisibilityChange = () => {
+      if (document.hidden) cancelActiveDrag();
+    };
 
     container.addEventListener('touchstart', onTouchStart, { passive: true });
     container.addEventListener('touchmove', onTouchMove, { passive: false });
     container.addEventListener('touchend', onTouchEnd, { passive: true });
     container.addEventListener('touchcancel', onTouchCancel, { passive: true });
+    window.addEventListener('blur', onWindowBlur);
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     return () => {
       container.removeEventListener('touchstart', onTouchStart);
       container.removeEventListener('touchmove', onTouchMove);
       container.removeEventListener('touchend', onTouchEnd);
       container.removeEventListener('touchcancel', onTouchCancel);
+      window.removeEventListener('blur', onWindowBlur);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, []);
 
@@ -240,17 +261,11 @@ export function MainTabPager({
       <div
         ref={trackRef}
         className="flex w-[200%] h-full will-change-transform"
-        style={{
-          transform:
-            activeTab === 'library'
-              ? 'translate3d(0%, 0, 0)'
-              : 'translate3d(-50%, 0, 0)',
-          transition: SLIDE_TRANSITION
-        }}
       >
         <div
           className="w-1/2 h-full shrink-0 overflow-y-auto overflow-x-hidden overscroll-y-contain"
           aria-hidden={activeTab !== 'library'}
+          inert={activeTab !== 'library'}
         >
           {libraryPanel}
           {bottomSpacerHeight > 0 && (
@@ -261,6 +276,7 @@ export function MainTabPager({
         <div
           className="w-1/2 h-full shrink-0 overflow-y-auto overflow-x-hidden overscroll-y-contain"
           aria-hidden={activeTab !== 'scraper'}
+          inert={activeTab !== 'scraper'}
         >
           {scraperPanel}
           {bottomSpacerHeight > 0 && (

@@ -264,9 +264,36 @@ export function BookDetailScreen({
   const coverInputRef = useRef<HTMLInputElement>(null);
   const appendInputRef = useRef<HTMLInputElement>(null);
   const saveTimerRef = useRef<number | null>(null);
+  const latestTitleRef = useRef(title);
+  latestTitleRef.current = title;
+  const latestNotesRef = useRef(notes);
+  latestNotesRef.current = notes;
+  const hasPendingTextSaveRef = useRef(false);
   const chaptersContainerRef = useRef<HTMLDivElement>(null);
   const settingsSectionRef = useRef<HTMLElement>(null);
   const chapterRowRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
+
+  const matchingBookJobKey = useMemo(() => {
+    const allJobs =
+      backgroundJobs && backgroundJobs.length > 0
+        ? backgroundJobs
+        : backgroundJob
+        ? [backgroundJob]
+        : [];
+    return allJobs
+      .filter((j) => j.bookId === book.id)
+      .map((j) => `${j.id}:${j.status}:${j.savedCount}`)
+      .join('|');
+  }, [backgroundJob, backgroundJobs, book.id]);
+
+  const matchingBookInterruptedKey = useMemo(
+    () =>
+      interruptedJobs
+        .filter((j) => j.bookId === book.id)
+        .map((j) => `${j.id}:${j.status}`)
+        .join('|'),
+    [book.id, interruptedJobs]
+  );
 
   useBackHistory('detail-search', !isUnderlay && searchOpen, () => setSearchOpen(false));
   useBackHistory('detail-history', !isUnderlay && historyModalOpen, () => setHistoryModalOpen(false));
@@ -285,12 +312,35 @@ export function BookDetailScreen({
   }, [book.id]);
 
   useEffect(() => {
+    const activeBookId = book.id;
     setTitle(book.title);
     setNotes(book.notes || '');
     setRating(book.rating || 0);
+    latestTitleRef.current = book.title;
+    latestNotesRef.current = book.notes || '';
+    hasPendingTextSaveRef.current = false;
     setRecapData(null);
     setRecapError(null);
-  }, [book.id, book.title, book.notes, book.rating]);
+
+    return () => {
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+        if (hasPendingTextSaveRef.current && activeBookId) {
+          hasPendingTextSaveRef.current = false;
+          void FenrirDB.updateBookPartial(activeBookId, {
+            title: latestTitleRef.current,
+            notes: latestNotesRef.current
+          });
+        }
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [book.id]);
+
+  useEffect(() => {
+    setRating(book.rating || 0);
+  }, [book.rating]);
 
   useEffect(() => {
     setSourceEditorOpen(false);
@@ -298,6 +348,7 @@ export function BookDetailScreen({
   }, [book.id]);
 
   useEffect(() => {
+    if (isUnderlay) return;
     let active = true;
     void FenrirDB.getProgressHistory(book.id).then((list) => {
       if (active) setHistoryCount(list.length);
@@ -305,9 +356,17 @@ export function BookDetailScreen({
     return () => {
       active = false;
     };
-  }, [book.id, book.currentChapterIndex, book.lastParagraphIndex, book.scrollProgress, historyModalOpen]);
+  }, [
+    isUnderlay,
+    book.id,
+    book.currentChapterIndex,
+    book.lastParagraphIndex,
+    book.scrollProgress,
+    historyModalOpen
+  ]);
 
   useEffect(() => {
+    if (isUnderlay) return;
     let active = true;
     void FenrirDB.getBookTranslationProgress(book.id).then((prog) => {
       if (!active) return;
@@ -320,9 +379,10 @@ export function BookDetailScreen({
     return () => {
       active = false;
     };
-  }, [book.id, book.totalChapters, translationJob?.done, translationJob?.status]);
+  }, [isUnderlay, book.id, book.totalChapters, translationJob?.done, translationJob?.status]);
 
   useEffect(() => {
+    if (isUnderlay) return;
     let active = true;
     void FenrirDB.getBookMissingDownloadSummary(book.id).then((summary) => {
       if (active) setMissingSummary(summary);
@@ -330,9 +390,10 @@ export function BookDetailScreen({
     return () => {
       active = false;
     };
-  }, [book.id, book.totalChapters, backgroundJob, backgroundJobs, interruptedJobs]);
+  }, [isUnderlay, book.id, book.totalChapters, matchingBookJobKey, matchingBookInterruptedKey]);
 
   useEffect(() => {
+    if (isUnderlay) return;
     let active = true;
     setChaptersLoading((prev) => (chaptersList.length === 0 ? true : prev));
     void FenrirDB.getBookChapterSummaries(book.id)
@@ -352,13 +413,13 @@ export function BookDetailScreen({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
+    isUnderlay,
     book.id,
     book.totalChapters,
     translationJob?.done,
     translationJob?.status,
-    backgroundJob,
-    backgroundJobs,
-    interruptedJobs
+    matchingBookJobKey,
+    matchingBookInterruptedKey
   ]);
 
   useEffect(() => {
@@ -408,9 +469,13 @@ export function BookDetailScreen({
     if (saveTimerRef.current) {
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
-      await onUpdateDetails({ title, notes });
+      hasPendingTextSaveRef.current = false;
+      await onUpdateDetails({
+        title: latestTitleRef.current,
+        notes: latestNotesRef.current
+      });
     }
-  }, [notes, onUpdateDetails, title]);
+  }, [onUpdateDetails]);
 
   const triggerSlideToReader = useCallback(
     (target: ReaderJumpTarget | null = null, fromActiveDrag = false) => {
@@ -783,9 +848,17 @@ export function BookDetailScreen({
   };
 
   const scheduleSave = (nextTitle: string, nextNotes: string) => {
+    latestTitleRef.current = nextTitle;
+    latestNotesRef.current = nextNotes;
+    hasPendingTextSaveRef.current = true;
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     saveTimerRef.current = window.setTimeout(() => {
-      void onUpdateDetails({ title: nextTitle, notes: nextNotes });
+      saveTimerRef.current = null;
+      hasPendingTextSaveRef.current = false;
+      void onUpdateDetails({
+        title: latestTitleRef.current,
+        notes: latestNotesRef.current
+      });
     }, 350);
   };
 
@@ -1501,7 +1574,7 @@ export function BookDetailScreen({
 
                   {isChapterSearchActive &&
                     filteredSearchChapters.length > visibleChapters.length && (
-                      <div className="p-3 bg-[#0D0B16]/70 cream:bg-[#EFE7D9] neon-green:bg-[#0A110E] text-center">
+                      <div className="p-3 bg-[#0D0B16]/70 cream:bg-[#EFE7D9] neon-green:bg-[#0A110E] flex flex-wrap items-center justify-center gap-2">
                         <button
                           type="button"
                           onClick={() =>
@@ -1509,11 +1582,18 @@ export function BookDetailScreen({
                           }
                           className="min-h-[38px] px-4 py-1.5 rounded-xl bg-[#8B5CF6]/20 hover:bg-[#8B5CF6]/30 cream:bg-[#7C3AED]/14 cream:hover:bg-[#7C3AED]/22 neon-green:bg-[#00E676]/16 neon-green:hover:bg-[#00E676]/24 border border-[#8B5CF6]/45 cream:border-[#7C3AED]/40 neon-green:border-[#00E676]/35 text-xs font-semibold text-[#E2E8F0] cream:text-[#5B21B6] neon-green:text-[#00E676] transition-colors tabular-nums"
                         >
-                          Daha fazla göster (+{CHAPTERS_PER_PAGE} · Kalan{' '}
+                          Daha Fazla Göster (+{CHAPTERS_PER_PAGE} · Kalan{' '}
                           {(filteredSearchChapters.length - visibleChapters.length).toLocaleString(
                             'tr-TR'
                           )}
                           )
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSearchVisibleLimit(filteredSearchChapters.length)}
+                          className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#1A172B]/85 hover:bg-[#241F3A] cream:bg-[#FFFFFF] cream:hover:bg-[#FBF7F0] neon-green:bg-[#13201A] neon-green:hover:bg-[#1A2B23] border border-[#2A2442] cream:border-[#D8CCB8] neon-green:border-[#00E676]/25 text-xs font-medium text-[#CBD5E1] cream:text-[#463C34] neon-green:text-[#E8F3EC] transition-colors"
+                        >
+                          Tümünü Göster
                         </button>
                       </div>
                     )}

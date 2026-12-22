@@ -851,8 +851,9 @@
     // NEVER prune opacity:0 (fade-in/scroll-reveal story paragraphs) and NEVER touch >1200-char containers
     if (liveWin) {
       try {
-        const origNodes = sourceEl.querySelectorAll('*');
-        const cloneNodes = clone.querySelectorAll('*');
+        const HIDEABLE_SELECTOR = 'div,section,aside,nav,header,footer,dialog,p,[hidden],[style]';
+        const origNodes = sourceEl.querySelectorAll(HIDEABLE_SELECTOR);
+        const cloneNodes = clone.querySelectorAll(HIDEABLE_SELECTOR);
         const count = Math.min(origNodes.length, cloneNodes.length);
         for (let i = 0; i < count; i++) {
           const origEl = origNodes[i];
@@ -1009,11 +1010,15 @@
       .replace(/&gt;/gi, '>')
       .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
         const code = parseInt(hex, 16);
-        return Number.isFinite(code) ? String.fromCharCode(code) : '';
+        return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : '';
       })
       .replace(/&#(\d+);/g, (_, dec) => {
         const code = parseInt(dec, 10);
-        return Number.isFinite(code) ? String.fromCharCode(code) : '';
+        return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : '';
       });
 
   const htmlOrRawStringToProse = (val) => {
@@ -1534,16 +1539,26 @@
   mergeDiscoveredIntoCollector(discoverLinksFromDoc(document, location.href));
 
   const detectedBookTitle = extractBookTitle(document, location.href);
+  let lastEmbeddedUrl = '';
+  let lastEmbeddedComplete = false;
+  let lastEmbeddedResult = '';
+
   const extractCurrentActiveChapter = (bookTitle) => {
-    const domExtracted = extractChapter(document, location.href, '', bookTitle);
+    const curUrl = location.href;
+    const domExtracted = extractChapter(document, curUrl, '', bookTitle);
     const cleanedDom = cleanExtractedText(domExtracted.content || '');
     if (isValidChapterContent(cleanedDom)) {
       return { title: domExtracted.title, content: cleanedDom };
     }
-    const pageHtml = document.documentElement ? document.documentElement.outerHTML : '';
-    const embedded = extractFromEmbeddedScripts(pageHtml);
-    if (isValidChapterContent(embedded)) {
-      return { title: domExtracted.title, content: embedded };
+    const isDocComplete = document.readyState === 'complete';
+    if (curUrl !== lastEmbeddedUrl || (!lastEmbeddedComplete && isDocComplete)) {
+      lastEmbeddedUrl = curUrl;
+      lastEmbeddedComplete = isDocComplete;
+      const pageHtml = document.documentElement ? document.documentElement.outerHTML : '';
+      lastEmbeddedResult = extractFromEmbeddedScripts(pageHtml);
+    }
+    if (isValidChapterContent(lastEmbeddedResult)) {
+      return { title: domExtracted.title, content: lastEmbeddedResult };
     }
     return { title: domExtracted.title, content: cleanedDom };
   };
@@ -1552,8 +1567,9 @@
 
   const downloadPackage = (pkg) => {
     const blob = new Blob([JSON.stringify(pkg)], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
     const a = mk('a', '', document.body || document.documentElement);
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download =
       (
         tx(pkg.title)
@@ -1563,6 +1579,13 @@
       ).slice(0, 48) + '.fenrir.json';
     a.click();
     if (a.parentNode) a.parentNode.removeChild(a);
+    window.setTimeout(() => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore revoke errors
+      }
+    }, 15000);
   };
 
   const sendPackageToOblivion = (pkg, statusEl) => {
@@ -1808,10 +1831,81 @@
     };
   };
 
+  let activeFetchController = null;
+  const abortActiveFetch = () => {
+    if (activeFetchController) {
+      try {
+        activeFetchController.abort();
+      } catch {
+        // Ignore abort errors
+      }
+      activeFetchController = null;
+    }
+  };
+
+  const fetchWithTimeoutAndAbort = async (url, opts, timeoutMs, shouldAbort) => {
+    const effectiveTimeout =
+      typeof timeoutMs === 'number' && timeoutMs > 0 ? timeoutMs : 20000;
+    if (shouldAbort && shouldAbort()) {
+      const abortErr = new Error('Durduruldu');
+      abortErr.name = 'AbortError';
+      abortErr.isUserAbort = true;
+      throw abortErr;
+    }
+
+    const hasAbortController = typeof AbortController === 'function';
+    const controller = hasAbortController ? new AbortController() : null;
+    if (controller) {
+      abortActiveFetch();
+      activeFetchController = controller;
+    }
+
+    let timedOut = false;
+    let timerId = null;
+    if (controller) {
+      timerId = window.setTimeout(() => {
+        timedOut = true;
+        try {
+          controller.abort();
+        } catch {
+          // Ignore timeout abort errors
+        }
+      }, effectiveTimeout);
+    }
+
+    const fetchOpts = Object.assign({}, opts || {});
+    if (controller) {
+      fetchOpts.signal = controller.signal;
+    }
+
+    try {
+      return await fetch(url, fetchOpts);
+    } catch (err) {
+      if (timedOut) {
+        const timeoutErr = new Error('Timeout after ' + effectiveTimeout + 'ms');
+        timeoutErr.name = 'TimeoutError';
+        timeoutErr.isTimeout = true;
+        throw timeoutErr;
+      }
+      if (shouldAbort && shouldAbort()) {
+        const userAbortErr = new Error('Durduruldu');
+        userAbortErr.name = 'AbortError';
+        userAbortErr.isUserAbort = true;
+        throw userAbortErr;
+      }
+      throw err;
+    } finally {
+      if (timerId !== null) window.clearTimeout(timerId);
+      if (controller && activeFetchController === controller) {
+        activeFetchController = null;
+      }
+    }
+  };
+
   /**
    * In-viewport invisible same-origin <iframe> fallback for JS-rendered (SPA) chapters on mobile/desktop.
    * Uses in-viewport opacity:0.005 so Android Chrome never background-throttles hydration.
-   * Waits up to 15s (300ms poll), exits immediately once clean text >= 800 chars without loading banner,
+   * Waits up to 15s (650ms poll), exits immediately once clean text >= 800 chars without loading banner,
    * and ALWAYS cleans up inside `finally`.
    */
   const fetchChapterViaIframe = async (item, effectiveBookTitle, shouldAbort) => {
@@ -1853,7 +1947,7 @@
       iframe.src = targetUrl.href;
 
       const MAX_WAIT_MS = 15000;
-      const POLL_MS = 300;
+      const POLL_MS = 650;
       const deadline = Date.now() + MAX_WAIT_MS;
 
       let bestCleanLen = 0;
@@ -1990,7 +2084,12 @@
       }
 
       try {
-        const resp = await fetch(item.u, { credentials: 'include' });
+        const resp = await fetchWithTimeoutAndAbort(
+          item.u,
+          { credentials: 'include' },
+          20000,
+          shouldAbort
+        );
         if (!resp.ok) {
           lastHttpStatus = resp.status;
           lastFetchReason = 'HTTP ' + resp.status;
@@ -2077,8 +2176,12 @@
         if (onPreferIframe) onPreferIframe();
         break;
       } catch (err) {
+        if ((err && err.isUserAbort) || (shouldAbort && shouldAbort())) {
+          return { ok: false, reason: 'Durduruldu' };
+        }
         const msg = err && err.message ? String(err.message) : '';
-        lastFetchReason = /timeout|abort/i.test(msg) ? 'Zaman aşımı' : 'Ağ hatası';
+        lastFetchReason =
+          (err && err.isTimeout) || /timeout|abort/i.test(msg) ? 'Zaman aşımı' : 'Ağ hatası';
         if (attempt < MAX_RETRIES) {
           if (onStatus) onStatus('Deneme ' + (attempt + 2) + '/3 · ' + lastFetchReason);
           await wait(1200);
@@ -2533,6 +2636,7 @@
       if (running || scanningPages) return;
       if (liveRunning) {
         liveStopped = true;
+        abortActiveFetch();
         liveWalkBtn.textContent = 'Durduruluyor...';
         return;
       }
@@ -2621,7 +2725,7 @@
           let foundNext = null;
 
           while (Date.now() < deadline && !liveStopped) {
-            await wait(300);
+            await wait(650);
             const curUrl = location.href;
             const curExtracted = extractCurrentActiveChapter(effBookTitle);
             const curContent = curExtracted.content || '';
@@ -2717,6 +2821,7 @@
     stopped = true;
     stopScan = true;
     liveStopped = true;
+    abortActiveFetch();
     if (root.parentNode) root.parentNode.removeChild(root);
   };
 
@@ -2832,6 +2937,7 @@
       if (running || liveRunning) return;
       if (scanningPages) {
         stopScan = true;
+        abortActiveFetch();
         scanAllBtn.textContent = 'Durduruluyor...';
         return;
       }
@@ -2873,7 +2979,12 @@
             pageNum++;
             updateScanProgress('URL taranıyor');
             try {
-              const resp = await fetch(nextUrl, { credentials: 'include' });
+              const resp = await fetchWithTimeoutAndAbort(
+                nextUrl,
+                { credentials: 'include' },
+                20000,
+                () => stopScan
+              );
               if (!resp.ok) break;
               const html = await resp.text();
               const doc = parser.parseFromString(html, 'text/html');
@@ -3098,49 +3209,60 @@
           retryBtn.disabled = true;
           retryBtn.style.opacity = '0.6';
 
-          const parser = new DOMParser();
-          const effTitle = tx(bookTitleInput.value) || activeBookTitle;
-          for (let i = 0; i < failedSlots.length; i++) {
-            if (stopped) break;
-            const slot = failedSlots[i];
-            statusEl.textContent =
-              'Tekrar ' + (i + 1) + '/' + failedSlots.length + ': ' + slot.item.t;
-            const result = await fetchChapterWithRetry(slot.item, effTitle, parser, {
-              shouldAbort: () => stopped,
-              preferIframe,
-              onPreferIframe: () => {
-                preferIframe = true;
-              },
-              onRateLimit: () => {
-                sessionDelayMs = 900;
-              },
-              onStatus: (detail) => {
-                statusEl.textContent =
-                  'Tekrar ' +
-                  (i + 1) +
-                  '/' +
-                  failedSlots.length +
-                  ' (' +
-                  detail +
-                  '): ' +
-                  slot.item.t;
+          try {
+            const parser = new DOMParser();
+            const effTitle = tx(bookTitleInput.value) || activeBookTitle;
+            for (let i = 0; i < failedSlots.length; i++) {
+              if (stopped) break;
+              const slot = failedSlots[i];
+              statusEl.textContent =
+                'Tekrar ' + (i + 1) + '/' + failedSlots.length + ': ' + slot.item.t;
+              const result = await fetchChapterWithRetry(slot.item, effTitle, parser, {
+                shouldAbort: () => stopped,
+                preferIframe,
+                onPreferIframe: () => {
+                  preferIframe = true;
+                },
+                onRateLimit: () => {
+                  sessionDelayMs = 900;
+                },
+                onStatus: (detail) => {
+                  statusEl.textContent =
+                    'Tekrar ' +
+                    (i + 1) +
+                    '/' +
+                    failedSlots.length +
+                    ' (' +
+                    detail +
+                    '): ' +
+                    slot.item.t;
+                }
+              });
+              if (result.ok) {
+                slot.chapter = result.chapter;
+                slot.reason = '';
+              } else {
+                slot.reason = result.reason;
               }
-            });
-            if (result.ok) {
-              slot.chapter = result.chapter;
-              slot.reason = '';
-            } else {
-              slot.reason = result.reason;
+              // Patient 1500ms spacing on failed-chapter retries
+              if (i < failedSlots.length - 1 && !stopped) await wait(1500);
             }
-            // Patient 1500ms spacing on failed-chapter retries
-            if (i < failedSlots.length - 1 && !stopped) await wait(1500);
+          } catch (err) {
+            const errMsg = err && err.message ? String(err.message) : 'Beklenmeyen hata';
+            for (let i = 0; i < failedSlots.length; i++) {
+              if (!failedSlots[i].chapter && !failedSlots[i].reason) {
+                failedSlots[i].reason = errMsg;
+              }
+            }
+          } finally {
+            running = false;
+            goBtn.textContent = 'Bölümleri İndir';
+            goBtn.style.background = '#10b981';
+            goBtn.style.color = '#052e16';
+            retryBtn.disabled = false;
+            retryBtn.style.opacity = '';
+            renderBatchOutcome(false);
           }
-
-          running = false;
-          goBtn.textContent = 'Bölümleri İndir';
-          goBtn.style.background = '#10b981';
-          goBtn.style.color = '#052e16';
-          renderBatchOutcome(false);
         };
       }
 
@@ -3179,6 +3301,7 @@
       if (scanningPages || liveRunning) return;
       if (running) {
         stopped = true;
+        abortActiveFetch();
         goBtn.textContent = 'Durduruluyor...';
         return;
       }
@@ -3209,51 +3332,62 @@
         reason: ''
       }));
 
-      const parser = new DOMParser();
+      let batchCompletedNormally = false;
+      try {
+        const parser = new DOMParser();
 
-      for (let i = 0; i < activeBatchSlots.length; i++) {
-        if (stopped) {
-          activeBatchSlots[i].reason = 'Durduruldu';
-          continue;
-        }
-        const slot = activeBatchSlots[i];
-        statusEl.textContent = i + 1 + '/' + activeBatchSlots.length + ': ' + slot.item.t;
-        const result = await fetchChapterWithRetry(slot.item, activeBookTitle, parser, {
-          shouldAbort: () => stopped,
-          preferIframe,
-          onPreferIframe: () => {
-            preferIframe = true;
-          },
-          onRateLimit: () => {
-            sessionDelayMs = 900;
-          },
-          onStatus: (detail) => {
-            statusEl.textContent =
-              i + 1 + '/' + activeBatchSlots.length + ' (' + detail + '): ' + slot.item.t;
+        for (let i = 0; i < activeBatchSlots.length; i++) {
+          if (stopped) {
+            activeBatchSlots[i].reason = 'Durduruldu';
+            continue;
           }
-        });
+          const slot = activeBatchSlots[i];
+          statusEl.textContent = i + 1 + '/' + activeBatchSlots.length + ': ' + slot.item.t;
+          const result = await fetchChapterWithRetry(slot.item, activeBookTitle, parser, {
+            shouldAbort: () => stopped,
+            preferIframe,
+            onPreferIframe: () => {
+              preferIframe = true;
+            },
+            onRateLimit: () => {
+              sessionDelayMs = 900;
+            },
+            onStatus: (detail) => {
+              statusEl.textContent =
+                i + 1 + '/' + activeBatchSlots.length + ' (' + detail + '): ' + slot.item.t;
+            }
+          });
 
-        if (result.ok) {
-          slot.chapter = result.chapter;
-        } else {
-          slot.reason = result.reason;
-        }
+          if (result.ok) {
+            slot.chapter = result.chapter;
+          } else {
+            slot.reason = result.reason;
+          }
 
-        // Leave at least 600ms breathing room between consecutive iframe openings to avoid 429
-        if (i < activeBatchSlots.length - 1 && !stopped) {
-          const gapMs = preferIframe || result.via === 'iframe'
-            ? Math.max(sessionDelayMs, 600)
-            : sessionDelayMs;
-          await wait(gapMs);
+          // Leave at least 600ms breathing room between consecutive iframe openings to avoid 429
+          if (i < activeBatchSlots.length - 1 && !stopped) {
+            const gapMs = preferIframe || result.via === 'iframe'
+              ? Math.max(sessionDelayMs, 600)
+              : sessionDelayMs;
+            await wait(gapMs);
+          }
         }
+        batchCompletedNormally = true;
+      } catch (err) {
+        const errMsg = err && err.message ? String(err.message) : 'Beklenmeyen hata';
+        for (let i = 0; i < activeBatchSlots.length; i++) {
+          if (!activeBatchSlots[i].chapter && !activeBatchSlots[i].reason) {
+            activeBatchSlots[i].reason = errMsg;
+          }
+        }
+      } finally {
+        running = false;
+        goBtn.textContent = 'Bölümleri İndir';
+        goBtn.style.background = '#10b981';
+        goBtn.style.color = '#052e16';
+
+        renderBatchOutcome(batchCompletedNormally);
       }
-
-      running = false;
-      goBtn.textContent = 'Bölümleri İndir';
-      goBtn.style.background = '#10b981';
-      goBtn.style.color = '#052e16';
-
-      renderBatchOutcome(true);
     };
   }
 

@@ -14,17 +14,32 @@ const coverUrlCache = new Map<string, string>();
 const missingCoverIds = new Set<string>();
 const inFlightCoverLoads = new Map<string, Promise<string | null>>();
 const retriedAfterErrorIds = new Set<string>();
-const cacheListeners = new Set<() => void>();
+const cacheListenersByCoverId = new Map<string, Set<() => void>>();
 
 let globalListenersInitialized = false;
 
-function notifyCacheListeners(): void {
-  cacheListeners.forEach((fn) => {
-    try {
-      fn();
-    } catch {
-      // Ignore subscriber error
-    }
+function notifyCacheListeners(coverImageId?: string): void {
+  if (coverImageId) {
+    const listeners = cacheListenersByCoverId.get(coverImageId);
+    if (!listeners) return;
+    listeners.forEach((fn) => {
+      try {
+        fn();
+      } catch {
+        // Ignore subscriber error
+      }
+    });
+    return;
+  }
+
+  cacheListenersByCoverId.forEach((listeners) => {
+    listeners.forEach((fn) => {
+      try {
+        fn();
+      } catch {
+        // Ignore subscriber error
+      }
+    });
   });
 }
 
@@ -69,7 +84,7 @@ export function invalidateBookCoverCache(bookId: string): void {
   }
   missingCoverIds.delete(coverId);
   retriedAfterErrorIds.delete(coverId);
-  notifyCacheListeners();
+  notifyCacheListeners(coverId);
 }
 
 function retryMissingCoversOnWake(): void {
@@ -135,7 +150,7 @@ async function fetchCoverUrlWithRetry(coverImageId: string): Promise<string | nu
     return null;
   })().finally(() => {
     inFlightCoverLoads.delete(coverImageId);
-    notifyCacheListeners();
+    notifyCacheListeners(coverImageId);
   });
 
   inFlightCoverLoads.set(coverImageId, loadPromise);
@@ -166,28 +181,31 @@ export function useBookCoverState(book: Book | null | undefined): BookCoverState
   }, [book?.id, externalCover, legacyInlineCover]);
 
   useEffect(() => {
+    if (!coverImageId) return;
     const listener = () => {
       setCacheRevision((v) => v + 1);
     };
-    cacheListeners.add(listener);
+    let listeners = cacheListenersByCoverId.get(coverImageId);
+    if (!listeners) {
+      listeners = new Set();
+      cacheListenersByCoverId.set(coverImageId, listeners);
+    }
+    listeners.add(listener);
     return () => {
-      cacheListeners.delete(listener);
+      const currentListeners = cacheListenersByCoverId.get(coverImageId);
+      if (!currentListeners) return;
+      currentListeners.delete(listener);
+      if (currentListeners.size === 0) {
+        cacheListenersByCoverId.delete(coverImageId);
+      }
     };
-  }, []);
+  }, [coverImageId]);
 
   useEffect(() => {
     if (!coverImageId) return;
     if (coverUrlCache.has(coverImageId) || missingCoverIds.has(coverImageId)) return;
 
-    let active = true;
-    void fetchCoverUrlWithRetry(coverImageId).then(() => {
-      if (active) {
-        setCacheRevision((v) => v + 1);
-      }
-    });
-    return () => {
-      active = false;
-    };
+    void fetchCoverUrlWithRetry(coverImageId);
   }, [coverImageId, cacheRevision]);
 
   const handleImageError = useCallback(() => {
@@ -210,7 +228,7 @@ export function useBookCoverState(book: Book | null | undefined): BookCoverState
       }
 
       missingCoverIds.add(coverImageId);
-      notifyCacheListeners();
+      notifyCacheListeners(coverImageId);
       return;
     }
 

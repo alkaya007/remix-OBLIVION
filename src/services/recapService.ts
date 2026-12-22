@@ -234,6 +234,27 @@ function writeCachedRecapIntro(cacheKey: string, result: RecapIntroResult): void
   }
 }
 
+export function clearBookRecapCaches(bookId: string): void {
+  if (!bookId) return;
+  const prefix = `${bookId}:`;
+  for (const storageKey of [RECAP_CACHE_KEY, RECAP_INTRO_CACHE_KEY]) {
+    try {
+      const raw = localStorage.getItem(storageKey);
+      if (!raw) continue;
+      const list = JSON.parse(raw) as Array<{ cacheKey?: string }>;
+      if (!Array.isArray(list)) continue;
+      const filtered = list.filter(
+        (item) => item && typeof item.cacheKey === 'string' && !item.cacheKey.startsWith(prefix)
+      );
+      if (filtered.length !== list.length) {
+        localStorage.setItem(storageKey, JSON.stringify(filtered));
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+}
+
 function buildExtractiveThreeSentenceRecap(
   paragraphs: string[],
   chapterLabel: string

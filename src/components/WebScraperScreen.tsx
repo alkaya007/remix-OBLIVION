@@ -29,10 +29,7 @@ import {
   type BackgroundDownloadJob
 } from '../services/backgroundScraper';
 import type { TranslationJob } from '../services/translationEngine';
-import {
-  extractSingleChapterFromHtml,
-  openOblivionDownloaderOverlay
-} from '../services/bookmarkletGenerator';
+import { extractSingleChapterFromHtml } from '../services/bookmarkletGenerator';
 import { buildBookmarkletMiniLoader } from '../utils/bookmarkletLoader';
 import {
   buildStagedImportFromExtractedChapter,
@@ -158,9 +155,6 @@ export function WebScraperScreen({
 
   // Bookmarklet & Package Importer state
   const [bookmarkletOpen, setBookmarkletOpen] = useState(false);
-  const [bmRangeStart, setBmRangeStart] = useState('1');
-  const [bmRangeEnd, setBmRangeEnd] = useState('');
-  const [bmDelayMs, setBmDelayMs] = useState('450');
   const [copiedBm, setCopiedBm] = useState(false);
   const [importingPackage, setImportingPackage] = useState(false);
   const [importedPackageResult, setImportedPackageResult] = useState<ImportedPackageResult | null>(
@@ -176,22 +170,29 @@ export function WebScraperScreen({
 
   useBackHistory('scraper-bookmarklet', bookmarkletOpen, () => setBookmarkletOpen(false));
 
-  const bookmarkletOptions = useMemo(() => {
-    const startNum = parseInt(bmRangeStart, 10);
-    const endNum = parseInt(bmRangeEnd, 10);
-    const delayNum = parseInt(bmDelayMs, 10);
-    return {
-      startChapter: Number.isFinite(startNum) && startNum >= 1 ? startNum : 1,
-      endChapter: Number.isFinite(endNum) && endNum >= 1 ? endNum : null,
-      delayMs: Number.isFinite(delayNum) && delayNum >= 100 ? delayNum : 450,
-      appOrigin: typeof window !== 'undefined' ? window.location.origin : ''
-    };
-  }, [bmDelayMs, bmRangeEnd, bmRangeStart]);
-
   const bookmarkletCode = useMemo(
-    () => buildBookmarkletMiniLoader(bookmarkletOptions.appOrigin),
-    [bookmarkletOptions.appOrigin]
+    () =>
+      buildBookmarkletMiniLoader(
+        typeof window !== 'undefined' ? window.location.origin : ''
+      ),
+    []
   );
+
+  const handleTestBookmarklet = () => {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return;
+    const prev = document.getElementById('oblivion-bm-test-script');
+    if (prev && prev.parentNode) {
+      prev.parentNode.removeChild(prev);
+    }
+    const script = document.createElement('script');
+    script.id = 'oblivion-bm-test-script';
+    script.src = `${window.location.origin}/bookmarklet.js?t=${Date.now()}`;
+    script.async = true;
+    script.onerror = () => {
+      onShowToast('Yer imi betiği (/bookmarklet.js) yüklenemedi.', true);
+    };
+    (document.head || document.documentElement).appendChild(script);
+  };
 
   const lastHandledShareNonceRef = useRef<number | null>(null);
 
@@ -477,7 +478,7 @@ export function WebScraperScreen({
   const handleGeneratePatternAndQueue = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     try {
-      const { syntheticInspect, links, resolvedTitle, parsedHost, startNum, endNum } =
+      const { syntheticInspect, links, resolvedTitle, parsedHost } =
         buildSequentialPatternPayload();
 
       setInspectResult(syntheticInspect);
@@ -491,8 +492,6 @@ export function WebScraperScreen({
       setRangeStart('1');
       setRangeEnd(String(links.length));
       setBlockedPromptError(null);
-      setBmRangeStart(String(startNum));
-      setBmRangeEnd(String(endNum));
 
       onShowToast(
         `${links.length} sıralı bölüm linki oluşturuldu ve indirme kuyruğuna eklendi.`
@@ -522,9 +521,7 @@ export function WebScraperScreen({
 
   const handlePreviewPatternLinks = () => {
     try {
-      const { syntheticInspect, startNum, endNum } = buildSequentialPatternPayload();
-      setBmRangeStart(String(startNum));
-      setBmRangeEnd(String(endNum));
+      const { syntheticInspect } = buildSequentialPatternPayload();
       applyInspectResult(syntheticInspect);
     } catch (err) {
       onShowToast(err instanceof Error ? err.message : 'Linkler oluşturulamadı.', true);
@@ -1375,52 +1372,6 @@ export function WebScraperScreen({
                 cihazınıza indirir.
               </p>
 
-              {/* Preset Range & Delay Controls */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="space-y-1">
-                  <label htmlFor="bm-start" className="block text-xs font-medium text-[#94A3B8]">
-                    Varsayılan Başlangıç
-                  </label>
-                  <input
-                    id="bm-start"
-                    type="number"
-                    min={1}
-                    value={bmRangeStart}
-                    onChange={(e) => setBmRangeStart(e.target.value)}
-                    className="w-full min-h-[40px] bg-[#09080E] text-[#E2E8F0] border border-[#2A2442] focus:border-[#8B5CF6] rounded-xl px-3 py-1.5 text-sm tabular-nums outline-none"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label htmlFor="bm-end" className="block text-xs font-medium text-[#94A3B8]">
-                    Varsayılan Bitiş (Boş = Tümü)
-                  </label>
-                  <input
-                    id="bm-end"
-                    type="number"
-                    min={1}
-                    value={bmRangeEnd}
-                    placeholder="Tümü"
-                    onChange={(e) => setBmRangeEnd(e.target.value)}
-                    className="w-full min-h-[40px] bg-[#09080E] text-[#E2E8F0] border border-[#2A2442] focus:border-[#8B5CF6] rounded-xl px-3 py-1.5 text-sm tabular-nums outline-none"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label htmlFor="bm-delay" className="block text-xs font-medium text-[#94A3B8]">
-                    Bölüm Arası Bekleme (ms)
-                  </label>
-                  <input
-                    id="bm-delay"
-                    type="number"
-                    min={100}
-                    max={5000}
-                    step={50}
-                    value={bmDelayMs}
-                    onChange={(e) => setBmDelayMs(e.target.value)}
-                    className="w-full min-h-[40px] bg-[#09080E] text-[#E2E8F0] border border-[#2A2442] focus:border-[#8B5CF6] rounded-xl px-3 py-1.5 text-sm tabular-nums outline-none"
-                  />
-                </div>
-              </div>
-
               {/* Generated Single-Line Bookmarklet Box */}
               <div className="space-y-2.5">
                 <div className="rounded-xl bg-[#8B5CF6]/12 cream:bg-[#EDE9FE] neon-green:bg-[#00E676]/10 border border-[#8B5CF6]/35 cream:border-[#C4B5FD] neon-green:border-[#00E676]/30 px-3 py-2 text-xs font-medium text-[#DDD6FE] cream:text-[#5B21B6] neon-green:text-[#A7F3D0]">
@@ -1451,9 +1402,9 @@ export function WebScraperScreen({
 
                     <button
                       type="button"
-                      onClick={() => openOblivionDownloaderOverlay(bookmarkletOptions)}
+                      onClick={handleTestBookmarklet}
                       className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] border border-[#2A2442] text-xs font-medium text-[#C4B5FD] inline-flex items-center gap-1.5 transition-colors"
-                      title="OBLIVION İndirici penceresini test edin"
+                      title="Güncel /bookmarklet.js indirici penceresini test edin"
                     >
                       <Play className="w-3.5 h-3.5" />
                       <span>Test Et</span>
