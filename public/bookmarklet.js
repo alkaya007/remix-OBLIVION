@@ -218,7 +218,8 @@
     'main'
   ].join(',');
 
-  const JUNK_SELECTORS = [
+  // Non-content tags that can always be removed safely
+  const ALWAYS_STRIP_SELECTORS = [
     'script',
     'style',
     'noscript',
@@ -234,7 +235,11 @@
     'button',
     'input',
     'select',
-    'textarea',
+    'textarea'
+  ].join(',');
+
+  // Broad UI/chrome selectors: NEVER delete a matched element if it holds >1200 chars or >6 <p> tags
+  const BROAD_JUNK_SELECTORS = [
     '[role="dialog"]',
     '[aria-modal="true"]',
     '[aria-hidden="true"]',
@@ -270,6 +275,18 @@
     '.cookie-banner'
   ].join(',');
 
+  // Protects main story containers (>1200 chars or >6 <p> paragraphs) from accidental broad deletion
+  const isProtectedMainContainer = (el) => {
+    if (!el) return false;
+    try {
+      if (tx(el.textContent).length > 1200) return true;
+      if (el.querySelectorAll && el.querySelectorAll('p').length > 6) return true;
+    } catch {
+      // Ignore DOM inspection errors
+    }
+    return false;
+  };
+
   // Only true loading-skeleton phrases indicate an unloaded SPA chapter
   const STORY_LOADING_RE =
     /(bölüm\s+yükleniyor|bolum\s+yukleniyor|loading\s+chapter|yükleniyor\.\.\.|yukleniyor\.\.\.)/i;
@@ -278,31 +295,49 @@
   const CHROME_LINE_JUNK_RE =
     /(kendi\s+hik[âa]yeni\s+burada\s+yay[ıi]nla|özgün\s+novelini\s+yaz|ozgun\s+novelini\s+yaz|okuyucu\s+ayarları|okuyucu\s+ayarlari|okuma\s+deneyiminizi\s+özelleştirin|okuma\s+deneyiminizi\s+ozellestirin|yazı\s+tipi\s+ailesi|yazi\s+tipi\s+ailesi|yorum\s+yapmak\s+için|hakaret\/taciz|bu\s+site\s+çerez|bölüm\s+yükleniyor|bolum\s+yukleniyor|loading\s+chapter|yorumu\s+bildir)/i;
 
-  // Comment block cut-off marker: chop everything from here downward so comments never pollute story text
+  // Trailing comment block cut-off marker (applied ONLY when index >= 800 AND >= 50% of full text!)
   const COMMENT_CUTOFF_RE =
     /(?:yorumu\s+bildir|^\s*yorumlar(?:\s*\(\d+\)|\s*:\s*|\s+\d+)?\s*$|^\s*comments?(?:\s*\(\d+\)|\s*:\s*|\s+\d+)?\s*$)/i;
 
   /**
-   * Cleans site UI chrome lines and truncates trailing comment sections instead of rejecting valid chapters.
+   * Cleans site UI chrome lines and truncates trailing comment sections ONLY in the lower half
+   * of the text (cutIndex >= 800 chars AND >= 50% of total text) so top-of-page "Yorumlar" badges
+   * NEVER slice off the story body!
    */
   const cleanExtractedText = (rawText) => {
     const rawLines = String(rawText || '').split(/\n+/);
-    const kept = [];
+
+    // Pass 1: filter obvious junk lines while marking candidate comment-section lines
+    const filtered = [];
+    let totalKeptChars = 0;
     for (let i = 0; i < rawLines.length; i++) {
       const line = tx(rawLines[i]);
       if (!line) continue;
-      if (COMMENT_CUTOFF_RE.test(line)) {
-        // Cut off trailing comment section once we reach "Yorumu Bildir" or "Yorumlar"
-        if (kept.length > 0 || /yorumu\s+bildir/i.test(line)) {
+      const isCommentBoundary = COMMENT_CUTOFF_RE.test(line);
+      if (!isCommentBoundary && (NAV_LINE_JUNK_RE.test(line) || CHROME_LINE_JUNK_RE.test(line))) {
+        continue;
+      }
+      filtered.push({ line, isCommentBoundary });
+      if (!isCommentBoundary) totalKeptChars += line.length + 2;
+    }
+
+    // Pass 2: cut at comment boundary ONLY if we are >= 800 chars in AND past the first 50% of text
+    const kept = [];
+    let charsSoFar = 0;
+    const minCutOffset = Math.max(800, Math.floor(totalKeptChars * 0.5));
+    for (let i = 0; i < filtered.length; i++) {
+      const entry = filtered[i];
+      if (entry.isCommentBoundary) {
+        if (charsSoFar >= minCutOffset) {
           break;
         }
+        // Appeared in header / upper half -> skip just this line, DO NOT truncate story below!
         continue;
       }
-      if (NAV_LINE_JUNK_RE.test(line) || CHROME_LINE_JUNK_RE.test(line)) {
-        continue;
-      }
-      kept.push(line);
+      kept.push(entry.line);
+      charsSoFar += entry.line.length + 2;
     }
+
     return kept.join('\n\n');
   };
 
@@ -679,12 +714,12 @@
     return 'Bölüm';
   };
 
-  // Uses live visibility pruning on mounted docs (document / iframe) and .textContent on clones
+  // Uses live doc.defaultView.getComputedStyle pruning + strict >1200-char / >6-<p> container protection
   const extractTextFromElement = (sourceEl) => {
     const ownerDoc = sourceEl.ownerDocument;
     const liveWin = ownerDoc && ownerDoc.defaultView ? ownerDoc.defaultView : null;
 
-    if (liveWin) {
+    if (liveWin && !isProtectedMainContainer(sourceEl)) {
       try {
         const rootStyle = liveWin.getComputedStyle(sourceEl);
         if (
@@ -701,14 +736,16 @@
 
     const clone = sourceEl.cloneNode(true);
 
-    // Strip hidden UI modals/drawers (e.g. hidden "Okuyucu Ayarları") in live iframe/page DOM
+    // Strip small hidden UI modals/drawers in live iframe/page DOM, NEVER touching >1200-char main containers
     if (liveWin) {
       try {
         const origNodes = sourceEl.querySelectorAll('*');
         const cloneNodes = clone.querySelectorAll('*');
         const count = Math.min(origNodes.length, cloneNodes.length);
         for (let i = 0; i < count; i++) {
-          const st = liveWin.getComputedStyle(origNodes[i]);
+          const origEl = origNodes[i];
+          if (isProtectedMainContainer(origEl)) continue;
+          const st = liveWin.getComputedStyle(origEl);
           if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) {
             cloneNodes[i].setAttribute('data-obl-hidden', '1');
           }
@@ -724,9 +761,19 @@
       }
     }
 
-    const junkNodes = clone.querySelectorAll(JUNK_SELECTORS);
-    for (let i = 0; i < junkNodes.length; i++) {
-      if (junkNodes[i].parentNode) junkNodes[i].parentNode.removeChild(junkNodes[i]);
+    // 1. Always remove strictly non-content tags (script, style, nav, button, etc.)
+    const alwaysJunk = clone.querySelectorAll(ALWAYS_STRIP_SELECTORS);
+    for (let i = 0; i < alwaysJunk.length; i++) {
+      if (alwaysJunk[i].parentNode) alwaysJunk[i].parentNode.removeChild(alwaysJunk[i]);
+    }
+
+    // 2. Broad UI/chrome selectors: strictly skip any node with >1200 chars or >6 <p> tags
+    const broadJunk = clone.querySelectorAll(BROAD_JUNK_SELECTORS);
+    for (let i = 0; i < broadJunk.length; i++) {
+      const node = broadJunk[i];
+      if (!node.parentNode) continue;
+      if (isProtectedMainContainer(node)) continue;
+      node.parentNode.removeChild(node);
     }
 
     const brs = clone.querySelectorAll('br');
@@ -751,7 +798,10 @@
       for (let j = 0; j < parts.length; j++) {
         const cleaned = tx(parts[j]);
         if (!cleaned) continue;
-        if (NAV_LINE_JUNK_RE.test(cleaned) || CHROME_LINE_JUNK_RE.test(cleaned)) {
+        if (
+          !COMMENT_CUTOFF_RE.test(cleaned) &&
+          (NAV_LINE_JUNK_RE.test(cleaned) || CHROME_LINE_JUNK_RE.test(cleaned))
+        ) {
           continue;
         }
         lines.push(cleaned);
@@ -853,13 +903,14 @@
         }
         const idClass = (el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '');
         if (
+          !isProtectedMainContainer(el) &&
           /(comment|sidebar|footer|header|navbar|menu|modal|drawer|setting|popup|cookie|ads|banner|promo|related|recommend|toast)/i.test(
             idClass
           )
         ) {
           continue;
         }
-        if (liveWin) {
+        if (liveWin && !isProtectedMainContainer(el)) {
           try {
             const st = liveWin.getComputedStyle(el);
             if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) {
@@ -887,7 +938,10 @@
         let narrativeChars = 0;
         for (let p = 0; p < pNodes.length; p++) {
           const pNode = pNodes[p];
-          if (pNode.closest('[class*="comment"],[id*="comment"],[class*="modal"],[class*="setting"]')) {
+          const junkParent = pNode.closest(
+            '[class*="comment"],[id*="comment"],[class*="modal"],[class*="setting"]'
+          );
+          if (junkParent && !isProtectedMainContainer(junkParent)) {
             continue;
           }
           const pText = tx(pNode.textContent);
@@ -1380,7 +1434,7 @@
 
     const iframe = document.createElement('iframe');
     iframe.style.cssText =
-      'position:fixed;top:0;left:0;width:390px;height:700px;opacity:0.005;pointer-events:none;z-index:-1;border:0;';
+      'position:fixed;top:0;left:0;width:390px;height:700px;opacity:0.01;pointer-events:none;z-index:2147483640;border:0;';
     iframe.setAttribute('aria-hidden', 'true');
     iframe.tabIndex = -1;
 
@@ -1406,7 +1460,8 @@
       const POLL_MS = 300;
       const deadline = Date.now() + MAX_WAIT_MS;
 
-      let bestLen = 0;
+      let bestCleanLen = 0;
+      let bestRawLen = 0;
       let prevShortValidLen = 0;
       let lockedDetected = false;
       let sawBodyLoading = false;
@@ -1442,16 +1497,18 @@
 
         if (doc && doc.body && (loaded || (doc.URL && doc.URL !== 'about:blank'))) {
           try {
-            const visibleBodyText = tx(doc.body.innerText || '');
+            const visibleBodyText = tx(doc.body.innerText || doc.body.textContent || '');
+            if (visibleBodyText.length > bestRawLen) bestRawLen = visibleBodyText.length;
+
             const bodyStillLoading = STORY_LOADING_RE.test(visibleBodyText);
             if (bodyStillLoading) sawBodyLoading = true;
 
             const extracted = extractChapter(doc, item.u, item.t, effectiveBookTitle);
             const cleanedText = cleanExtractedText(extracted.content || '');
             const len = cleanedText.length;
-            if (len > bestLen) bestLen = len;
+            if (len > bestCleanLen) bestCleanLen = len;
 
-            // Early exit: real chapter (>= 800 cleaned chars) ready immediately -> close iframe & return!
+            // Early exit ONLY when real story content (>= 800 cleaned chars) arrives
             if (len >= 800 && !STORY_LOADING_RE.test(cleanedText)) {
               return {
                 ok: true,
@@ -1463,8 +1520,8 @@
               };
             }
 
-            // Shorter valid chapter (250..799 chars): accept once loading banner is gone & text stabilized
-            if (!bodyStillLoading && !isLoadingOrChromeText(cleanedText, 250)) {
+            // Never exit early on short 93-249 char skeletons; only accept 250..799 once stable & not loading
+            if (!bodyStillLoading && len >= 250 && !isLoadingOrChromeText(cleanedText, 250)) {
               if (prevShortValidLen > 0 && len === prevShortValidLen) {
                 return {
                   ok: true,
@@ -1493,9 +1550,19 @@
 
       if (lockedDetected) return { ok: false, reason: 'Kilitli/Ücretli' };
       if (blockedTicksAfterLoad > 0) return { ok: false, reason: 'Erişim/CSP engeli' };
-      if (sawBodyLoading && bestLen < 250) return { ok: false, reason: 'Yükleniyor ekranında kaldı' };
-      if (loaded) return { ok: false, reason: 'Çok kısa: ' + bestLen + ' krk' };
-      return { ok: false, reason: 'Zaman aşımı' };
+      if (sawBodyLoading && bestCleanLen < 250 && bestRawLen < 1200) {
+        return { ok: false, reason: 'ham: ' + bestRawLen + ' krk · Yükleniyor' };
+      }
+      if (loaded) {
+        return {
+          ok: false,
+          reason: 'ham: ' + bestRawLen + ' krk → temiz: ' + bestCleanLen + ' krk'
+        };
+      }
+      return {
+        ok: false,
+        reason: 'ham: ' + bestRawLen + ' krk → temiz: ' + bestCleanLen + ' krk'
+      };
     } catch {
       return { ok: false, reason: 'Erişim/CSP engeli' };
     } finally {
