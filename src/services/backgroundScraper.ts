@@ -38,6 +38,7 @@ export type BackgroundJobStatus =
 export interface BackgroundDownloadJob {
   id: string;
   mode: 'new' | 'append' | 'retry';
+  isHidden?: boolean;
   bookId: string | null;
   bookTitle: string;
   bookAuthor: string;
@@ -163,29 +164,34 @@ let cachedAllJobsSnapshot: BackgroundDownloadJob[] = [];
 let cachedPrimaryJobSnapshot: BackgroundDownloadJob | null = null;
 let cachedInterruptedSnapshot: DownloadJobRecord[] = [];
 
-let inspectorDraft: ScraperInspectorDraft = {
-  inputMode: 'url',
-  urlInput: '',
-  patternSuffix: 'bolum-{n}',
-  patternStart: '1',
-  patternEnd: '100',
-  patternBookTitle: '',
-  htmlInput: '',
-  inspectResult: null,
-  bookTitle: '',
-  bookAuthor: '',
-  linksList: [],
-  selectedUrls: new Set(),
-  linkScope: 'chapters',
-  linkSearch: '',
-  rangeStart: '1',
-  rangeEnd: '50',
-  displayLimit: 150,
-  alsoDownloadEpub: true,
-  autoTranslate: false,
-  autoDownloadTranslatedEpub: false,
-  translationStyle: DEFAULT_TRANSLATION_STYLE
-};
+function createEmptyInspectorDraft(): ScraperInspectorDraft {
+  return {
+    inputMode: 'url',
+    urlInput: '',
+    patternSuffix: 'bolum-{n}',
+    patternStart: '1',
+    patternEnd: '100',
+    patternBookTitle: '',
+    htmlInput: '',
+    inspectResult: null,
+    bookTitle: '',
+    bookAuthor: '',
+    linksList: [],
+    selectedUrls: new Set(),
+    linkScope: 'chapters',
+    linkSearch: '',
+    rangeStart: '1',
+    rangeEnd: '50',
+    displayLimit: 150,
+    alsoDownloadEpub: true,
+    autoTranslate: false,
+    autoDownloadTranslatedEpub: false,
+    translationStyle: DEFAULT_TRANSLATION_STYLE
+  };
+}
+
+let inspectorDraft: ScraperInspectorDraft = createEmptyInspectorDraft();
+let secretInspectorDraft: ScraperInspectorDraft = createEmptyInspectorDraft();
 
 const jobListeners = new Set<() => void>();
 const chapterListeners = new Set<(event: ChapterSavedEvent) => void>();
@@ -242,6 +248,7 @@ function toBackgroundDownloadJob(record: DownloadJobRecord): BackgroundDownloadJ
   return {
     id: record.id,
     mode: record.mode,
+    isHidden: Boolean(record.isHidden),
     bookId: hideUncreatedBookId ? null : record.bookId,
     bookTitle: record.bookTitle,
     bookAuthor: record.bookAuthor,
@@ -318,12 +325,13 @@ function emitJobChange(): void {
   rebuildSnapshots();
   setDownloadWakeLockActive(runningControllers.size > 0);
   const pausedBlocked = cachedInterruptedSnapshot
-    .filter((rec) => rec.blockedByCloudflare)
+    .filter((rec) => rec.blockedByCloudflare && !rec.isHidden)
     .map(toBackgroundDownloadJob);
+  const publicJobsForNotifications = cachedAllJobsSnapshot.filter((j) => !j.isHidden);
   void syncDownloadNotifications(
     pausedBlocked.length > 0
-      ? [...cachedAllJobsSnapshot, ...pausedBlocked]
-      : cachedAllJobsSnapshot
+      ? [...publicJobsForNotifications, ...pausedBlocked]
+      : publicJobsForNotifications
   );
   jobListeners.forEach((fn) => {
     try {
@@ -408,6 +416,21 @@ export function updateInspectorDraft(partial: Partial<ScraperInspectorDraft>) {
     ...inspectorDraft,
     ...partial
   };
+}
+
+export function getSecretInspectorDraft(): ScraperInspectorDraft {
+  return secretInspectorDraft;
+}
+
+export function updateSecretInspectorDraft(partial: Partial<ScraperInspectorDraft>) {
+  secretInspectorDraft = {
+    ...secretInspectorDraft,
+    ...partial
+  };
+}
+
+export function clearSecretInspectorDraft(): void {
+  secretInspectorDraft = createEmptyInspectorDraft();
 }
 
 function trackPendingStop(
@@ -510,11 +533,16 @@ export async function stopDownloadJobById(jobId: string): Promise<void> {
   }
 }
 
-export function stopBackgroundDownload(): void {
+export function stopBackgroundDownload(options?: { isHidden?: boolean }): void {
+  const scope =
+    typeof options?.isHidden === 'boolean'
+      ? cachedAllJobsSnapshot.filter((j) => Boolean(j.isHidden) === options.isHidden)
+      : cachedAllJobsSnapshot;
   const target =
-    cachedAllJobsSnapshot.find((j) => j.status === 'running') ||
-    cachedAllJobsSnapshot.find((j) => j.status === 'queued') ||
-    cachedPrimaryJobSnapshot;
+    scope.find((j) => j.status === 'running') ||
+    scope.find((j) => j.status === 'queued') ||
+    scope[0] ||
+    null;
   if (target) {
     void stopDownloadJobById(target.id);
   }
@@ -591,8 +619,14 @@ export function dismissBackgroundJobById(jobId: string): void {
   emitJobChange();
 }
 
-export function dismissBackgroundJobBanner(): void {
+export function dismissBackgroundJobBanner(options?: { isHidden?: boolean }): void {
   for (const rec of recordsById.values()) {
+    if (
+      typeof options?.isHidden === 'boolean' &&
+      Boolean(rec.isHidden) !== options.isHidden
+    ) {
+      continue;
+    }
     if (rec.status !== 'running' && rec.status !== 'queued' && rec.status !== 'paused') {
       dismissedBannerIds.add(rec.id);
     }
@@ -809,7 +843,8 @@ function buildEnsureBookPayload(record: DownloadJobRecord): Book | undefined {
     autoTranslateNewChapters: record.autoTranslate,
     autoDownloadTranslatedEpub: record.autoDownloadTranslatedEpub,
     termDictionary: record.termDictionary || [],
-    translationStyle: record.translationStyle
+    translationStyle: record.translationStyle,
+    ...(record.isHidden ? { isHidden: true } : {})
   };
 }
 
@@ -1655,6 +1690,7 @@ export async function startBackgroundNovelDownload(params: {
   autoTranslate?: boolean;
   autoDownloadTranslatedEpub?: boolean;
   translationStyle?: TranslationStyleId;
+  isHidden?: boolean;
 }): Promise<void> {
   if (!params.targets.length) {
     throw new Error('Lütfen en az bir bölüm bağlantısı seçin.');
@@ -1684,6 +1720,7 @@ export async function startBackgroundNovelDownload(params: {
   const record: DownloadJobRecord = {
     id: jobId,
     mode: 'new',
+    isHidden: Boolean(params.isHidden),
     bookId: targetBookId,
     bookTitle: finalTitle,
     bookAuthor: finalAuthor,
@@ -1765,6 +1802,7 @@ export async function startBackgroundAppendDownload(params: {
   const record: DownloadJobRecord = {
     id: jobId,
     mode: 'append',
+    isHidden: Boolean(params.book.isHidden),
     bookId: params.book.id,
     bookTitle: params.book.title,
     bookAuthor: params.book.author || 'Web Kaynağı',
@@ -1891,6 +1929,7 @@ export async function retryBookMissingChapters(bookId: string): Promise<number> 
   const record: DownloadJobRecord = {
     id: jobId,
     mode: 'retry',
+    isHidden: Boolean(book.isHidden),
     bookId: book.id,
     bookTitle: book.title,
     bookAuthor: book.author || 'Web Kaynağı',

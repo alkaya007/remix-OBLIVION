@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExterna
 import * as FenrirDB from './services/db';
 import {
   cancelDownloadIfBookMatches,
+  clearSecretInspectorDraft,
   clearStaleDownloadJobsForBook,
   dismissBackgroundJobBanner,
   dismissBackgroundJobById,
@@ -456,6 +457,7 @@ export default function App() {
 
   // Secret Shelf (Private Library) core state & privacy guards
   const [secretMode, setSecretMode] = useState(false);
+  const [secretTab, setSecretTab] = useState<'library' | 'scraper'>('library');
   const [secretEntranceNonce, setSecretEntranceNonce] = useState(0);
   const secretModeRef = useRef(secretMode);
   secretModeRef.current = secretMode;
@@ -473,40 +475,84 @@ export default function App() {
   const hiddenBookIdsRef = useRef<Set<string>>(hiddenBookIds);
   hiddenBookIdsRef.current = hiddenBookIds;
 
-  const safeBackgroundJobs = useMemo(
+  // Strictly partitioned normal vs secret job streams (zero cross-shelf leakage)
+  const normalBackgroundJobs = useMemo(
     () =>
-      secretMode
-        ? backgroundJobs
-        : backgroundJobs.filter((j) => !j.bookId || !hiddenBookIds.has(j.bookId)),
-    [backgroundJobs, hiddenBookIds, secretMode]
+      backgroundJobs.filter(
+        (j) => !j.isHidden && !(j.bookId && hiddenBookIds.has(j.bookId))
+      ),
+    [backgroundJobs, hiddenBookIds]
   );
-  const safeBackgroundJob = useMemo(
+  const normalBackgroundJob = useMemo(
     () =>
       backgroundJob &&
-      !secretMode &&
-      backgroundJob.bookId &&
-      hiddenBookIds.has(backgroundJob.bookId)
-        ? null
-        : backgroundJob,
-    [backgroundJob, hiddenBookIds, secretMode]
+      !backgroundJob.isHidden &&
+      !(backgroundJob.bookId && hiddenBookIds.has(backgroundJob.bookId))
+        ? backgroundJob
+        : normalBackgroundJobs[0] ?? null,
+    [backgroundJob, hiddenBookIds, normalBackgroundJobs]
   );
-  const safeInterruptedJobs = useMemo(
+  const normalInterruptedJobs = useMemo(
     () =>
-      secretMode
-        ? interruptedJobs
-        : interruptedJobs.filter((j) => !j.bookId || !hiddenBookIds.has(j.bookId)),
-    [hiddenBookIds, interruptedJobs, secretMode]
+      interruptedJobs.filter(
+        (j) => !j.isHidden && !(j.bookId && hiddenBookIds.has(j.bookId))
+      ),
+    [hiddenBookIds, interruptedJobs]
   );
-  const safeTranslationJob = useMemo(
+  const normalTranslationJob = useMemo(
     () =>
       translationJob &&
-      !secretMode &&
-      translationJob.bookId &&
-      hiddenBookIds.has(translationJob.bookId)
-        ? null
-        : translationJob,
-    [hiddenBookIds, secretMode, translationJob]
+      !translationJob.isHidden &&
+      !(translationJob.bookId && hiddenBookIds.has(translationJob.bookId))
+        ? translationJob
+        : null,
+    [hiddenBookIds, translationJob]
   );
+
+  const secretBackgroundJobs = useMemo(
+    () =>
+      backgroundJobs.filter(
+        (j) => Boolean(j.isHidden || (j.bookId && hiddenBookIds.has(j.bookId)))
+      ),
+    [backgroundJobs, hiddenBookIds]
+  );
+  const secretBackgroundJob = useMemo(
+    () =>
+      backgroundJob &&
+      (backgroundJob.isHidden || (backgroundJob.bookId && hiddenBookIds.has(backgroundJob.bookId)))
+        ? backgroundJob
+        : secretBackgroundJobs[0] ?? null,
+    [backgroundJob, hiddenBookIds, secretBackgroundJobs]
+  );
+  const secretInterruptedJobs = useMemo(
+    () =>
+      interruptedJobs.filter(
+        (j) => Boolean(j.isHidden || (j.bookId && hiddenBookIds.has(j.bookId)))
+      ),
+    [hiddenBookIds, interruptedJobs]
+  );
+  const secretTranslationJob = useMemo(
+    () =>
+      translationJob &&
+      (translationJob.isHidden ||
+        (translationJob.bookId && hiddenBookIds.has(translationJob.bookId)))
+        ? translationJob
+        : null,
+    [hiddenBookIds, translationJob]
+  );
+
+  const stopNormalBackgroundDownload = useCallback(() => {
+    stopBackgroundDownload({ isHidden: false });
+  }, []);
+  const dismissNormalBackgroundJob = useCallback(() => {
+    dismissBackgroundJobBanner({ isHidden: false });
+  }, []);
+  const stopSecretBackgroundDownload = useCallback(() => {
+    stopBackgroundDownload({ isHidden: true });
+  }, []);
+  const dismissSecretBackgroundJob = useCallback(() => {
+    dismissBackgroundJobBanner({ isHidden: true });
+  }, []);
 
   const effectiveTtsMiniVisible = ttsMiniVisible && (secretMode || !ttsSessionIsHidden);
   const effectiveTtsPlayerExpanded = ttsPlayerExpanded && (secretMode || !ttsSessionIsHidden);
@@ -852,6 +898,7 @@ export default function App() {
 
   const enterSecretMode = useCallback(() => {
     setSecretMode(true);
+    setSecretTab('library');
     setMainTab('library');
     setScreen('library');
   }, []);
@@ -862,6 +909,7 @@ export default function App() {
 
   const exitSecretMode = useCallback(() => {
     clearFilePickerPending();
+    clearSecretInspectorDraft();
     GlobalTts.stopAndClearHiddenSession();
     detailReaderPrefetchRef.current = null;
     pendingReaderUnderlayStateRef.current = null;
@@ -882,6 +930,7 @@ export default function App() {
     setUpdateCheckPrompt(null);
     setScreen('library');
     setMainTab('library');
+    setSecretTab('library');
     setSecretMode(false);
   }, [clearFilePickerPending]);
 
@@ -1022,7 +1071,9 @@ export default function App() {
           setDetailBook((prev) => (prev && prev.id === freshBook.id ? freshBook : prev));
         });
       }
-      const isHiddenJob = Boolean(job.bookId && hiddenBookIdsRef.current.has(job.bookId));
+      const isHiddenJob = Boolean(
+        job.isHidden || (job.bookId && hiddenBookIdsRef.current.has(job.bookId))
+      );
       const notifyCompletion = (message: string, isError = false) => {
         if (secretModeRef.current || !isHiddenJob) {
           showToast(message, isError);
@@ -1100,7 +1151,9 @@ export default function App() {
     });
 
     const unsubTranslated = subscribeBookTranslated((event) => {
-      const isHiddenTranslated = hiddenBookIdsRef.current.has(event.bookId);
+      const isHiddenTranslated = Boolean(
+        event.isHidden || hiddenBookIdsRef.current.has(event.bookId)
+      );
       if (secretModeRef.current || !isHiddenTranslated) {
         if (event.epubDownloadedFilename) {
           showToast(`"${event.epubDownloadedFilename}" Türkçe EPUB cihazınıza indirildi.`);
@@ -1197,10 +1250,33 @@ export default function App() {
       if (files.length === 1 && files[0].name.toLowerCase().endsWith('.zip')) {
         setLoadingMessage(`Yedek inceleniyor: ${files[0].name}`);
         try {
-          const inspected = await inspectBackupFile(files[0], visibleBooks, (label) => {
+          const scopeBooks = isSecretImport ? hiddenBooks : visibleBooks;
+          const inspected = await inspectBackupFile(files[0], scopeBooks, (label) => {
             setLoadingMessage(label);
           });
-          if (
+          if (isSecretImport) {
+            if (
+              inspected.kind === 'oblivion-zip' &&
+              inspected.isSingleBookZip &&
+              inspected.zipBackup &&
+              inspected.zipBackup.booksMeta.length > 0
+            ) {
+              const singleMeta = inspected.zipBackup.booksMeta[0];
+              singleMeta.book.isHidden = true;
+              await applyBackupRestoreFromFile(inspected, hiddenBooks, 'update', (prog) => {
+                setLoadingMessage(prog.label);
+              });
+              await loadLibrary();
+              showToast(
+                `"${singleMeta.book.title || 'Kitap'}" (tüm notlar, ilerleme ve sözlüğüyle) Özel Rafa aktarıldı.`
+              );
+            } else {
+              showToast(
+                'Tam kütüphane yedekleri normal kütüphanedeki Yedekle / Geri Yükle bölümünden aktarılır.',
+                true
+              );
+            }
+          } else if (
             inspected.kind === 'oblivion-zip' &&
             inspected.isSingleBookZip &&
             inspected.totalBooks > 0 &&
@@ -1239,10 +1315,27 @@ export default function App() {
           try {
             if (ext === 'zip') {
               setLoadingMessage(`Yedek inceleniyor: ${file.name}`);
-              const inspected = await inspectBackupFile(file, visibleBooks, (label) => {
+              const scopeBooks = isSecretImport ? hiddenBooks : visibleBooks;
+              const inspected = await inspectBackupFile(file, scopeBooks, (label) => {
                 setLoadingMessage(label);
               });
-              if (
+              if (isSecretImport) {
+                if (
+                  inspected.kind === 'oblivion-zip' &&
+                  inspected.isSingleBookZip &&
+                  inspected.zipBackup &&
+                  inspected.zipBackup.booksMeta.length > 0
+                ) {
+                  inspected.zipBackup.booksMeta[0].book.isHidden = true;
+                  await applyBackupRestoreFromFile(inspected, hiddenBooks, 'update', (prog) => {
+                    setLoadingMessage(prog.label);
+                  });
+                  addedCount++;
+                } else {
+                  lastError =
+                    'Tam kütüphane yedekleri normal kütüphanedeki Yedekle / Geri Yükle bölümünden aktarılır.';
+                }
+              } else if (
                 inspected.kind === 'oblivion-zip' &&
                 inspected.isSingleBookZip &&
                 inspected.totalBooks > 0 &&
@@ -1309,7 +1402,11 @@ export default function App() {
           showToast(importWarnings[0], true);
         } else {
           showToast(
-            addedCount === 1
+            isSecretImport
+              ? addedCount === 1
+                ? 'Kitap Özel Rafa eklendi.'
+                : `${addedCount} kitap Özel Rafa eklendi.`
+              : addedCount === 1
               ? 'Kitap kütüphaneye eklendi.'
               : `${addedCount} kitap kütüphaneye eklendi.`
           );
@@ -1333,6 +1430,7 @@ export default function App() {
       autoDownloadTranslatedEpubOnImport,
       autoTranslateOnImport,
       clearFilePickerPending,
+      hiddenBooks,
       importTranslationStyle,
       loadLibrary,
       showToast,
@@ -1477,7 +1575,11 @@ export default function App() {
         });
 
         if (result.isNewBook) {
-          showToast(`"${result.title}" (${result.addedCount} bölüm) kütüphaneye eklendi.`);
+          showToast(
+            Boolean(stagedImport.isHidden || secretModeRef.current)
+              ? `"${result.title}" (${result.addedCount} bölüm) Özel Rafa eklendi.`
+              : `"${result.title}" (${result.addedCount} bölüm) kütüphaneye eklendi.`
+          );
         } else {
           const msgParts: string[] = [];
           if (result.addedCount > 0) msgParts.push(`${result.addedCount} yeni bölüm eklendi`);
@@ -2170,6 +2272,13 @@ export default function App() {
   useBackHistory('secret-vault', secretMode, () => {
     exitSecretMode();
   });
+  useBackHistory(
+    'secret-scraper',
+    secretMode && screen === 'library' && secretTab === 'scraper',
+    () => {
+      setSecretTab('library');
+    }
+  );
   useBackHistory('tab-scraper', !secretMode && screen === 'library' && mainTab === 'scraper', () => {
     setMainTab('library');
   });
@@ -2201,15 +2310,64 @@ export default function App() {
 
   return (
     <div className="min-h-dvh w-full max-w-full overflow-x-clip oblivion-backdrop text-[#E2E8F0] cream:text-[#241E1A] transition-colors duration-200">
-      {screen === 'library' && secretMode && (
+      {screen === 'library' && secretMode && secretTab === 'library' && (
         <SecretVaultLibrary
           books={hiddenBooks}
           ttsMiniVisible={effectiveTtsMiniVisible}
+          backgroundJobs={secretBackgroundJobs}
+          interruptedJobs={secretInterruptedJobs}
+          translationJob={secretTranslationJob}
+          onOpenWebScraper={() => setSecretTab('scraper')}
           onBeginFilePicker={beginSecretFilePicker}
           onImportFiles={(files) => void handleImportFiles(files)}
           onOpenBookInReader={(id) => void handleOpenReader(id)}
           onSelectBook={(id) => void handleSelectBook(id)}
           onDeleteBook={(book) => setDeleteTarget(book)}
+          onStopBackgroundDownload={stopSecretBackgroundDownload}
+          onDismissBackgroundJob={dismissSecretBackgroundJob}
+          onStopDownloadJob={stopDownloadJobById}
+          onDismissDownloadJob={dismissBackgroundJobById}
+          onResumeInterruptedJob={handleResumeInterruptedJob}
+          onDismissInterruptedJob={handleDismissInterruptedJob}
+          onPauseTranslation={pauseBookTranslation}
+          onResumeTranslation={handleResumeTranslation}
+          onDismissTranslation={dismissTranslationBanner}
+          onShowToast={showToast}
+        />
+      )}
+
+      {screen === 'library' && secretMode && secretTab === 'scraper' && (
+        <WebScraperScreen
+          key="secret-scraper"
+          isSecretMode={true}
+          onBeforeFilePicker={beginSecretFilePicker}
+          activeTab="scraper"
+          onChangeTab={(tab) => setSecretTab(tab)}
+          backgroundJob={secretBackgroundJob}
+          backgroundJobs={secretBackgroundJobs}
+          interruptedJobs={secretInterruptedJobs}
+          translationJob={secretTranslationJob}
+          onStopBackgroundDownload={stopSecretBackgroundDownload}
+          onDismissBackgroundJob={dismissSecretBackgroundJob}
+          onStopDownloadJob={stopDownloadJobById}
+          onDismissDownloadJob={dismissBackgroundJobById}
+          onResumeInterruptedJob={handleResumeInterruptedJob}
+          onDismissInterruptedJob={handleDismissInterruptedJob}
+          onStartBookTranslation={handleStartTranslation}
+          onPauseTranslation={pauseBookTranslation}
+          onResumeTranslation={handleResumeTranslation}
+          onDismissTranslation={dismissTranslationBanner}
+          onOpenBookInLibrary={(id) => {
+            setSecretTab('library');
+            void handleOpenReader(id);
+          }}
+          onOpenBookEditor={(id) => {
+            setSecretTab('library');
+            void handleOpenEditorForBookId(id);
+          }}
+          onLibraryRefresh={() => void loadLibrary()}
+          onShowToast={showToast}
+          onStageImportPackage={handleStageImportPackage}
         />
       )}
 
@@ -2239,15 +2397,16 @@ export default function App() {
                 !effectiveTtsPlayerExpanded
               }
               onReveal={triggerSecretEntrance}
+              onRefresh={() => void loadLibrary()}
             >
               <LibraryScreen
                 activeTab={mainTab}
                 onChangeTab={setMainTab}
                 books={visibleBooks}
-                backgroundJob={safeBackgroundJob}
-                backgroundJobs={safeBackgroundJobs}
-                interruptedJobs={safeInterruptedJobs}
-                translationJob={safeTranslationJob}
+                backgroundJob={normalBackgroundJob}
+                backgroundJobs={normalBackgroundJobs}
+                interruptedJobs={normalInterruptedJobs}
+                translationJob={normalTranslationJob}
                 radarSnapshot={radarSnapshot}
                 autoTranslateOnImport={autoTranslateOnImport}
                 onChangeAutoTranslateOnImport={setAutoTranslateOnImport}
@@ -2258,8 +2417,8 @@ export default function App() {
                 onCheckAllUpdates={() => void handleCheckAllUpdates()}
                 onDownloadBookUpdates={(book) => void handleDownloadBookUpdates(book)}
                 onOpenBookInReader={(id) => void handleOpenReader(id)}
-                onStopBackgroundDownload={stopBackgroundDownload}
-                onDismissBackgroundJob={dismissBackgroundJobBanner}
+                onStopBackgroundDownload={stopNormalBackgroundDownload}
+                onDismissBackgroundJob={dismissNormalBackgroundJob}
                 onStopDownloadJob={stopDownloadJobById}
                 onDismissDownloadJob={dismissBackgroundJobById}
                 onResumeInterruptedJob={handleResumeInterruptedJob}
@@ -2281,14 +2440,15 @@ export default function App() {
           }
           scraperPanel={
             <WebScraperScreen
+              key="normal-scraper"
               activeTab={mainTab}
               onChangeTab={setMainTab}
-              backgroundJob={safeBackgroundJob}
-              backgroundJobs={safeBackgroundJobs}
-              interruptedJobs={safeInterruptedJobs}
-              translationJob={safeTranslationJob}
-              onStopBackgroundDownload={stopBackgroundDownload}
-              onDismissBackgroundJob={dismissBackgroundJobBanner}
+              backgroundJob={normalBackgroundJob}
+              backgroundJobs={normalBackgroundJobs}
+              interruptedJobs={normalInterruptedJobs}
+              translationJob={normalTranslationJob}
+              onStopBackgroundDownload={stopNormalBackgroundDownload}
+              onDismissBackgroundJob={dismissNormalBackgroundJob}
               onStopDownloadJob={stopDownloadJobById}
               onDismissDownloadJob={dismissBackgroundJobById}
               onResumeInterruptedJob={handleResumeInterruptedJob}
@@ -2318,7 +2478,7 @@ export default function App() {
         <MobileBottomTabBar
           activeTab={mainTab}
           onChangeTab={setMainTab}
-          isDownloading={safeBackgroundJobs.some(
+          isDownloading={normalBackgroundJobs.some(
             (j) => j.status === 'running' || j.status === 'queued'
           )}
         />
@@ -2330,14 +2490,18 @@ export default function App() {
             book={detailBook}
             checkingUpdates={checkingUpdates}
             recapAvailable={recapServerAvailable && recapSettingEnabled}
-            backgroundJob={detailBook.isHidden || secretMode ? backgroundJob : safeBackgroundJob}
-            backgroundJobs={detailBook.isHidden || secretMode ? backgroundJobs : safeBackgroundJobs}
+            backgroundJob={detailBook.isHidden ? secretBackgroundJob : normalBackgroundJob}
+            backgroundJobs={detailBook.isHidden ? secretBackgroundJobs : normalBackgroundJobs}
             interruptedJobs={
-              detailBook.isHidden || secretMode ? interruptedJobs : safeInterruptedJobs
+              detailBook.isHidden ? secretInterruptedJobs : normalInterruptedJobs
             }
-            translationJob={detailBook.isHidden || secretMode ? translationJob : safeTranslationJob}
-            onStopBackgroundDownload={stopBackgroundDownload}
-            onDismissBackgroundJob={dismissBackgroundJobBanner}
+            translationJob={detailBook.isHidden ? secretTranslationJob : normalTranslationJob}
+            onStopBackgroundDownload={
+              detailBook.isHidden ? stopSecretBackgroundDownload : stopNormalBackgroundDownload
+            }
+            onDismissBackgroundJob={
+              detailBook.isHidden ? dismissSecretBackgroundJob : dismissNormalBackgroundJob
+            }
             onStopDownloadJob={stopDownloadJobById}
             onDismissDownloadJob={dismissBackgroundJobById}
             onResumeInterruptedJob={handleResumeInterruptedJob}
@@ -2387,6 +2551,7 @@ export default function App() {
             }}
             onRemoveHighlight={handleRemoveDetailHighlight}
             onBeginFilePicker={beginSecretFilePicker}
+            onBeforeFilePicker={detailBook.isHidden ? beginSecretFilePicker : undefined}
             onShowToast={showToast}
           />
 
@@ -2524,21 +2689,29 @@ export default function App() {
                   checkingUpdates={checkingUpdates}
                   recapAvailable={recapServerAvailable && recapSettingEnabled}
                   backgroundJob={
-                    readerData.book.isHidden || secretMode ? backgroundJob : safeBackgroundJob
+                    readerData.book.isHidden ? secretBackgroundJob : normalBackgroundJob
                   }
                   backgroundJobs={
-                    readerData.book.isHidden || secretMode ? backgroundJobs : safeBackgroundJobs
+                    readerData.book.isHidden ? secretBackgroundJobs : normalBackgroundJobs
                   }
                   interruptedJobs={
-                    readerData.book.isHidden || secretMode
-                      ? interruptedJobs
-                      : safeInterruptedJobs
+                    readerData.book.isHidden
+                      ? secretInterruptedJobs
+                      : normalInterruptedJobs
                   }
                   translationJob={
-                    readerData.book.isHidden || secretMode ? translationJob : safeTranslationJob
+                    readerData.book.isHidden ? secretTranslationJob : normalTranslationJob
                   }
-                  onStopBackgroundDownload={stopBackgroundDownload}
-                  onDismissBackgroundJob={dismissBackgroundJobBanner}
+                  onStopBackgroundDownload={
+                    readerData.book.isHidden
+                      ? stopSecretBackgroundDownload
+                      : stopNormalBackgroundDownload
+                  }
+                  onDismissBackgroundJob={
+                    readerData.book.isHidden
+                      ? dismissSecretBackgroundJob
+                      : dismissNormalBackgroundJob
+                  }
                   onStopDownloadJob={stopDownloadJobById}
                   onDismissDownloadJob={dismissBackgroundJobById}
                   onResumeInterruptedJob={handleResumeInterruptedJob}
@@ -2727,7 +2900,7 @@ export default function App() {
           open={settingsModalOpen}
           fontSize={fontSize}
           recapServerAvailable={recapServerAvailable}
-          translationJob={safeTranslationJob}
+          translationJob={normalTranslationJob}
           onResumeTranslation={handleResumeTranslation}
           onOpenBackup={() => setBackupModalOpen(true)}
           onShowToast={showToast}

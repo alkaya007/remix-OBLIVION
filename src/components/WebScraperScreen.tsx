@@ -6,6 +6,7 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
   Code2,
   Copy,
   Download,
@@ -24,8 +25,10 @@ import {
 import {
   buildAndDownloadBookEpub,
   getInspectorDraft,
+  getSecretInspectorDraft,
   startBackgroundNovelDownload,
   updateInspectorDraft,
+  updateSecretInspectorDraft,
   type BackgroundDownloadJob
 } from '../services/backgroundScraper';
 import type { TranslationJob } from '../services/translationEngine';
@@ -87,10 +90,13 @@ interface WebScraperScreenProps {
       autoTranslate?: boolean;
       translationStyle?: TranslationStyleId;
       autoDownloadTranslatedEpub?: boolean;
+      isHidden?: boolean;
       onCommitted?: (result: ImportedPackageResult) => void;
     }
   ) => void;
   sharedTarget?: { url: string; nonce: number } | null;
+  isSecretMode?: boolean;
+  onBeforeFilePicker?: () => void;
 }
 
 export function WebScraperScreen({
@@ -115,9 +121,14 @@ export function WebScraperScreen({
   onLibraryRefresh,
   onShowToast,
   onStageImportPackage,
-  sharedTarget
+  sharedTarget,
+  isSecretMode = false,
+  onBeforeFilePicker
 }: WebScraperScreenProps) {
-  const initialDraft = useMemo(() => getInspectorDraft(), []);
+  const initialDraft = useMemo(
+    () => (isSecretMode ? getSecretInspectorDraft() : getInspectorDraft()),
+    [isSecretMode]
+  );
 
   const [inputMode, setInputMode] = useState<'url' | 'pattern' | 'html'>(initialDraft.inputMode);
   const [urlInput, setUrlInput] = useState(initialDraft.urlInput);
@@ -235,8 +246,10 @@ export function WebScraperScreen({
   }, [sharedTarget]);
 
   // Persist draft across tab/screen navigation so scanned links never disappear
+  // Secret Mode uses a completely separate in-memory draft cleared upon leaving Secret Mode
   useEffect(() => {
-    updateInspectorDraft({
+    const saveDraft = isSecretMode ? updateSecretInspectorDraft : updateInspectorDraft;
+    saveDraft({
       inputMode,
       urlInput,
       patternSuffix,
@@ -269,6 +282,7 @@ export function WebScraperScreen({
     htmlInput,
     inputMode,
     inspectResult,
+    isSecretMode,
     linkScope,
     linkSearch,
     linksList,
@@ -300,7 +314,25 @@ export function WebScraperScreen({
     [linksList]
   );
 
-  const allJobs = backgroundJobs && backgroundJobs.length > 0 ? backgroundJobs : backgroundJob ? [backgroundJob] : [];
+  const rawJobs =
+    backgroundJobs && backgroundJobs.length > 0
+      ? backgroundJobs
+      : backgroundJob
+      ? [backgroundJob]
+      : [];
+  const allJobs = rawJobs.filter((j) => Boolean(j.isHidden) === isSecretMode);
+  const scopedPrimaryJob =
+    backgroundJob && Boolean(backgroundJob.isHidden) === isSecretMode
+      ? backgroundJob
+      : allJobs[0] ?? null;
+  const scopedInterruptedJobs = interruptedJobs.filter(
+    (j) => Boolean(j.isHidden) === isSecretMode
+  );
+  const scopedTranslationJob =
+    translationJob && Boolean(translationJob.isHidden) === isSecretMode
+      ? translationJob
+      : null;
+
   const activeParallelJobs = allJobs.filter(
     (j) => j.status === 'running' || j.status === 'queued'
   );
@@ -507,7 +539,8 @@ export function WebScraperScreen({
         alsoDownloadEpub,
         autoTranslate,
         autoDownloadTranslatedEpub: autoTranslate && autoDownloadTranslatedEpub,
-        translationStyle
+        translationStyle,
+        isHidden: isSecretMode
       }).catch((err) => {
         onShowToast(
           err instanceof Error ? err.message : 'İndirme kuyruğa eklenemedi.',
@@ -606,6 +639,7 @@ export function WebScraperScreen({
             autoTranslate,
             translationStyle,
             autoDownloadTranslatedEpub,
+            isHidden: isSecretMode,
             onCommitted: (result) => setImportedPackageResult(result)
           });
           return;
@@ -680,13 +714,18 @@ export function WebScraperScreen({
           autoTranslate,
           translationStyle,
           autoDownloadTranslatedEpub,
+          isHidden: isSecretMode,
           onCommitted: (result) => setImportedPackageResult(result)
         });
       } else {
-        const result = await importBookOrPackageFile(file);
+        const result = await importBookOrPackageFile(file, { isHidden: isSecretMode });
         setImportedPackageResult(result);
         onLibraryRefresh();
-        onShowToast(`"${result.title}" (${result.chapterCount} bölüm) kütüphaneye aktarıldı.`);
+        onShowToast(
+          isSecretMode
+            ? `"${result.title}" (${result.chapterCount} bölüm) Özel Rafa aktarıldı.`
+            : `"${result.title}" (${result.chapterCount} bölüm) kütüphaneye aktarıldı.`
+        );
         if (autoTranslate) {
           onStartBookTranslation(result.bookId, translationStyle, {
             autoDownloadTranslatedEpub
@@ -768,6 +807,8 @@ export function WebScraperScreen({
     onShowToast(
       runningJobs.length > 0
         ? 'İndirme kuyruğa eklendi. Farklı sitelerden aynı anda en fazla 3 kitap paralel indirilir.'
+        : isSecretMode
+        ? 'Arka planda gizli indirme başlatıldı. Bölümler doğrudan Özel Rafa kaydedilecek.'
         : 'Arka planda indirme başlatıldı. Her bölüm indikçe otomatik olarak kütüphaneye eklenecek.'
     );
 
@@ -781,7 +822,8 @@ export function WebScraperScreen({
       alsoDownloadEpub,
       autoTranslate,
       autoDownloadTranslatedEpub: autoTranslate && autoDownloadTranslatedEpub,
-      translationStyle
+      translationStyle,
+      isHidden: isSecretMode
     }).catch((err) => {
       onShowToast(
         err instanceof Error ? err.message : 'İndirme başlatılamadı.',
@@ -808,60 +850,100 @@ export function WebScraperScreen({
 
   return (
     <section
-      className="min-h-dvh w-full max-w-full overflow-x-clip flex flex-col oblivion-backdrop pb-[calc(82px+var(--safe-bottom))] md:pb-10"
-      aria-label="Web'den Ekle"
+      className={`min-h-dvh w-full max-w-full overflow-x-clip flex flex-col oblivion-backdrop ${
+        isSecretMode
+          ? 'pb-[calc(112px+var(--safe-bottom))]'
+          : 'pb-[calc(82px+var(--safe-bottom))] md:pb-10'
+      }`}
+      aria-label={isSecretMode ? "Web'den Ekle (Özel)" : "Web'den Ekle"}
     >
-      <header className="sticky top-0 z-20 w-full h-[calc(56px+var(--safe-top))] pt-[var(--safe-top)] bg-[#09080E]/88 backdrop-blur-xl border-b border-[#2A2442] px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4">
-        <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 whitespace-nowrap shrink-0">
-          <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-xl overflow-hidden border border-[#2A2442] shadow-[0_0_14px_rgba(139,92,246,0.4)] bg-[#12101E] shrink-0">
-            <img
-              src="/icon-192.png"
-              alt="OBLIVION"
-              className="w-full h-full object-cover"
+      {isSecretMode ? (
+        <header className="sticky top-0 z-20 w-full h-[calc(58px+var(--safe-top))] pt-[var(--safe-top)] bg-[#09080E]/88 oled:bg-[#000000]/90 cream:bg-[#F6F0E4]/92 neon-green:bg-[#050A08]/90 backdrop-blur-xl border-b border-[#2A2442] oled:border-[#1E1A2D] cream:border-[#DDD2BF] neon-green:border-[#00E676]/22 px-3 sm:px-6 flex items-center justify-between gap-3">
+          <button
+            type="button"
+            onClick={() => onChangeTab('library')}
+            className="min-h-[40px] px-3 py-2 rounded-xl bg-[#120E20] hover:bg-[#1B1530] oled:bg-[#0B0A12] oled:hover:bg-[#141222] cream:bg-[#FBF7F0] cream:hover:bg-[#EFE7D8] neon-green:bg-[#0B1410] neon-green:hover:bg-[#12201A] border border-[#8B5CF6]/28 oled:border-[#1E1A2D] cream:border-[#D8CCB8] neon-green:border-[#00E676]/24 text-xs sm:text-sm font-medium text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+          >
+            <ChevronLeft className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>Özel Rafa Dön</span>
+          </button>
+
+          <div className="flex items-center gap-2 min-w-0">
+            <Globe
+              className="w-4 h-4 text-[#C4B5FD] cream:text-[#6D28D9] neon-green:text-[#00E676] shrink-0 hidden sm:block"
+              aria-hidden="true"
             />
+            <span className="font-brand-gothic text-sm sm:text-base font-bold tracking-wide text-[#F3F0FF] cream:text-[#241E1A] neon-green:text-[#F4FBF6] truncate">
+              Web&apos;den Ekle (Özel)
+            </span>
           </div>
-          <span className="font-brand-gothic text-base sm:text-lg font-bold tracking-[0.1em] sm:tracking-[0.12em] text-[#E2E8F0]">
-            OBLIVION
-          </span>
-        </div>
 
-        <DesktopTopTabs
-          activeTab={activeTab}
-          onChangeTab={onChangeTab}
-          isDownloading={activeParallelJobs.length > 0}
-          downloadLabel={
-            runningJobs.length > 1
-              ? `${runningJobs.length} kitap`
-              : runningJobs[0]
-              ? `${runningJobs[0].done}/${runningJobs[0].total}`
-              : activeParallelJobs.length > 0
-              ? 'Sırada'
-              : undefined
-          }
-        />
+          <div className="flex items-center justify-end shrink-0 min-w-[40px]">
+            {activeParallelJobs.length > 0 && (
+              <span className="px-2.5 py-1 rounded-lg text-[11px] font-semibold tabular-nums bg-[#8B5CF6]/20 cream:bg-[#6D28D9]/12 neon-green:bg-[#00E676]/14 border border-[#8B5CF6]/40 cream:border-[#6D28D9]/30 neon-green:border-[#00E676]/35 text-[#C4B5FD] cream:text-[#6D28D9] neon-green:text-[#00E676] whitespace-nowrap">
+                {runningJobs.length > 1
+                  ? `${runningJobs.length} kitap`
+                  : runningJobs[0]
+                  ? `${runningJobs[0].done}/${runningJobs[0].total}`
+                  : 'Sırada'}
+              </span>
+            )}
+          </div>
+        </header>
+      ) : (
+        <header className="sticky top-0 z-20 w-full h-[calc(56px+var(--safe-top))] pt-[var(--safe-top)] bg-[#09080E]/88 backdrop-blur-xl border-b border-[#2A2442] px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4">
+          <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 whitespace-nowrap shrink-0">
+            <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-xl overflow-hidden border border-[#2A2442] shadow-[0_0_14px_rgba(139,92,246,0.4)] bg-[#12101E] shrink-0">
+              <img
+                src="/icon-192.png"
+                alt="OBLIVION"
+                className="w-full h-full object-cover"
+              />
+            </div>
+            <span className="font-brand-gothic text-base sm:text-lg font-bold tracking-[0.1em] sm:tracking-[0.12em] text-[#E2E8F0]">
+              OBLIVION
+            </span>
+          </div>
 
-        <button
-          type="button"
-          onClick={() => onChangeTab('library')}
-          className="min-h-[40px] px-2.5 sm:px-3.5 py-2 rounded-xl bg-[#12101E]/85 hover:bg-[#1A172B] border border-[#2A2442] text-xs sm:text-sm font-medium text-[#E2E8F0] transition-colors whitespace-nowrap shrink-0"
-        >
-          Kütüphaneye Geç
-        </button>
-      </header>
+          <DesktopTopTabs
+            activeTab={activeTab}
+            onChangeTab={onChangeTab}
+            isDownloading={activeParallelJobs.length > 0}
+            downloadLabel={
+              runningJobs.length > 1
+                ? `${runningJobs.length} kitap`
+                : runningJobs[0]
+                ? `${runningJobs[0].done}/${runningJobs[0].total}`
+                : activeParallelJobs.length > 0
+                ? 'Sırada'
+                : undefined
+            }
+          />
+
+          <button
+            type="button"
+            onClick={() => onChangeTab('library')}
+            className="min-h-[40px] px-2.5 sm:px-3.5 py-2 rounded-xl bg-[#12101E]/85 hover:bg-[#1A172B] border border-[#2A2442] text-xs sm:text-sm font-medium text-[#E2E8F0] transition-colors whitespace-nowrap shrink-0"
+          >
+            Kütüphaneye Geç
+          </button>
+        </header>
+      )}
 
       <main className="flex-1 w-full max-w-4xl mx-auto px-3 sm:px-6 py-5 sm:py-6 space-y-5 sm:space-y-6">
         <div className="space-y-1.5">
-          <h1 className="font-brand-gothic text-lg sm:text-xl font-bold tracking-wide text-[#E2E8F0]">
-            Web Sayfasından EPUB Oluştur
+          <h1 className="font-brand-gothic text-lg sm:text-xl font-bold tracking-wide text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#F4FBF6]">
+            {isSecretMode ? "Özel Raf İçin Web'den Kitap Ekle" : 'Web Sayfasından EPUB Oluştur'}
           </h1>
-          <p className="text-sm text-[#94A3B8] leading-relaxed">
-            Bir romanın bölüm listesi adresini (URL) girin veya korumalı siteler için sayfa HTML
-            kaynağını / tarayıcı içi indiriciyi kullanın.
+          <p className="text-sm text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] leading-relaxed">
+            {isSecretMode
+              ? 'Buradan taradığınız, sıralı oluşturduğunuz veya HTML / Yer İmi ile aktardığınız tüm kitaplar yalnızca Özel Rafa kaydedilir ve normal kütüphanede görünmez.'
+              : 'Bir romanın bölüm listesi adresini (URL) girin veya korumalı siteler için sayfa HTML kaynağını / tarayıcı içi indiriciyi kullanın.'}
           </p>
         </div>
 
         <TranslationBanner
-          job={translationJob}
+          job={scopedTranslationJob}
           onOpenBook={onOpenBookInLibrary}
           onPause={onPauseTranslation}
           onResume={onResumeTranslation}
@@ -1479,6 +1561,13 @@ export function WebScraperScreen({
                     Tarayıcıdan indirdiğiniz <code className="text-[#CBD5E1]">.fenrir.json</code>{' '}
                     veya <code className="text-[#CBD5E1]">.epub</code> dosyasını seçin.
                   </div>
+                  {isSecretMode && (
+                    <div className="rounded-xl px-3 py-2 text-xs leading-relaxed bg-[#8B5CF6]/12 cream:bg-[#6D28D9]/10 neon-green:bg-[#00E676]/10 border border-[#8B5CF6]/30 cream:border-[#6D28D9]/25 neon-green:border-[#00E676]/28 text-[#DDD6FE] cream:text-[#4C1D95] neon-green:text-[#BBF7D0]">
+                      İpucu: Yer iminden indirdiğiniz <code>.fenrir.json</code> paketini bu alandaki
+                      &apos;Paketi İçe Aktar&apos; düğmesiyle seçtiğinizde kitap doğrudan Özel Rafa
+                      eklenir.
+                    </div>
+                  )}
                   <div className="flex flex-col gap-2 pt-0.5">
                     <div className="flex flex-wrap items-center gap-2.5">
                       <label className="inline-flex items-center gap-2 text-xs text-[#CBD5E1] cursor-pointer">
@@ -1524,7 +1613,10 @@ export function WebScraperScreen({
                 <button
                   type="button"
                   disabled={importingPackage}
-                  onClick={() => packageInputRef.current?.click()}
+                  onClick={() => {
+                    onBeforeFilePicker?.();
+                    packageInputRef.current?.click();
+                  }}
                   className="min-h-[44px] px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0"
                 >
                   {importingPackage ? (
@@ -1557,8 +1649,8 @@ export function WebScraperScreen({
                   <div className="flex items-center gap-2.5 min-w-0">
                     <CheckCircle2 className="w-4 h-4 text-emerald-400 cream:text-[#15803D] neon-green:text-[#00E676] shrink-0" />
                     <span className="text-xs sm:text-sm font-medium text-[#86EFAC] cream:text-[#166534] break-words">
-                      {importedPackageResult.title} ({importedPackageResult.chapterCount} bölüm)
-                      kütüphaneye eklendi
+                      {importedPackageResult.title} ({importedPackageResult.chapterCount} bölüm){' '}
+                      {isSecretMode ? 'Özel Rafa eklendi' : 'kütüphaneye eklendi'}
                     </span>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
@@ -1579,7 +1671,7 @@ export function WebScraperScreen({
 
         {/* Live Host-Aware Parallel & Persistent Download Queue */}
         <BackgroundDownloadBanner
-          job={backgroundJob}
+          job={scopedPrimaryJob}
           jobs={allJobs.filter(
             (j) =>
               j.status === 'running' ||
@@ -1587,7 +1679,7 @@ export function WebScraperScreen({
               j.status === 'error' ||
               j.mode !== 'new'
           )}
-          interruptedJobs={interruptedJobs}
+          interruptedJobs={scopedInterruptedJobs}
           onOpenBook={onOpenBookInLibrary}
           onOpenScraper={openBookmarkletPanel}
           onStop={onStopBackgroundDownload}
@@ -1611,11 +1703,15 @@ export function WebScraperScreen({
                 <div className="text-sm font-semibold text-[#86EFAC] cream:text-[#166534]">
                   {finishedJob.bookTitle}{' '}
                   {finishedJob.status === 'stopped'
-                    ? 'kısmen kütüphaneye kaydedildi'
+                    ? isSecretMode
+                      ? 'kısmen Özel Rafa kaydedildi'
+                      : 'kısmen kütüphaneye kaydedildi'
+                    : isSecretMode
+                    ? 'Özel Rafa eklendi'
                     : 'kütüphaneye eklendi'}
                 </div>
                 <div className="text-xs text-[#86EFAC]/85 cream:text-[#166534]/90 tabular-nums">
-                  {finishedJob.savedCount} bölüm kütüphanede hazır
+                  {finishedJob.savedCount} bölüm {isSecretMode ? 'Özel Rafta hazır' : 'kütüphanede hazır'}
                   {finishedJob.failedCount > 0
                     ? ` · ${finishedJob.failedCount} eksik bölüm (kitap detayından yeniden denenebilir)`
                     : ''}

@@ -203,6 +203,7 @@ export interface DownloadJobChapterItem {
 export interface DownloadJobRecord {
   id: string;
   mode: 'new' | 'append' | 'retry';
+  isHidden?: boolean;
   bookId: string;
   bookTitle: string;
   bookAuthor: string;

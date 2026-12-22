@@ -37,6 +37,7 @@ export type TranslationPauseReason = 'manual' | 'offline' | 'rate_limit' | 'erro
 export interface TranslationJob {
   bookId: string;
   bookTitle: string;
+  isHidden?: boolean;
   status: TranslationJobStatus;
   pauseReason?: TranslationPauseReason;
   scope: TranslationScope;
@@ -62,6 +63,7 @@ export interface TranslationJob {
 
 export interface BookTranslatedEvent {
   bookId: string;
+  isHidden?: boolean;
   chapterIndex?: number;
   completed?: boolean;
   epubDownloadedFilename?: string;
@@ -1869,6 +1871,7 @@ async function runTranslationRequest(req: QueuedTranslationRequest): Promise<voi
     setCurrentJob({
       bookId: book.id,
       bookTitle: book.title,
+      isHidden: Boolean(book.isHidden),
       status: 'completed',
       scope: req.scope,
       done: progress.translatedCount,
@@ -1890,7 +1893,7 @@ async function runTranslationRequest(req: QueuedTranslationRequest): Promise<voi
       startedAt: Date.now(),
       updatedAt: Date.now()
     });
-    emitBookTranslated({ bookId: book.id, completed: true });
+    emitBookTranslated({ bookId: book.id, isHidden: Boolean(book.isHidden), completed: true });
     return;
   }
 
@@ -1907,6 +1910,7 @@ async function runTranslationRequest(req: QueuedTranslationRequest): Promise<voi
   setCurrentJob({
     bookId: book.id,
     bookTitle: book.title,
+    isHidden: Boolean(book.isHidden),
     status: 'translating',
     scope: req.scope,
     done: bookDoneCount,
@@ -1968,7 +1972,7 @@ async function runTranslationRequest(req: QueuedTranslationRequest): Promise<voi
           done: bookDoneCount,
           sessionDone: tIdx + 1
         });
-        emitBookTranslated({ bookId: book.id, chapterIndex });
+        emitBookTranslated({ bookId: book.id, isHidden: Boolean(book.isHidden), chapterIndex });
         continue;
       }
 
@@ -2100,7 +2104,7 @@ async function runTranslationRequest(req: QueuedTranslationRequest): Promise<voi
             }
           : {})
       });
-      emitBookTranslated({ bookId: book.id, chapterIndex });
+      emitBookTranslated({ bookId: book.id, isHidden: Boolean(book.isHidden), chapterIndex });
     }
 
     // Finished requested targets! Check whether the entire book is now translated
@@ -2133,6 +2137,7 @@ async function runTranslationRequest(req: QueuedTranslationRequest): Promise<voi
     setCurrentJob({
       bookId: book.id,
       bookTitle: latestBook?.title || book.title,
+      isHidden: Boolean(latestBook?.isHidden ?? book.isHidden),
       status: 'completed',
       scope: req.scope,
       done: finalProg.translatedCount,
@@ -2159,6 +2164,7 @@ async function runTranslationRequest(req: QueuedTranslationRequest): Promise<voi
 
     emitBookTranslated({
       bookId: book.id,
+      isHidden: Boolean(latestBook?.isHidden ?? book.isHidden),
       completed: true,
       epubDownloadedFilename,
       epubBlockedReason
@@ -2225,7 +2231,7 @@ async function runTranslationRequest(req: QueuedTranslationRequest): Promise<voi
       errorCode
     });
 
-    emitBookTranslated({ bookId: book.id });
+    emitBookTranslated({ bookId: book.id, isHidden: Boolean(book.isHidden) });
   } finally {
     if (activeAbortController === controller) {
       activeAbortController = null;
@@ -2732,7 +2738,7 @@ export async function retranslateSingleChapter(
       await FenrirDB.saveTranslatedChapter(book.id, chapterIndex, sourceTitle, sourceHtml, {
         originalWordCount
       });
-      emitBookTranslated({ bookId: book.id, chapterIndex });
+      emitBookTranslated({ bookId: book.id, isHidden: Boolean(book.isHidden), chapterIndex });
       const refreshedEmpty = await FenrirDB.getChapter(book.id, chapterIndex);
       return (
         refreshedEmpty || {
@@ -2872,7 +2878,7 @@ export async function retranslateSingleChapter(
 
     triggerPostTranslationGlossaryExtract(book.id, sourceHtml, finalHtml);
 
-    emitBookTranslated({ bookId: book.id, chapterIndex });
+    emitBookTranslated({ bookId: book.id, isHidden: Boolean(book.isHidden), chapterIndex });
 
     const updatedChapter = await FenrirDB.getChapter(book.id, chapterIndex);
     return (

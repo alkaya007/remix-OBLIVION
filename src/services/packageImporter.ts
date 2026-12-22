@@ -669,12 +669,16 @@ export async function commitStagedImportToLibrary(params: {
   };
 }
 
-export async function importBookOrPackageFile(file: File): Promise<ImportedPackageResult> {
+export async function importBookOrPackageFile(
+  file: File,
+  options?: { isHidden?: boolean }
+): Promise<ImportedPackageResult> {
   const staged = await parseFileToStagedImport(file);
   const committed = await commitStagedImportToLibrary({
     staged,
     targetBookId: null,
-    bookTitle: staged.bookTitle
+    bookTitle: staged.bookTitle,
+    isHidden: Boolean(options?.isHidden)
   });
   return {
     bookId: committed.bookId,

@@ -83,7 +83,8 @@ export async function syncDownloadNotifications(
   if (!isDownloadNotificationsEnabled()) return;
   if (Notification.permission !== 'granted') return;
 
-  const activeJobs = jobs.filter(
+  const publicJobs = jobs.filter((j) => !j.isHidden);
+  const activeJobs = publicJobs.filter(
     (j) => j.status === 'running' || j.status === 'queued'
   );
 
@@ -160,7 +161,7 @@ export async function syncDownloadNotifications(
   hadActiveDownloadNotification = false;
   lastProgressSignature = '';
 
-  const finishedCandidates = jobs
+  const finishedCandidates = publicJobs
     .filter(
       (j) =>
         j.status === 'completed' ||

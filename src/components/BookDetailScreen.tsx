@@ -139,6 +139,7 @@ interface BookDetailScreenProps {
   onProgressUpdated?: (progress: ReadingProgressRecord | null) => void;
   onRemoveHighlight: (chapterIndex: number, paragraphIndex: number) => Promise<void>;
   onBeginFilePicker?: () => void;
+  onBeforeFilePicker?: () => void;
   onShowToast?: (message: string, isError?: boolean) => void;
 }
 
@@ -215,6 +216,7 @@ export function BookDetailScreen({
   onProgressUpdated,
   onRemoveHighlight,
   onBeginFilePicker,
+  onBeforeFilePicker,
   onShowToast
 }: BookDetailScreenProps) {
   const [title, setTitle] = useState(book.title);
@@ -1308,7 +1310,7 @@ export function BookDetailScreen({
                 <button
                   type="button"
                   onClick={() => {
-                    if (book.isHidden) onBeginFilePicker?.();
+                    if (book.isHidden) (onBeforeFilePicker ?? onBeginFilePicker)?.();
                     coverInputRef.current?.click();
                   }}
                   className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#0D0B16]/85 cream:bg-[#FFFFFF] hover:bg-[#1A172B] cream:hover:bg-[#EFE7D9] border border-[#2A2442] cream:border-[#E2D8C8] text-xs font-medium text-[#E2E8F0] cream:text-[#241E1A] inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
@@ -1864,7 +1866,7 @@ export function BookDetailScreen({
                 <button
                   type="button"
                   onClick={() => {
-                    if (book.isHidden) onBeginFilePicker?.();
+                    if (book.isHidden) (onBeforeFilePicker ?? onBeginFilePicker)?.();
                     appendInputRef.current?.click();
                   }}
                   className="min-h-[48px] min-w-0 px-3 py-2 rounded-xl bg-[#12101E]/85 hover:bg-[#1A172B] border border-[#2A2442] hover:border-[#8B5CF6]/55 cream:bg-[#F3EDE2] cream:hover:bg-[#EBE2D3] cream:border-[#E2D8C8] cream:hover:border-[#7C3AED]/55 neon-green:bg-[#0E1713] neon-green:hover:bg-[#14221C] neon-green:border-[#00E676]/25 neon-green:hover:border-[#00E676]/55 text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#ECFDF5] inline-flex items-center justify-center gap-2 transition-colors"

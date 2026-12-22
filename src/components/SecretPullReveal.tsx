@@ -1,20 +1,30 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { EyeOff, Lock, LockOpen } from 'lucide-react';
+import { RefreshCw } from 'lucide-react';
 import { useAppTheme, type AppTheme } from '../utils/theme';
 
 interface SecretPullRevealProps {
   enabled: boolean;
   onReveal: () => void;
+  onRefresh?: () => void | Promise<void>;
   children: ReactNode;
 }
 
-const DEAD_ZONE_PX = 28;
-const PULL_RANGE_PX = 145;
+const DEAD_ZONE_PX = 26;
 const DIRECTION_SLOP_PX = 8;
-const SNAP_BACK_MS = 280;
-const RING_RADIUS = 20;
-const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+const CAPSULE_SETTLE_DY_PX = 130;
+const CAPSULE_HIDDEN_Y_PX = -48;
+const CAPSULE_REST_Y_PX = 64;
+const NORMAL_REFRESH_MIN_DY_PX = 85;
+const START_Y_MAX_RATIO = 0.36;
+const BREAK_MIN_DY_PX = 400;
+const BREAK_MIN_DY_RATIO = 0.64;
+const BREAK_MIN_Y_RATIO = 0.78;
+const MAX_BASE_SHIFT_PX = 38;
+const BREAK_GIVE_EXTRA_PX = 9;
+const SNAP_BACK_MS = 240;
+const REFRESH_SPIN_MS = 450;
+const REFRESH_DISMISS_MS = 220;
 
 type CurtainPhase = 'idle' | 'entering' | 'fading';
 
@@ -64,160 +74,171 @@ function safeVibrate(pattern: number | number[]): void {
   }
 }
 
-function getThemePalette(theme: AppTheme) {
+function getCamouflageThemeTokens(theme: AppTheme) {
   switch (theme) {
     case 'oled':
       return {
-        line: '#C4B5FD',
-        lineGlow: '0 0 14px rgba(196, 181, 253, 0.7)',
-        ringTrack: 'rgba(148, 163, 184, 0.16)',
-        ringStroke: '#E2E8F0',
-        ringReadyStroke: '#A855F7',
-        iconColor: '#E2E8F0',
-        iconReadyColor: '#F8FAFC',
-        labelColor: '#CBD5E1',
-        readyLabelColor: '#F8FAFC',
-        orbBg: 'rgba(12, 11, 20, 0.88)',
-        orbBorder: 'rgba(196, 181, 253, 0.28)',
-        orbReadyGlow: '0 0 26px rgba(168, 85, 247, 0.55), inset 0 0 14px rgba(168, 85, 247, 0.25)',
+        capsuleBg: 'rgba(14, 14, 18, 0.96)',
+        capsuleBorder: 'rgba(255, 255, 255, 0.16)',
+        capsuleShadow: '0 6px 22px rgba(0, 0, 0, 0.78)',
+        iconColor: '#CBD5E1',
+        breakBorder: 'rgba(196, 181, 253, 0.68)',
+        breakShadow:
+          '0 8px 24px rgba(168, 85, 247, 0.34), 0 0 0 1px rgba(196, 181, 253, 0.28)',
         curtainBg:
-          'radial-gradient(ellipse 85% 65% at 50% 0%, rgba(139, 92, 246, 0.22), rgba(0, 0, 0, 0.96) 62%, #000000 100%)',
-        slotBackdrop: 'linear-gradient(180deg, rgba(0, 0, 0, 0.92) 0%, rgba(0, 0, 0, 0) 100%)'
+          'radial-gradient(ellipse 90% 70% at 50% 42%, rgba(28, 22, 46, 0.96) 0%, rgba(0, 0, 0, 0.98) 68%, #000000 100%)'
       };
     case 'cream':
       return {
-        line: '#6D28D9',
-        lineGlow: '0 0 12px rgba(109, 40, 217, 0.45)',
-        ringTrack: 'rgba(109, 40, 217, 0.16)',
-        ringStroke: '#7C3AED',
-        ringReadyStroke: '#5B21B6',
-        iconColor: '#5B21B6',
-        iconReadyColor: '#4C1D95',
-        labelColor: '#574C43',
-        readyLabelColor: '#4C1D95',
-        orbBg: 'rgba(246, 240, 228, 0.94)',
-        orbBorder: 'rgba(109, 40, 217, 0.32)',
-        orbReadyGlow: '0 6px 24px rgba(109, 40, 217, 0.28), inset 0 0 12px rgba(124, 58, 237, 0.14)',
+        capsuleBg: 'rgba(255, 252, 246, 0.96)',
+        capsuleBorder: 'rgba(180, 164, 140, 0.5)',
+        capsuleShadow: '0 6px 18px rgba(36, 30, 26, 0.14)',
+        iconColor: '#574C43',
+        breakBorder: 'rgba(109, 40, 217, 0.54)',
+        breakShadow:
+          '0 8px 22px rgba(109, 40, 217, 0.22), 0 0 0 1px rgba(109, 40, 217, 0.22)',
         curtainBg:
-          'radial-gradient(ellipse 85% 65% at 50% 0%, rgba(124, 58, 237, 0.18), rgba(246, 240, 228, 0.97) 60%, #F6F0E4 100%)',
-        slotBackdrop:
-          'linear-gradient(180deg, rgba(246, 240, 228, 0.94) 0%, rgba(246, 240, 228, 0) 100%)'
+          'radial-gradient(ellipse 90% 70% at 50% 42%, rgba(236, 226, 210, 0.96) 0%, rgba(246, 240, 228, 0.98) 68%, #F6F0E4 100%)'
       };
     case 'neon-green':
       return {
-        line: '#00E676',
-        lineGlow: '0 0 16px rgba(0, 230, 118, 0.72)',
-        ringTrack: 'rgba(0, 230, 118, 0.15)',
-        ringStroke: '#00E676',
-        ringReadyStroke: '#2DD4BF',
-        iconColor: '#00E676',
-        iconReadyColor: '#E8F3EC',
-        labelColor: '#8AA696',
-        readyLabelColor: '#00E676',
-        orbBg: 'rgba(8, 15, 12, 0.9)',
-        orbBorder: 'rgba(0, 230, 118, 0.34)',
-        orbReadyGlow: '0 0 28px rgba(0, 230, 118, 0.5), inset 0 0 14px rgba(45, 212, 191, 0.22)',
+        capsuleBg: 'rgba(10, 18, 14, 0.95)',
+        capsuleBorder: 'rgba(0, 230, 118, 0.24)',
+        capsuleShadow: '0 6px 20px rgba(0, 0, 0, 0.58)',
+        iconColor: '#A7C9B5',
+        breakBorder: 'rgba(0, 230, 118, 0.72)',
+        breakShadow:
+          '0 8px 24px rgba(0, 230, 118, 0.32), 0 0 0 1px rgba(0, 230, 118, 0.32)',
         curtainBg:
-          'radial-gradient(ellipse 85% 65% at 50% 0%, rgba(0, 230, 118, 0.22), rgba(5, 10, 8, 0.96) 62%, #050A08 100%)',
-        slotBackdrop: 'linear-gradient(180deg, rgba(5, 10, 8, 0.92) 0%, rgba(5, 10, 8, 0) 100%)'
+          'radial-gradient(ellipse 90% 70% at 50% 42%, rgba(10, 26, 19, 0.96) 0%, rgba(5, 10, 8, 0.98) 68%, #050A08 100%)'
       };
     case 'oblivion':
     default:
       return {
-        line: '#A855F7',
-        lineGlow: '0 0 16px rgba(168, 85, 247, 0.75)',
-        ringTrack: 'rgba(139, 92, 246, 0.18)',
-        ringStroke: '#A855F7',
-        ringReadyStroke: '#C4B5FD',
-        iconColor: '#C4B5FD',
-        iconReadyColor: '#F5F3FF',
-        labelColor: '#94A3B8',
-        readyLabelColor: '#E9D5FF',
-        orbBg: 'rgba(15, 11, 28, 0.9)',
-        orbBorder: 'rgba(139, 92, 246, 0.36)',
-        orbReadyGlow: '0 0 28px rgba(139, 92, 246, 0.58), inset 0 0 14px rgba(168, 85, 247, 0.26)',
+        capsuleBg: 'rgba(20, 16, 36, 0.94)',
+        capsuleBorder: 'rgba(148, 163, 184, 0.22)',
+        capsuleShadow: '0 6px 20px rgba(0, 0, 0, 0.45)',
+        iconColor: '#CBD5E1',
+        breakBorder: 'rgba(167, 139, 250, 0.72)',
+        breakShadow:
+          '0 8px 24px rgba(139, 92, 246, 0.36), 0 0 0 1px rgba(167, 139, 250, 0.32)',
         curtainBg:
-          'radial-gradient(ellipse 85% 65% at 50% 0%, rgba(139, 92, 246, 0.28), rgba(7, 5, 14, 0.96) 62%, #07050E 100%)',
-        slotBackdrop: 'linear-gradient(180deg, rgba(7, 5, 14, 0.92) 0%, rgba(7, 5, 14, 0) 100%)'
+          'radial-gradient(ellipse 90% 70% at 50% 42%, rgba(24, 17, 46, 0.96) 0%, rgba(7, 5, 14, 0.98) 68%, #07050E 100%)'
       };
   }
 }
 
-export function SecretPullReveal({ enabled, onReveal, children }: SecretPullRevealProps) {
+export function SecretPullReveal({
+  enabled,
+  onReveal,
+  onRefresh,
+  children
+}: SecretPullRevealProps) {
   const [appTheme] = useAppTheme();
-  const palette = getThemePalette(appTheme);
+  const tokens = getCamouflageThemeTokens(appTheme);
 
   const wrapperRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
 
-  // Portal slot visual refs (updated imperatively for 60 FPS drag without React re-renders)
-  const slotRef = useRef<HTMLDivElement>(null);
-  const lineRef = useRef<HTMLDivElement>(null);
-  const orbRef = useRef<HTMLDivElement>(null);
-  const ringProgressRef = useRef<SVGCircleElement>(null);
-  const ringWrapRef = useRef<SVGSVGElement>(null);
-  const faintIconRef = useRef<HTMLSpanElement>(null);
-  const lockedIconRef = useRef<HTMLSpanElement>(null);
-  const readyIconRef = useRef<HTMLSpanElement>(null);
-  const labelRef = useRef<HTMLDivElement>(null);
+  // Portal refresh capsule refs (imperatively updated at 60 FPS with zero React re-renders)
+  const capsuleWrapRef = useRef<HTMLDivElement>(null);
+  const capsuleRef = useRef<HTMLDivElement>(null);
+  const iconWrapRef = useRef<HTMLSpanElement>(null);
 
   const enabledRef = useRef(enabled);
   const onRevealRef = useRef(onReveal);
-  const paletteRef = useRef(palette);
+  const onRefreshRef = useRef(onRefresh);
+  const tokensRef = useRef(tokens);
+
   const curtainActiveRef = useRef(false);
+  const refreshingRef = useRef(false);
+  const breakGiveUntilRef = useRef(0);
   const snapBackTimerRef = useRef<number | null>(null);
-  const curtainTimersRef = useRef<number[]>([]);
+  const refreshSpinTimerRef = useRef<number | null>(null);
+  const refreshDismissTimerRef = useRef<number | null>(null);
+  const breakBounceTimerRef = useRef<number | null>(null);
+  const curtainResetTimerRef = useRef<number | null>(null);
 
   enabledRef.current = enabled;
   onRevealRef.current = onReveal;
-  paletteRef.current = palette;
+  onRefreshRef.current = onRefresh;
+  tokensRef.current = tokens;
 
-  const clearCurtainTimers = useCallback(() => {
-    curtainTimersRef.current.forEach((id) => window.clearTimeout(id));
-    curtainTimersRef.current = [];
-  }, []);
-
-  const clearSnapBackTimer = useCallback(() => {
+  const clearAllTimers = useCallback(() => {
     if (snapBackTimerRef.current !== null) {
       window.clearTimeout(snapBackTimerRef.current);
       snapBackTimerRef.current = null;
     }
-  }, []);
-
-  const hideSlotImmediately = useCallback(() => {
-    const slot = slotRef.current;
-    if (slot) {
-      slot.style.transition = 'none';
-      slot.style.opacity = '0';
-      slot.style.transform = 'translate3d(0, -14px, 0)';
+    if (refreshSpinTimerRef.current !== null) {
+      window.clearTimeout(refreshSpinTimerRef.current);
+      refreshSpinTimerRef.current = null;
     }
-    const line = lineRef.current;
-    if (line) {
-      line.style.opacity = '0';
-      line.style.transform = 'scaleX(0.15)';
+    if (refreshDismissTimerRef.current !== null) {
+      window.clearTimeout(refreshDismissTimerRef.current);
+      refreshDismissTimerRef.current = null;
     }
-    const label = labelRef.current;
-    if (label) {
-      label.style.opacity = '0';
-      label.textContent = '';
+    if (breakBounceTimerRef.current !== null) {
+      window.clearTimeout(breakBounceTimerRef.current);
+      breakBounceTimerRef.current = null;
+    }
+    if (curtainResetTimerRef.current !== null) {
+      window.clearTimeout(curtainResetTimerRef.current);
+      curtainResetTimerRef.current = null;
     }
   }, []);
 
-  const resetContentImmediately = useCallback(() => {
-    clearSnapBackTimer();
+  const hideCapsuleImmediately = useCallback(() => {
+    const wrap = capsuleWrapRef.current;
+    const capsule = capsuleRef.current;
+    const iconWrap = iconWrapRef.current;
+    const tk = tokensRef.current;
+
+    if (wrap) {
+      wrap.style.transition = 'none';
+      wrap.style.opacity = '0';
+      wrap.style.transform = `translate3d(-50%, ${CAPSULE_HIDDEN_Y_PX}px, 0) scale(0.86)`;
+    }
+    if (capsule) {
+      capsule.style.transition = 'none';
+      capsule.style.transform = 'scale(1)';
+      capsule.style.borderColor = tk.capsuleBorder;
+      capsule.style.boxShadow = tk.capsuleShadow;
+    }
+    if (iconWrap) {
+      iconWrap.classList.remove('animate-spin');
+      iconWrap.style.transform = 'rotate(0deg)';
+    }
+  }, []);
+
+  const resetAllVisualsImmediately = useCallback(() => {
+    clearAllTimers();
+    refreshingRef.current = false;
+    curtainActiveRef.current = false;
+    breakGiveUntilRef.current = 0;
     const content = contentRef.current;
     if (content) {
       content.style.transition = '';
       content.style.transform = '';
     }
-    hideSlotImmediately();
-  }, [clearSnapBackTimer, hideSlotImmediately]);
+    hideCapsuleImmediately();
+  }, [clearAllTimers, hideCapsuleImmediately]);
 
+  // Case A: Short pull (< 85px) or cancelled pull — quietly snap back
   const animateSnapBack = useCallback(() => {
-    clearSnapBackTimer();
+    if (snapBackTimerRef.current !== null) {
+      window.clearTimeout(snapBackTimerRef.current);
+      snapBackTimerRef.current = null;
+    }
+    if (breakBounceTimerRef.current !== null) {
+      window.clearTimeout(breakBounceTimerRef.current);
+      breakBounceTimerRef.current = null;
+    }
+
     const reduced = prefersReducedMotion();
     const content = contentRef.current;
-    const slot = slotRef.current;
+    const wrap = capsuleWrapRef.current;
+    const capsule = capsuleRef.current;
+    const tk = tokensRef.current;
 
     if (content) {
       content.style.transition = reduced
@@ -225,139 +246,249 @@ export function SecretPullReveal({ enabled, onReveal, children }: SecretPullReve
         : `transform ${SNAP_BACK_MS}ms cubic-bezier(0.22, 1, 0.36, 1)`;
       content.style.transform = 'translate3d(0, 0, 0)';
     }
-    if (slot) {
-      slot.style.transition = reduced
+    if (wrap) {
+      wrap.style.transition = reduced
         ? 'none'
         : `opacity ${SNAP_BACK_MS}ms cubic-bezier(0.22, 1, 0.36, 1), transform ${SNAP_BACK_MS}ms cubic-bezier(0.22, 1, 0.36, 1)`;
-      slot.style.opacity = '0';
-      slot.style.transform = 'translate3d(0, -14px, 0)';
+      wrap.style.opacity = '0';
+      wrap.style.transform = `translate3d(-50%, ${CAPSULE_HIDDEN_Y_PX}px, 0) scale(0.86)`;
+    }
+    if (capsule) {
+      capsule.style.transition = reduced
+        ? 'none'
+        : `transform ${SNAP_BACK_MS}ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms ease, box-shadow 180ms ease`;
+      capsule.style.transform = 'scale(1)';
+      capsule.style.borderColor = tk.capsuleBorder;
+      capsule.style.boxShadow = tk.capsuleShadow;
     }
 
     if (reduced) {
-      resetContentImmediately();
+      resetAllVisualsImmediately();
       return;
     }
 
     snapBackTimerRef.current = window.setTimeout(() => {
       snapBackTimerRef.current = null;
-      resetContentImmediately();
-    }, SNAP_BACK_MS + 16);
-  }, [clearSnapBackTimer, resetContentImmediately]);
+      const c = contentRef.current;
+      if (c) {
+        c.style.transition = '';
+        c.style.transform = '';
+      }
+      hideCapsuleImmediately();
+    }, SNAP_BACK_MS + 20);
+  }, [hideCapsuleImmediately, resetAllVisualsImmediately]);
 
-  const applyPullVisual = useCallback((visualPull: number, progress: number) => {
+  // Case B: Normal pull (>= 85px and NOT broken) — full camouflaged pull-to-refresh spin
+  const runCamouflagedRefresh = useCallback(() => {
+    clearAllTimers();
+    refreshingRef.current = true;
+
+    const reduced = prefersReducedMotion();
     const content = contentRef.current;
-    const slot = slotRef.current;
-    const line = lineRef.current;
-    const orb = orbRef.current;
-    const ringProgress = ringProgressRef.current;
-    const ringWrap = ringWrapRef.current;
-    const faintIcon = faintIconRef.current;
-    const lockedIcon = lockedIconRef.current;
-    const readyIcon = readyIconRef.current;
-    const label = labelRef.current;
-    const pal = paletteRef.current;
+    const wrap = capsuleWrapRef.current;
+    const capsule = capsuleRef.current;
+    const iconWrap = iconWrapRef.current;
+    const tk = tokensRef.current;
 
+    // Smoothly return library surface to rest while spinner stays at top
     if (content) {
-      content.style.transition = 'none';
-      content.style.transform = visualPull > 0 ? `translate3d(0, ${visualPull}px, 0)` : '';
+      content.style.transition = reduced
+        ? 'none'
+        : `transform ${SNAP_BACK_MS}ms cubic-bezier(0.22, 1, 0.36, 1)`;
+      content.style.transform = 'translate3d(0, 0, 0)';
     }
 
-    if (!slot) return;
-
-    if (progress <= 0.001) {
-      slot.style.transition = 'none';
-      slot.style.opacity = '0';
-      slot.style.transform = 'translate3d(0, -14px, 0)';
-      return;
+    if (wrap) {
+      wrap.style.transition = reduced
+        ? 'none'
+        : 'transform 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease-out';
+      wrap.style.opacity = '1';
+      wrap.style.transform = `translate3d(-50%, ${CAPSULE_REST_Y_PX}px, 0) scale(1)`;
     }
 
-    const isReady = progress >= 1;
-    const slotOpacity = Math.min(1, progress * 3.4);
-    const slotTranslateY = Math.min(0, -14 + Math.min(14, visualPull * 0.4));
-
-    slot.style.transition = 'none';
-    slot.style.opacity = String(slotOpacity);
-    slot.style.transform = `translate3d(0, ${slotTranslateY}px, 0)`;
-
-    if (line) {
-      const scaleX = Math.min(1, 0.16 + progress * 0.84);
-      line.style.opacity = String(Math.min(1, 0.35 + progress * 0.65));
-      line.style.transform = `scaleX(${scaleX})`;
+    if (capsule) {
+      capsule.style.transition = 'transform 160ms ease-out, border-color 160ms ease, box-shadow 160ms ease';
+      capsule.style.transform = 'scale(1)';
+      capsule.style.borderColor = tk.capsuleBorder;
+      capsule.style.boxShadow = tk.capsuleShadow;
     }
 
-    if (orb) {
-      const orbScale = isReady ? 1.09 : progress < 0.25 ? 0.78 + progress * 0.45 : 0.89 + progress * 0.14;
-      const orbOpacity = progress < 0.25 ? Math.max(0.25, progress * 3.2) : 1;
-      orb.style.opacity = String(orbOpacity);
-      orb.style.transform = `scale(${orbScale})`;
-      orb.style.boxShadow = isReady ? pal.orbReadyGlow : 'none';
-      orb.style.borderColor = isReady ? pal.line : pal.orbBorder;
-    }
-
-    if (ringWrap && ringProgress) {
-      if (progress < 0.25) {
-        ringWrap.style.opacity = '0';
-      } else {
-        const ringAlpha = Math.min(1, (progress - 0.25) / 0.14);
-        ringWrap.style.opacity = String(ringAlpha);
-        const offset = RING_CIRCUMFERENCE * (1 - Math.min(1, progress));
-        ringProgress.style.strokeDashoffset = String(offset);
-        ringProgress.style.stroke = isReady ? pal.ringReadyStroke : pal.ringStroke;
+    if (iconWrap) {
+      iconWrap.style.transform = '';
+      if (!reduced) {
+        iconWrap.classList.add('animate-spin');
       }
     }
 
-    if (faintIcon && lockedIcon && readyIcon) {
-      if (progress < 0.25) {
-        faintIcon.style.opacity = String(Math.min(0.85, progress * 3.4));
-        lockedIcon.style.opacity = '0';
-        readyIcon.style.opacity = '0';
-      } else if (!isReady) {
-        faintIcon.style.opacity = '0';
-        lockedIcon.style.opacity = '1';
-        readyIcon.style.opacity = '0';
-      } else {
-        faintIcon.style.opacity = '0';
-        lockedIcon.style.opacity = '0';
-        readyIcon.style.opacity = '1';
-      }
+    // Silently refresh library data behind the camouflaged spinner
+    try {
+      void onRefreshRef.current?.();
+    } catch {
+      // Ignore refresh errors
     }
 
-    if (label) {
-      if (progress < 0.45) {
-        label.style.opacity = '0';
-        label.style.transform = 'translate3d(0, 4px, 0)';
-      } else {
-        const labelAlpha = Math.min(1, (progress - 0.45) / 0.18);
-        label.style.opacity = String(labelAlpha);
-        label.style.transform = 'translate3d(0, 0, 0)';
-        label.style.color = isReady ? pal.readyLabelColor : pal.labelColor;
-        const nextText = isReady
-          ? 'Bırak — Özel Raf Açılıyor'
-          : 'Özel alan için çekmeye devam et...';
-        if (label.textContent !== nextText) {
-          label.textContent = nextText;
+    const spinDuration = reduced ? 180 : REFRESH_SPIN_MS;
+    const dismissDuration = reduced ? 120 : REFRESH_DISMISS_MS;
+
+    refreshSpinTimerRef.current = window.setTimeout(() => {
+      refreshSpinTimerRef.current = null;
+      const w = capsuleWrapRef.current;
+      if (w) {
+        w.style.transition = reduced
+          ? 'none'
+          : `opacity ${dismissDuration}ms cubic-bezier(0.22, 1, 0.36, 1), transform ${dismissDuration}ms cubic-bezier(0.22, 1, 0.36, 1)`;
+        w.style.opacity = '0';
+        w.style.transform = `translate3d(-50%, ${CAPSULE_REST_Y_PX - 26}px, 0) scale(0.68)`;
+      }
+
+      refreshDismissTimerRef.current = window.setTimeout(() => {
+        refreshDismissTimerRef.current = null;
+        refreshingRef.current = false;
+        const c = contentRef.current;
+        if (c) {
+          c.style.transition = '';
+          c.style.transform = '';
         }
-      }
-    }
-  }, []);
+        hideCapsuleImmediately();
+      }, dismissDuration + 20);
+    }, spinDuration);
+  }, [clearAllTimers, hideCapsuleImmediately]);
 
+  // Case C: Break reached & released — dissolve cleanly into Secret Vault
   const triggerEntranceTransition = useCallback(() => {
     if (curtainActiveRef.current) return;
+    clearAllTimers();
+    refreshingRef.current = false;
     curtainActiveRef.current = true;
-    clearCurtainTimers();
-    hideSlotImmediately();
+    hideCapsuleImmediately();
 
     onRevealRef.current();
 
-    const tReset = window.setTimeout(() => {
+    curtainResetTimerRef.current = window.setTimeout(() => {
+      curtainResetTimerRef.current = null;
       curtainActiveRef.current = false;
-      resetContentImmediately();
-    }, 320);
+      const content = contentRef.current;
+      if (content) {
+        content.style.transition = '';
+        content.style.transform = '';
+      }
+      hideCapsuleImmediately();
+    }, 440);
+  }, [clearAllTimers, hideCapsuleImmediately]);
 
-    curtainTimersRef.current = [tReset];
-  }, [clearCurtainTimers, hideSlotImmediately, resetContentImmediately]);
+  const applyPullVisual = useCallback(
+    (dy: number, isBreakReached: boolean, breakJustChanged: 'entered' | 'exited' | 'none') => {
+      const content = contentRef.current;
+      const wrap = capsuleWrapRef.current;
+      const capsule = capsuleRef.current;
+      const iconWrap = iconWrapRef.current;
+      const tk = tokensRef.current;
+      const reduced = prefersReducedMotion();
 
-  // Touch pull-down gesture bound to wrapper with scrollContainer inspection
+      if (dy <= DEAD_ZONE_PX) {
+        if (content) {
+          content.style.transition = 'none';
+          content.style.transform = '';
+        }
+        hideCapsuleImmediately();
+        return;
+      }
+
+      const effectiveDy = dy - DEAD_ZONE_PX;
+
+      // Heavy rubber-band resistance: max ~38px even across full-screen pulls,
+      // plus subtle +9px physical give when break threshold snaps open
+      const baseShift = Math.min(MAX_BASE_SHIFT_PX, Math.pow(effectiveDy, 0.54) * 1.15);
+      const visualShift = isBreakReached ? baseShift + BREAK_GIVE_EXTRA_PX : baseShift;
+
+      if (breakJustChanged !== 'none' && !reduced) {
+        breakGiveUntilRef.current = performance.now() + 145;
+      }
+
+      if (content) {
+        if (!reduced && performance.now() < breakGiveUntilRef.current) {
+          content.style.transition = 'transform 135ms cubic-bezier(0.22, 1, 0.36, 1)';
+        } else {
+          content.style.transition = 'none';
+        }
+        content.style.transform = `translate3d(0, ${visualShift}px, 0)`;
+      }
+
+      // Glide ordinary refresh capsule smoothly from top edge into top ~64px between 26..130px
+      const glideProgress = Math.max(
+        0,
+        Math.min(1, effectiveDy / (CAPSULE_SETTLE_DY_PX - DEAD_ZONE_PX))
+      );
+      const capsuleY =
+        CAPSULE_HIDDEN_Y_PX + (CAPSULE_REST_Y_PX - CAPSULE_HIDDEN_Y_PX) * glideProgress;
+      const capsuleOpacity = Math.max(0, Math.min(1, effectiveDy / 56));
+
+      if (wrap) {
+        wrap.style.transition = 'none';
+        wrap.style.opacity = String(capsuleOpacity);
+        wrap.style.transform = `translate3d(-50%, ${capsuleY}px, 0) scale(1)`;
+      }
+
+      // Inner refresh arc rotates with progressively heavier angular resistance
+      if (iconWrap) {
+        iconWrap.classList.remove('animate-spin');
+        const rotationDeg = Math.pow(effectiveDy, 0.72) * 3.8;
+        iconWrap.style.transform = `rotate(${rotationDeg}deg)`;
+      }
+
+      if (capsule) {
+        if (breakJustChanged === 'entered') {
+          if (breakBounceTimerRef.current !== null) {
+            window.clearTimeout(breakBounceTimerRef.current);
+            breakBounceTimerRef.current = null;
+          }
+          capsule.style.borderColor = tk.breakBorder;
+          capsule.style.boxShadow = tk.breakShadow;
+
+          if (reduced) {
+            capsule.style.transition = 'border-color 140ms ease, box-shadow 140ms ease';
+            capsule.style.transform = 'scale(1.04)';
+          } else {
+            // Subtle tactile spring pop: 1 -> 1.14 -> 1.04
+            capsule.style.transition =
+              'transform 120ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms ease, box-shadow 160ms ease';
+            capsule.style.transform = 'scale(1.14)';
+            breakBounceTimerRef.current = window.setTimeout(() => {
+              breakBounceTimerRef.current = null;
+              const cap = capsuleRef.current;
+              if (!cap) return;
+              cap.style.transition = 'transform 160ms cubic-bezier(0.22, 1, 0.36, 1)';
+              cap.style.transform = 'scale(1.04)';
+            }, 120);
+          }
+        } else if (breakJustChanged === 'exited') {
+          if (breakBounceTimerRef.current !== null) {
+            window.clearTimeout(breakBounceTimerRef.current);
+            breakBounceTimerRef.current = null;
+          }
+          capsule.style.transition = reduced
+            ? 'none'
+            : 'transform 160ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms ease, box-shadow 160ms ease';
+          capsule.style.transform = 'scale(1)';
+          capsule.style.borderColor = tk.capsuleBorder;
+          capsule.style.boxShadow = tk.capsuleShadow;
+        } else if (!isBreakReached) {
+          capsule.style.borderColor = tk.capsuleBorder;
+          capsule.style.boxShadow = tk.capsuleShadow;
+        }
+      }
+    },
+    [hideCapsuleImmediately]
+  );
+
+  // Reset immediately if disabled mid-interaction (e.g. tab switch, modal opens, secret mode changes)
+  useEffect(() => {
+    if (!enabled && !curtainActiveRef.current) {
+      resetAllVisualsImmediately();
+    }
+  }, [enabled, resetAllVisualsImmediately]);
+
+  // High-resistance full-viewport pull gesture bound to wrapper with scrollContainer inspection
   useEffect(() => {
     const wrapper = wrapperRef.current;
     if (!wrapper) return;
@@ -366,28 +497,25 @@ export function SecretPullReveal({ enabled, onReveal, children }: SecretPullReve
     let scrollContainer: HTMLElement | null = null;
     let startX = 0;
     let startY = 0;
-    let lastProgress = 0;
-    let halfHapticFired = false;
-    let readyHapticFired = false;
+    let lastDy = 0;
+    let isBreakReached = false;
 
     const cancelPull = () => {
-      const wasPulling = mode === 'pull' && lastProgress > 0;
+      const wasActivePull = mode === 'pull' && lastDy > DEAD_ZONE_PX;
       mode = 'idle';
-      lastProgress = 0;
-      halfHapticFired = false;
-      readyHapticFired = false;
-      if (wasPulling) {
+      lastDy = 0;
+      isBreakReached = false;
+      if (wasActivePull && !refreshingRef.current && !curtainActiveRef.current) {
         animateSnapBack();
       }
     };
 
     const onTouchStart = (e: TouchEvent) => {
       mode = 'idle';
-      lastProgress = 0;
-      halfHapticFired = false;
-      readyHapticFired = false;
+      lastDy = 0;
+      isBreakReached = false;
 
-      if (!enabledRef.current || curtainActiveRef.current) return;
+      if (!enabledRef.current || curtainActiveRef.current || refreshingRef.current) return;
       if (e.touches.length !== 1) return;
       if (hasOpenModal()) return;
       if (hasActiveSelection()) return;
@@ -404,8 +532,20 @@ export function SecretPullReveal({ enabled, onReveal, children }: SecretPullReve
       scrollContainer = findVerticalScrollContainer(wrapper);
       if (scrollContainer.scrollTop > 1) return;
 
-      clearSnapBackTimer();
       const touch = e.touches[0];
+      const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+      if (vh <= 0) return;
+
+      // Must start in the upper portion of the screen (<= 36% of viewport height)
+      if (touch.clientY > vh * START_Y_MAX_RATIO) {
+        return;
+      }
+
+      if (snapBackTimerRef.current !== null) {
+        window.clearTimeout(snapBackTimerRef.current);
+        snapBackTimerRef.current = null;
+      }
+
       startX = touch.clientX;
       startY = touch.clientY;
       mode = 'undecided';
@@ -413,7 +553,12 @@ export function SecretPullReveal({ enabled, onReveal, children }: SecretPullReve
 
     const onTouchMove = (e: TouchEvent) => {
       if (mode === 'idle' || mode === 'ignored') return;
-      if (!enabledRef.current || curtainActiveRef.current || e.touches.length !== 1) {
+      if (
+        !enabledRef.current ||
+        curtainActiveRef.current ||
+        refreshingRef.current ||
+        e.touches.length !== 1
+      ) {
         cancelPull();
         return;
       }
@@ -429,10 +574,10 @@ export function SecretPullReveal({ enabled, onReveal, children }: SecretPullReve
           return;
         }
 
-        // Strict vertical-downward lock so horizontal MainTabPager swipes NEVER conflict
+        // Strict vertical-downward lock (> 1.5x horizontal) so MainTabPager swipes NEVER conflict
         if (
           dy > 0 &&
-          absY > absX * 1.45 &&
+          absY > absX * 1.5 &&
           (!scrollContainer || scrollContainer.scrollTop <= 1)
         ) {
           mode = 'pull';
@@ -449,9 +594,12 @@ export function SecretPullReveal({ enabled, onReveal, children }: SecretPullReve
         }
 
         if (dy <= DEAD_ZONE_PX) {
-          if (lastProgress > 0) {
-            lastProgress = 0;
-            applyPullVisual(0, 0);
+          const hadPull = lastDy > DEAD_ZONE_PX;
+          const hadBreak = isBreakReached;
+          lastDy = Math.max(0, dy);
+          isBreakReached = false;
+          if (hadPull || hadBreak) {
+            applyPullVisual(0, false, hadBreak ? 'exited' : 'none');
           }
           return;
         }
@@ -460,21 +608,23 @@ export function SecretPullReveal({ enabled, onReveal, children }: SecretPullReve
           e.preventDefault();
         }
 
-        const effectiveDy = dy - DEAD_ZONE_PX;
-        const visualPull = Math.min(110, Math.pow(effectiveDy, 0.78) * 1.65);
-        const progress = Math.max(0, Math.min(1, effectiveDy / PULL_RANGE_PX));
-        lastProgress = progress;
+        lastDy = dy;
+        const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+        const breakMinDistance = Math.max(BREAK_MIN_DY_PX, Math.round(vh * BREAK_MIN_DY_RATIO));
+        const breakMinCurrentY = vh * BREAK_MIN_Y_RATIO;
+        const nextBreakReached = dy >= breakMinDistance && touch.clientY >= breakMinCurrentY;
 
-        if (progress >= 0.5 && !halfHapticFired) {
-          halfHapticFired = true;
-          safeVibrate(10);
-        }
-        if (progress >= 1 && !readyHapticFired) {
-          readyHapticFired = true;
-          safeVibrate([14, 30, 20]);
+        let breakChange: 'entered' | 'exited' | 'none' = 'none';
+        if (nextBreakReached && !isBreakReached) {
+          isBreakReached = true;
+          breakChange = 'entered';
+          safeVibrate([12, 26, 18]);
+        } else if (!nextBreakReached && isBreakReached) {
+          isBreakReached = false;
+          breakChange = 'exited';
         }
 
-        applyPullVisual(visualPull, progress);
+        applyPullVisual(dy, isBreakReached, breakChange);
       }
     };
 
@@ -483,23 +633,46 @@ export function SecretPullReveal({ enabled, onReveal, children }: SecretPullReve
         mode = 'idle';
         return;
       }
-      const reachedThreshold = lastProgress >= 1;
-      mode = 'idle';
-      lastProgress = 0;
-      halfHapticFired = false;
-      readyHapticFired = false;
 
-      if (reachedThreshold && enabledRef.current && !hasOpenModal()) {
+      const finalDy = lastDy;
+      const reachedBreak = isBreakReached;
+      mode = 'idle';
+      lastDy = 0;
+      isBreakReached = false;
+
+      if (!enabledRef.current || hasOpenModal()) {
+        animateSnapBack();
+        return;
+      }
+
+      if (reachedBreak) {
+        // Case C: Resistance broken at bottom of viewport -> open Secret Vault
         triggerEntranceTransition();
+      } else if (finalDy >= NORMAL_REFRESH_MIN_DY_PX) {
+        // Case B: Normal pull-to-refresh -> camouflaged spin & silent library reload
+        runCamouflagedRefresh();
       } else {
+        // Case A: Short pull (< 85px) -> silently snap back
         animateSnapBack();
       }
     };
 
     const onTouchCancel = () => cancelPull();
-    const onWindowBlur = () => cancelPull();
+    const onWindowBlur = () => {
+      if (mode === 'pull' || refreshingRef.current) {
+        mode = 'idle';
+        lastDy = 0;
+        isBreakReached = false;
+        resetAllVisualsImmediately();
+      }
+    };
     const onVisibilityChange = () => {
-      if (document.hidden) cancelPull();
+      if (document.hidden) {
+        mode = 'idle';
+        lastDy = 0;
+        isBreakReached = false;
+        resetAllVisualsImmediately();
+      }
     };
 
     // Desktop silent shortcut: Alt + Shift + S when at top of library
@@ -543,22 +716,23 @@ export function SecretPullReveal({ enabled, onReveal, children }: SecretPullReve
       window.removeEventListener('blur', onWindowBlur);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('keydown', onKeyDown);
-      clearSnapBackTimer();
+      clearAllTimers();
     };
   }, [
     animateSnapBack,
     applyPullVisual,
-    clearSnapBackTimer,
+    clearAllTimers,
+    resetAllVisualsImmediately,
+    runCamouflagedRefresh,
     triggerEntranceTransition
   ]);
 
-  // Cleanup timers on unmount
+  // Final cleanup on unmount
   useEffect(() => {
     return () => {
-      clearCurtainTimers();
-      clearSnapBackTimer();
+      clearAllTimers();
     };
-  }, [clearCurtainTimers, clearSnapBackTimer]);
+  }, [clearAllTimers]);
 
   return (
     <div ref={wrapperRef} className="relative w-full min-h-full">
@@ -566,105 +740,35 @@ export function SecretPullReveal({ enabled, onReveal, children }: SecretPullReve
         {children}
       </div>
 
-      {/* Top Hidden Compartment Pull Indicator (Portal pinned cleanly above transformed track) */}
+      {/* Ordinary, fully camouflaged circular pull-to-refresh capsule (zero locks, zero text) */}
       {typeof document !== 'undefined' &&
         createPortal(
           <div
-            ref={slotRef}
+            ref={capsuleWrapRef}
             aria-hidden="true"
-            className="fixed top-0 left-0 right-0 z-[60] pointer-events-none flex flex-col items-center pt-[calc(var(--safe-top)+6px)] pb-3 will-change-transform"
+            className="fixed left-1/2 top-[var(--safe-top)] z-[60] pointer-events-none will-change-transform"
             style={{
               opacity: 0,
-              transform: 'translate3d(0, -14px, 0)',
-              background: palette.slotBackdrop
+              transform: `translate3d(-50%, ${CAPSULE_HIDDEN_Y_PX}px, 0) scale(0.86)`
             }}
           >
-            {/* 2px top theme-aware glowing hairline */}
             <div
-              ref={lineRef}
-              className="fixed top-0 left-0 right-0 h-[2px] origin-center will-change-transform"
+              ref={capsuleRef}
+              className="w-10 h-10 rounded-full border backdrop-blur-md flex items-center justify-center will-change-transform"
               style={{
-                background: `linear-gradient(90deg, transparent 0%, ${palette.line} 50%, transparent 100%)`,
-                boxShadow: palette.lineGlow,
-                opacity: 0,
-                transform: 'scaleX(0.15)'
-              }}
-            />
-
-            {/* Circular SVG progress ring + central seal icon */}
-            <div
-              ref={orbRef}
-              className="relative w-12 h-12 rounded-full flex items-center justify-center backdrop-blur-md border transition-shadow duration-150 will-change-transform mt-2"
-              style={{
-                backgroundColor: palette.orbBg,
-                borderColor: palette.orbBorder
+                backgroundColor: tokens.capsuleBg,
+                borderColor: tokens.capsuleBorder,
+                boxShadow: tokens.capsuleShadow
               }}
             >
-              <svg
-                ref={ringWrapRef}
-                width="48"
-                height="48"
-                viewBox="0 0 48 48"
-                className="absolute inset-0 -rotate-90"
-                style={{ opacity: 0 }}
-              >
-                <circle
-                  cx="24"
-                  cy="24"
-                  r={RING_RADIUS}
-                  fill="none"
-                  stroke={palette.ringTrack}
-                  strokeWidth="2.25"
-                />
-                <circle
-                  ref={ringProgressRef}
-                  cx="24"
-                  cy="24"
-                  r={RING_RADIUS}
-                  fill="none"
-                  stroke={palette.ringStroke}
-                  strokeWidth="2.5"
-                  strokeLinecap="round"
-                  strokeDasharray={RING_CIRCUMFERENCE}
-                  strokeDashoffset={RING_CIRCUMFERENCE}
-                />
-              </svg>
-
               <span
-                ref={faintIconRef}
-                className="absolute inset-0 flex items-center justify-center"
-                style={{ opacity: 0, color: palette.iconColor }}
+                ref={iconWrapRef}
+                className="flex items-center justify-center will-change-transform"
+                style={{ color: tokens.iconColor }}
               >
-                <EyeOff className="w-4 h-4" />
-              </span>
-
-              <span
-                ref={lockedIconRef}
-                className="absolute inset-0 flex items-center justify-center"
-                style={{ opacity: 0, color: palette.iconColor }}
-              >
-                <Lock className="w-4 h-4" />
-              </span>
-
-              <span
-                ref={readyIconRef}
-                className="absolute inset-0 flex items-center justify-center"
-                style={{ opacity: 0, color: palette.iconReadyColor }}
-              >
-                <LockOpen className="w-4 h-4" />
+                <RefreshCw className="w-[18px] h-[18px]" strokeWidth={2.1} />
               </span>
             </div>
-
-            {/* Subtle reveal prompt */}
-            <div
-              ref={labelRef}
-              className="mt-2 text-[11px] font-medium tracking-wide text-center px-4 will-change-transform"
-              style={{
-                opacity: 0,
-                color: palette.labelColor,
-                transform: 'translate3d(0, 4px, 0)'
-              }}
-            />
           </div>,
           document.body
         )}
@@ -679,27 +783,27 @@ interface SecretEntranceCurtainProps {
 
 export function SecretEntranceCurtain({ triggerNonce, onPeak }: SecretEntranceCurtainProps) {
   const [appTheme] = useAppTheme();
-  const palette = getThemePalette(appTheme);
+  const tokens = getCamouflageThemeTokens(appTheme);
   const onPeakRef = useRef(onPeak);
   onPeakRef.current = onPeak;
 
   const [phase, setPhase] = useState<CurtainPhase>('idle');
-  const [expanded, setExpanded] = useState(false);
+  const [visible, setVisible] = useState(false);
 
   useEffect(() => {
     if (triggerNonce <= 0) return;
     const reduced = prefersReducedMotion();
-    const enterDuration = reduced ? 140 : 210;
-    const holdDuration = reduced ? 20 : 30;
-    const fadeDuration = reduced ? 140 : 200;
+    const enterDuration = reduced ? 130 : 200;
+    const holdDuration = reduced ? 20 : 25;
+    const fadeDuration = reduced ? 130 : 195;
 
     setPhase('entering');
-    setExpanded(false);
+    setVisible(false);
 
     let raf2 = 0;
     const raf1 = window.requestAnimationFrame(() => {
       raf2 = window.requestAnimationFrame(() => {
-        setExpanded(true);
+        setVisible(true);
       });
     });
 
@@ -713,7 +817,7 @@ export function SecretEntranceCurtain({ triggerNonce, onPeak }: SecretEntranceCu
 
     const tDone = window.setTimeout(() => {
       setPhase('idle');
-      setExpanded(false);
+      setVisible(false);
     }, enterDuration + holdDuration + fadeDuration + 20);
 
     return () => {
@@ -734,20 +838,22 @@ export function SecretEntranceCurtain({ triggerNonce, onPeak }: SecretEntranceCu
   return createPortal(
     <div
       aria-hidden="true"
-      className="fixed inset-0 z-[92] pointer-events-none backdrop-blur-xl will-change-transform"
+      className="fixed inset-0 z-[92] pointer-events-none will-change-transform"
       style={{
-        background: palette.curtainBg,
-        clipPath: reduced
+        background: tokens.curtainBg,
+        opacity: phase === 'fading' ? 0 : visible ? 1 : 0,
+        transform: reduced
           ? 'none'
-          : expanded
-          ? 'circle(155% at 50% 0%)'
-          : 'circle(0% at 50% 0%)',
-        opacity: phase === 'fading' ? 0 : expanded ? 1 : 0.18,
-        transition: reduced
-          ? 'opacity 140ms ease-out'
           : phase === 'fading'
-          ? 'opacity 200ms cubic-bezier(0.22, 1, 0.36, 1)'
-          : 'clip-path 210ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease-out'
+          ? 'scale(1.02)'
+          : visible
+          ? 'scale(1)'
+          : 'scale(0.96)',
+        transition: reduced
+          ? 'opacity 130ms ease-out'
+          : phase === 'fading'
+          ? 'opacity 195ms cubic-bezier(0.22, 1, 0.36, 1), transform 195ms cubic-bezier(0.22, 1, 0.36, 1)'
+          : 'opacity 200ms cubic-bezier(0.22, 1, 0.36, 1), transform 200ms cubic-bezier(0.22, 1, 0.36, 1)'
       }}
     />,
     document.body

@@ -1,22 +1,40 @@
 import { useMemo, useRef, useState } from 'react';
-import { BookOpen, Info, Plus, Trash2, Upload } from 'lucide-react';
+import { BookOpen, Globe, Info, Plus, Trash2, Upload } from 'lucide-react';
+import type { BackgroundDownloadJob } from '../services/backgroundScraper';
 import { generateAutoCoverDataUrl } from '../services/coverGenerator';
-import type { Book } from '../types';
+import type { TranslationJob } from '../services/translationEngine';
+import type { Book, DownloadJobRecord } from '../types';
 import {
   useBookCoverPalette,
   useDynamicAtmosphereEnabled
 } from '../utils/bookPalette';
 import { useAppTheme, type AppTheme } from '../utils/theme';
 import { useBookCoverState } from '../utils/useBookCoverUrl';
+import { BackgroundDownloadBanner } from './BackgroundDownloadBanner';
+import { TranslationBanner } from './TranslationBanner';
 
 interface SecretVaultLibraryProps {
   books: Book[];
   ttsMiniVisible?: boolean;
+  backgroundJobs?: BackgroundDownloadJob[];
+  interruptedJobs?: DownloadJobRecord[];
+  translationJob?: TranslationJob | null;
+  onOpenWebScraper: () => void;
   onBeginFilePicker: () => void;
   onImportFiles: (files: FileList | File[]) => void;
   onOpenBookInReader: (bookId: string) => void;
   onSelectBook: (bookId: string) => void;
   onDeleteBook: (book: Book) => void;
+  onStopBackgroundDownload?: () => void;
+  onDismissBackgroundJob?: () => void;
+  onStopDownloadJob?: (jobId: string) => void;
+  onDismissDownloadJob?: (jobId: string) => void;
+  onResumeInterruptedJob?: (jobId: string) => void;
+  onDismissInterruptedJob?: (jobId: string) => void;
+  onPauseTranslation?: () => void;
+  onResumeTranslation?: (bookId: string) => void;
+  onDismissTranslation?: () => void;
+  onShowToast?: (message: string, isError?: boolean) => void;
 }
 
 function getBookSortTimestamp(book: Book): number {
@@ -471,11 +489,25 @@ function SecretSpotlightCard({
 export function SecretVaultLibrary({
   books,
   ttsMiniVisible = false,
+  backgroundJobs = [],
+  interruptedJobs = [],
+  translationJob = null,
+  onOpenWebScraper,
   onBeginFilePicker,
   onImportFiles,
   onOpenBookInReader,
   onSelectBook,
-  onDeleteBook
+  onDeleteBook,
+  onStopBackgroundDownload,
+  onDismissBackgroundJob,
+  onStopDownloadJob,
+  onDismissDownloadJob,
+  onResumeInterruptedJob,
+  onDismissInterruptedJob,
+  onPauseTranslation,
+  onResumeTranslation,
+  onDismissTranslation,
+  onShowToast
 }: SecretVaultLibraryProps) {
   const [appTheme] = useAppTheme();
   const dynamicAtmosphereEnabled = useDynamicAtmosphereEnabled();
@@ -485,6 +517,40 @@ export function SecretVaultLibrary({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
   const [isDragging, setIsDragging] = useState(false);
+
+  // Defense-in-depth: strictly display only hidden-shelf jobs
+  const secretJobs = useMemo(
+    () => backgroundJobs.filter((j) => Boolean(j.isHidden)),
+    [backgroundJobs]
+  );
+  const secretInterruptedJobs = useMemo(
+    () => interruptedJobs.filter((j) => Boolean(j.isHidden)),
+    [interruptedJobs]
+  );
+  const secretTranslationJob =
+    translationJob && translationJob.isHidden ? translationJob : null;
+
+  const activeSecretJobs = useMemo(
+    () => secretJobs.filter((j) => j.status === 'running' || j.status === 'queued'),
+    [secretJobs]
+  );
+  const runningSecretJobs = useMemo(
+    () => activeSecretJobs.filter((j) => j.status === 'running'),
+    [activeSecretJobs]
+  );
+  const webDownloadBadgeLabel = useMemo(() => {
+    if (runningSecretJobs.length > 1) return `${runningSecretJobs.length} kitap`;
+    if (runningSecretJobs[0]) {
+      return `${runningSecretJobs[0].done}/${runningSecretJobs[0].total}`;
+    }
+    if (activeSecretJobs.length > 0) return 'Sırada';
+    return null;
+  }, [activeSecretJobs.length, runningSecretJobs]);
+
+  const hasLiveSecretBanners =
+    secretJobs.length > 0 ||
+    secretInterruptedJobs.length > 0 ||
+    Boolean(secretTranslationJob);
 
   const sortedBooks = useMemo(() => {
     return [...books].sort((a, b) => getBookSortTimestamp(b) - getBookSortTimestamp(a));
@@ -577,14 +643,37 @@ export function SecretVaultLibrary({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={handleOpenFilePicker}
-            className={`min-h-[40px] px-3.5 sm:px-4 py-2 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-all active:scale-[0.98] whitespace-nowrap shrink-0 ${styles.primaryBtn}`}
-          >
-            <Plus className="w-4 h-4" aria-hidden="true" />
-            <span>Kitap Ekle</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onOpenWebScraper}
+              className={`min-h-[40px] px-3 sm:px-3.5 py-2 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-all active:scale-[0.98] whitespace-nowrap shrink-0 ${styles.secondaryBtn}`}
+            >
+              <Globe className={`w-4 h-4 shrink-0 ${styles.accentText}`} aria-hidden="true" />
+              <span className="hidden sm:inline">Web&apos;den Ekle</span>
+              <span className="sm:hidden">Web</span>
+              {webDownloadBadgeLabel && (
+                <span
+                  className={`ml-0.5 inline-flex items-center gap-1 text-[11px] font-bold tabular-nums ${styles.accentText}`}
+                >
+                  <span
+                    className="w-1.5 h-1.5 rounded-full bg-current animate-pulse shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span>{webDownloadBadgeLabel}</span>
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleOpenFilePicker}
+              className={`min-h-[40px] px-3.5 sm:px-4 py-2 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-all active:scale-[0.98] whitespace-nowrap shrink-0 ${styles.primaryBtn}`}
+            >
+              <Plus className="w-4 h-4" aria-hidden="true" />
+              <span>Kitap Ekle</span>
+            </button>
+          </div>
         </div>
       </header>
 
@@ -596,6 +685,35 @@ export function SecretVaultLibrary({
             : 'pb-[calc(116px+var(--safe-bottom))]'
         }`}
       >
+        {/* Live Secret Downloads & Translation Progress Banners */}
+        {hasLiveSecretBanners && (
+          <div className="space-y-3 mb-6">
+            <BackgroundDownloadBanner
+              job={secretJobs[0] ?? null}
+              jobs={secretJobs}
+              interruptedJobs={secretInterruptedJobs}
+              onOpenBook={onOpenBookInReader}
+              onOpenScraper={onOpenWebScraper}
+              onStop={onStopBackgroundDownload || (() => {})}
+              onDismiss={onDismissBackgroundJob || (() => {})}
+              onStopJob={onStopDownloadJob}
+              onDismissJob={onDismissDownloadJob}
+              onResumeInterrupted={onResumeInterruptedJob}
+              onDismissInterrupted={onDismissInterruptedJob}
+              onShowToast={onShowToast}
+            />
+            {secretTranslationJob && (
+              <TranslationBanner
+                job={secretTranslationJob}
+                onOpenBook={onOpenBookInReader}
+                onPause={onPauseTranslation || (() => {})}
+                onResume={onResumeTranslation || (() => {})}
+                onDismiss={onDismissTranslation || (() => {})}
+              />
+            )}
+          </div>
+        )}
+
         {!spotlightBook ? (
           /* Refined Empty State */
           <section
@@ -616,14 +734,24 @@ export function SecretVaultLibrary({
               Buraya eklediğiniz kitaplar yalnızca bu alanda görünür, istatistiklere işlenmez ve
               yedeklerde sessizce saklanır.
             </p>
-            <button
-              type="button"
-              onClick={handleOpenFilePicker}
-              className={`min-h-[46px] px-6 py-2.5 rounded-xl text-sm font-semibold inline-flex items-center gap-2 transition-all active:scale-[0.98] whitespace-nowrap ${styles.primaryBtn}`}
-            >
-              <Plus className="w-4 h-4" aria-hidden="true" />
-              <span>İlk Kitabı Ekle</span>
-            </button>
+            <div className="flex flex-wrap items-center justify-center gap-3">
+              <button
+                type="button"
+                onClick={handleOpenFilePicker}
+                className={`min-h-[46px] px-6 py-2.5 rounded-xl text-sm font-semibold inline-flex items-center gap-2 transition-all active:scale-[0.98] whitespace-nowrap ${styles.primaryBtn}`}
+              >
+                <Plus className="w-4 h-4" aria-hidden="true" />
+                <span>İlk Kitabı Ekle</span>
+              </button>
+              <button
+                type="button"
+                onClick={onOpenWebScraper}
+                className={`min-h-[46px] px-5 py-2.5 rounded-xl text-sm font-semibold inline-flex items-center gap-2 transition-all active:scale-[0.98] whitespace-nowrap ${styles.secondaryBtn}`}
+              >
+                <Globe className={`w-4 h-4 ${styles.accentText}`} aria-hidden="true" />
+                <span>Web&apos;den Ekle</span>
+              </button>
+            </div>
           </section>
         ) : (
           <div className="space-y-8 sm:space-y-10">
