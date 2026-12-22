@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import * as FenrirDB from './services/db';
 import {
   cancelDownloadIfBookMatches,
@@ -100,6 +100,9 @@ import { AccessPinModal } from './components/AccessPinModal';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { TtsPlayerSheet } from './components/TtsPlayerSheet';
 import { PronunciationRulesModal } from './components/PronunciationRulesModal';
+import { SecretEntranceCurtain, SecretPullReveal } from './components/SecretPullReveal';
+import { SecretVaultLibrary } from './components/SecretVaultLibrary';
+import { SecretModeWatermark } from './components/SecretModeWatermark';
 import { resolveAccessPinPrompt, subscribeAccessPinPrompt } from './utils/apiAuth';
 import { useBackHistory } from './utils/backHistory';
 import { consumeShareTargetFromLocation } from './utils/shareTarget';
@@ -122,8 +125,13 @@ function getTtsPlayerExpandedSnapshot(): boolean {
   return getGlobalTtsSnapshot().playerExpanded;
 }
 
+function getTtsSessionHiddenSnapshot(): boolean {
+  return Boolean(getGlobalTtsSnapshot().session?.isHidden);
+}
+
 interface GlobalTtsHostProps {
   screen: ActiveScreen;
+  secretMode: boolean;
   readerBarsHidden: boolean;
   readerIsOled: boolean;
   appTheme: string;
@@ -135,6 +143,7 @@ interface GlobalTtsHostProps {
 
 const GlobalTtsHost = memo(function GlobalTtsHost({
   screen,
+  secretMode,
   readerBarsHidden,
   readerIsOled,
   appTheme,
@@ -150,7 +159,9 @@ const GlobalTtsHost = memo(function GlobalTtsHost({
   );
   const [pronunciationModalOpen, setPronunciationModalOpen] = useState(false);
 
-  const activeTtsSession = ttsSnapshot.session;
+  const rawTtsSession = ttsSnapshot.session;
+  const activeTtsSession =
+    rawTtsSession && (secretMode || !rawTtsSession.isHidden) ? rawTtsSession : null;
 
   useBackHistory(
     'modal-pronunciation',
@@ -159,6 +170,10 @@ const GlobalTtsHost = memo(function GlobalTtsHost({
       setPronunciationModalOpen(false);
     }
   );
+
+  if (!activeTtsSession) {
+    return null;
+  }
 
   const ttsMiniVisible =
     ttsSnapshot.playerVisible && !ttsSnapshot.playerExpanded && Boolean(activeTtsSession);
@@ -169,6 +184,8 @@ const GlobalTtsHost = memo(function GlobalTtsHost({
       ? 'bottom-[calc(70px+var(--safe-bottom))] md:bottom-[calc(16px+var(--safe-bottom))]'
       : screen === 'editor'
       ? 'bottom-[calc(72px+var(--safe-bottom))]'
+      : secretMode
+      ? 'bottom-[calc(16px+var(--safe-bottom))]'
       : 'bottom-[calc(64px+var(--safe-bottom))] md:bottom-[calc(16px+var(--safe-bottom))]';
 
   return (
@@ -430,12 +447,76 @@ export default function App() {
     getTtsPlayerExpandedSnapshot
   );
 
+  const ttsSessionIsHidden = useSyncExternalStore(
+    subscribeGlobalTts,
+    getTtsSessionHiddenSnapshot,
+    getTtsSessionHiddenSnapshot
+  );
+
+  // Secret Shelf (Private Library) core state & privacy guards
+  const [secretMode, setSecretMode] = useState(false);
+  const [secretEntranceNonce, setSecretEntranceNonce] = useState(0);
+  const secretModeRef = useRef(secretMode);
+  secretModeRef.current = secretMode;
+  const filePickerPendingRef = useRef(false);
+  const filePickerSafetyTimerRef = useRef<number | null>(null);
+  const filePickerFocusResetTimerRef = useRef<number | null>(null);
+  const openBookIsHiddenRef = useRef(false);
+  openBookIsHiddenRef.current = Boolean(
+    readerData?.book.isHidden || detailBook?.isHidden || editorBook?.isHidden
+  );
+
+  const visibleBooks = useMemo(() => books.filter((b) => !b.isHidden), [books]);
+  const hiddenBooks = useMemo(() => books.filter((b) => Boolean(b.isHidden)), [books]);
+  const hiddenBookIds = useMemo(() => new Set(hiddenBooks.map((b) => b.id)), [hiddenBooks]);
+  const hiddenBookIdsRef = useRef<Set<string>>(hiddenBookIds);
+  hiddenBookIdsRef.current = hiddenBookIds;
+
+  const safeBackgroundJobs = useMemo(
+    () =>
+      secretMode
+        ? backgroundJobs
+        : backgroundJobs.filter((j) => !j.bookId || !hiddenBookIds.has(j.bookId)),
+    [backgroundJobs, hiddenBookIds, secretMode]
+  );
+  const safeBackgroundJob = useMemo(
+    () =>
+      backgroundJob &&
+      !secretMode &&
+      backgroundJob.bookId &&
+      hiddenBookIds.has(backgroundJob.bookId)
+        ? null
+        : backgroundJob,
+    [backgroundJob, hiddenBookIds, secretMode]
+  );
+  const safeInterruptedJobs = useMemo(
+    () =>
+      secretMode
+        ? interruptedJobs
+        : interruptedJobs.filter((j) => !j.bookId || !hiddenBookIds.has(j.bookId)),
+    [hiddenBookIds, interruptedJobs, secretMode]
+  );
+  const safeTranslationJob = useMemo(
+    () =>
+      translationJob &&
+      !secretMode &&
+      translationJob.bookId &&
+      hiddenBookIds.has(translationJob.bookId)
+        ? null
+        : translationJob,
+    [hiddenBookIds, secretMode, translationJob]
+  );
+
+  const effectiveTtsMiniVisible = ttsMiniVisible && (secretMode || !ttsSessionIsHidden);
+  const effectiveTtsPlayerExpanded = ttsPlayerExpanded && (secretMode || !ttsSessionIsHidden);
+
   const startupRadarTriggeredRef = useRef(false);
   const [stagedImport, setStagedImport] = useState<{
     staged: StagedImportPackage;
     autoTranslate?: boolean;
     translationStyle?: TranslationStyleId;
     autoDownloadTranslatedEpub?: boolean;
+    isHidden?: boolean;
     onCommitted?: (result: ImportedPackageResult) => void;
   } | null>(null);
   const [committingStagedImport, setCommittingStagedImport] = useState(false);
@@ -647,7 +728,7 @@ export default function App() {
         ) {
           startupRadarTriggeredRef.current = true;
           void runUpdateRadarScan({
-            books: list,
+            books: list.filter((b) => !b.isHidden),
             onBookUpdated: () => {
               void loadLibrary();
             }
@@ -747,9 +828,120 @@ export default function App() {
     };
   }, []);
 
+  const clearFilePickerPending = useCallback(() => {
+    filePickerPendingRef.current = false;
+    if (filePickerSafetyTimerRef.current !== null) {
+      window.clearTimeout(filePickerSafetyTimerRef.current);
+      filePickerSafetyTimerRef.current = null;
+    }
+    if (filePickerFocusResetTimerRef.current !== null) {
+      window.clearTimeout(filePickerFocusResetTimerRef.current);
+      filePickerFocusResetTimerRef.current = null;
+    }
+  }, []);
+
+  const beginSecretFilePicker = useCallback(() => {
+    clearFilePickerPending();
+    filePickerPendingRef.current = true;
+    filePickerSafetyTimerRef.current = window.setTimeout(() => {
+      filePickerPendingRef.current = false;
+      filePickerSafetyTimerRef.current = null;
+    }, 90_000);
+  }, [clearFilePickerPending]);
+
+  const enterSecretMode = useCallback(() => {
+    setSecretMode(true);
+    setMainTab('library');
+    setScreen('library');
+  }, []);
+
+  const triggerSecretEntrance = useCallback(() => {
+    setSecretEntranceNonce((prev) => prev + 1);
+  }, []);
+
+  const exitSecretMode = useCallback(() => {
+    clearFilePickerPending();
+    GlobalTts.stopAndClearHiddenSession();
+    detailReaderPrefetchRef.current = null;
+    pendingReaderUnderlayStateRef.current = null;
+    pendingDetailSlideStateRef.current = null;
+    setDetailReaderPreview(null);
+    setReaderDetailUnderlayOpen(false);
+    setDetailToReaderSlideOpen(false);
+    setDetailSlidePreviewChapterIdx(null);
+    setReaderData(null);
+    setDetailBook(null);
+    setEditorBook(null);
+    setStagedImport(null);
+    setDeleteTarget(null);
+    setStatsModalOpen(false);
+    setBackupModalOpen(false);
+    setPendingBackupForModal(null);
+    setSettingsModalOpen(false);
+    setUpdateCheckPrompt(null);
+    setScreen('library');
+    setMainTab('library');
+    setSecretMode(false);
+  }, [clearFilePickerPending]);
+
+  // Automatic background lock for Secret Shelf & hidden books (never interrupts normal mode / lockscreen TTS)
+  useEffect(() => {
+    const handleBackgroundAutoLock = () => {
+      if (filePickerPendingRef.current) return;
+      if (secretModeRef.current || openBookIsHiddenRef.current) {
+        exitSecretMode();
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        handleBackgroundAutoLock();
+      }
+    };
+
+    const handleWindowFocus = () => {
+      if (!filePickerPendingRef.current) return;
+      if (filePickerFocusResetTimerRef.current !== null) {
+        window.clearTimeout(filePickerFocusResetTimerRef.current);
+      }
+      filePickerFocusResetTimerRef.current = window.setTimeout(() => {
+        filePickerPendingRef.current = false;
+        filePickerFocusResetTimerRef.current = null;
+        if (filePickerSafetyTimerRef.current !== null) {
+          window.clearTimeout(filePickerSafetyTimerRef.current);
+          filePickerSafetyTimerRef.current = null;
+        }
+      }, 800);
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', handleBackgroundAutoLock);
+      window.addEventListener('focus', handleWindowFocus);
+    }
+
+    return () => {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('pagehide', handleBackgroundAutoLock);
+        window.removeEventListener('focus', handleWindowFocus);
+      }
+      clearFilePickerPending();
+    };
+  }, [clearFilePickerPending, exitSecretMode]);
+
   useEffect(() => {
     GlobalTts.setUiHooks({
-      onShowToast: showToast,
+      onShowToast: (message, isError) => {
+        if (!secretModeRef.current && getGlobalTtsSnapshot().session?.isHidden) {
+          return;
+        }
+        showToast(message, isError);
+      },
       onChapterReadUpdated: (bookId, nextRead) => {
         setBooks((prev) =>
           prev.map((b) => (b.id === bookId ? { ...b, readChapters: nextRead } : b))
@@ -829,10 +1021,17 @@ export default function App() {
           setDetailBook((prev) => (prev && prev.id === freshBook.id ? freshBook : prev));
         });
       }
+      const isHiddenJob = Boolean(job.bookId && hiddenBookIdsRef.current.has(job.bookId));
+      const notifyCompletion = (message: string, isError = false) => {
+        if (secretModeRef.current || !isHiddenJob) {
+          showToast(message, isError);
+        }
+      };
+
       if (job.status === 'error') {
-        showToast(job.errorMessage || 'İndirme sırasında hata oluştu.', true);
+        notifyCompletion(job.errorMessage || 'İndirme sırasında hata oluştu.', true);
       } else if (job.status === 'paused') {
-        showToast(
+        notifyCompletion(
           job.errorMessage ||
             (job.blockedByCloudflare
               ? 'Cloudflare (403/503) koruması algılandı. İndirme duraklatıldı; Tarayıcı Yer İmi (Bookmarklet) ile devam edebilirsiniz.'
@@ -841,22 +1040,22 @@ export default function App() {
         );
       } else if (job.status === 'stopped') {
         if (job.savedCount > 0) {
-          showToast(
+          notifyCompletion(
             `İndirme durduruldu. ${job.savedCount} bölüm "${job.bookTitle}" kitabında korundu.`
           );
         } else {
-          showToast('İndirme iptal edildi.');
+          notifyCompletion('İndirme iptal edildi.');
         }
       } else if (job.status === 'completed') {
         if (job.failedCount > 0) {
-          showToast(
+          notifyCompletion(
             job.savedCount > 0
               ? `"${job.bookTitle}" için ${job.savedCount} bölüm indirildi; ${job.failedCount} bölüm indirilemedi, tekrar dene.`
               : `"${job.bookTitle}" için ${job.failedCount} bölüm indirilemedi, tekrar dene.`,
             true
           );
         } else {
-          showToast(
+          notifyCompletion(
             job.mode === 'append'
               ? `"${job.bookTitle}" için ${job.savedCount} eksik/yeni bölüm sırasıyla eklendi.`
               : job.mode === 'retry'
@@ -869,9 +1068,9 @@ export default function App() {
             autoDownloadTranslatedEpub: job.autoDownloadTranslatedEpub
           });
           if (outcome === 'started') {
-            showToast(`"${job.bookTitle}" için otomatik Türkçe çeviri başlatıldı.`);
+            notifyCompletion(`"${job.bookTitle}" için otomatik Türkçe çeviri başlatıldı.`);
           } else if (outcome === 'queued') {
-            showToast(`"${job.bookTitle}" Türkçe çeviri sırasına eklendi.`);
+            notifyCompletion(`"${job.bookTitle}" Türkçe çeviri sırasına eklendi.`);
           }
         } else if (job.mode === 'append' && job.bookId && job.savedCount > 0) {
           const bookId = job.bookId;
@@ -885,12 +1084,14 @@ export default function App() {
             if (!shouldAutoTranslate) return;
 
             const outcome = startBookTranslation(bookId, freshBook.translationStyle);
-            if (outcome === 'started') {
-              showToast(
-                `"${freshBook.title}" için eklenen yeni bölümler otomatik Türkçeye çevriliyor.`
-              );
-            } else if (outcome === 'queued') {
-              showToast(`"${freshBook.title}" yeni bölümleri çeviri sırasına eklendi.`);
+            if (secretModeRef.current || !freshBook.isHidden) {
+              if (outcome === 'started') {
+                showToast(
+                  `"${freshBook.title}" için eklenen yeni bölümler otomatik Türkçeye çevriliyor.`
+                );
+              } else if (outcome === 'queued') {
+                showToast(`"${freshBook.title}" yeni bölümleri çeviri sırasına eklendi.`);
+              }
             }
           });
         }
@@ -898,10 +1099,13 @@ export default function App() {
     });
 
     const unsubTranslated = subscribeBookTranslated((event) => {
-      if (event.epubDownloadedFilename) {
-        showToast(`"${event.epubDownloadedFilename}" Türkçe EPUB cihazınıza indirildi.`);
-      } else if (event.epubBlockedReason) {
-        showToast(event.epubBlockedReason, true);
+      const isHiddenTranslated = hiddenBookIdsRef.current.has(event.bookId);
+      if (secretModeRef.current || !isHiddenTranslated) {
+        if (event.epubDownloadedFilename) {
+          showToast(`"${event.epubDownloadedFilename}" Türkçe EPUB cihazınıza indirildi.`);
+        } else if (event.epubBlockedReason) {
+          showToast(event.epubBlockedReason, true);
+        }
       }
       void Promise.all([
         FenrirDB.getBook(event.bookId),
@@ -955,9 +1159,11 @@ export default function App() {
 
   const handleImportFiles = useCallback(
     async (fileList: FileList | File[]) => {
+      clearFilePickerPending();
       const files = Array.from(fileList || []);
       if (files.length === 0) return;
 
+      const isSecretImport = secretModeRef.current;
       let addedCount = 0;
       const importedBookIds: string[] = [];
       const importWarnings: string[] = [];
@@ -973,7 +1179,8 @@ export default function App() {
             staged,
             autoTranslate: autoTranslateOnImport,
             translationStyle: importTranslationStyle,
-            autoDownloadTranslatedEpub: autoDownloadTranslatedEpubOnImport
+            autoDownloadTranslatedEpub: autoDownloadTranslatedEpubOnImport,
+            isHidden: isSecretImport
           });
         } catch (err) {
           showToast(err instanceof Error ? err.message : 'Paket dosyası okunamadı.', true);
@@ -989,7 +1196,7 @@ export default function App() {
       if (files.length === 1 && files[0].name.toLowerCase().endsWith('.zip')) {
         setLoadingMessage(`Yedek inceleniyor: ${files[0].name}`);
         try {
-          const inspected = await inspectBackupFile(files[0], books, (label) => {
+          const inspected = await inspectBackupFile(files[0], visibleBooks, (label) => {
             setLoadingMessage(label);
           });
           if (
@@ -998,7 +1205,7 @@ export default function App() {
             inspected.totalBooks > 0 &&
             inspected.conflictBookCount === 0
           ) {
-            await applyBackupRestoreFromFile(inspected, books, 'skip', (prog) => {
+            await applyBackupRestoreFromFile(inspected, visibleBooks, 'skip', (prog) => {
               setLoadingMessage(prog.label);
             });
             await loadLibrary();
@@ -1031,7 +1238,7 @@ export default function App() {
           try {
             if (ext === 'zip') {
               setLoadingMessage(`Yedek inceleniyor: ${file.name}`);
-              const inspected = await inspectBackupFile(file, books, (label) => {
+              const inspected = await inspectBackupFile(file, visibleBooks, (label) => {
                 setLoadingMessage(label);
               });
               if (
@@ -1040,7 +1247,7 @@ export default function App() {
                 inspected.totalBooks > 0 &&
                 inspected.conflictBookCount === 0
               ) {
-                await applyBackupRestoreFromFile(inspected, books, 'skip', (prog) => {
+                await applyBackupRestoreFromFile(inspected, visibleBooks, 'skip', (prog) => {
                   setLoadingMessage(prog.label);
                 });
                 addedCount++;
@@ -1064,6 +1271,9 @@ export default function App() {
               throw new Error(`Desteklenmeyen dosya biçimi: .${ext}`);
             }
 
+            if (isSecretImport) {
+              parsed.book.isHidden = true;
+            }
             if (autoTranslateOnImport) {
               parsed.book.translationStyle = importTranslationStyle;
               parsed.book.autoDownloadTranslatedEpub = autoDownloadTranslatedEpubOnImport;
@@ -1121,10 +1331,11 @@ export default function App() {
     [
       autoDownloadTranslatedEpubOnImport,
       autoTranslateOnImport,
-      books,
+      clearFilePickerPending,
       importTranslationStyle,
       loadLibrary,
-      showToast
+      showToast,
+      visibleBooks
     ]
   );
 
@@ -1174,7 +1385,8 @@ export default function App() {
           staged,
           autoTranslate: autoTranslateOnImportRef.current,
           translationStyle: importTranslationStyleRef.current,
-          autoDownloadTranslatedEpub: autoDownloadTranslatedEpubOnImportRef.current
+          autoDownloadTranslatedEpub: autoDownloadTranslatedEpubOnImportRef.current,
+          isHidden: secretModeRef.current
         });
       } catch (err) {
         showToast(
@@ -1216,6 +1428,7 @@ export default function App() {
         autoTranslate?: boolean;
         translationStyle?: TranslationStyleId;
         autoDownloadTranslatedEpub?: boolean;
+        isHidden?: boolean;
         onCommitted?: (result: ImportedPackageResult) => void;
       }
     ) => {
@@ -1224,6 +1437,7 @@ export default function App() {
         autoTranslate: options?.autoTranslate,
         translationStyle: options?.translationStyle,
         autoDownloadTranslatedEpub: options?.autoDownloadTranslatedEpub,
+        isHidden: options?.isHidden ?? secretModeRef.current,
         onCommitted: options?.onCommitted
       });
     },
@@ -1245,7 +1459,8 @@ export default function App() {
           targetBookId: decision.targetBookId,
           bookTitle: decision.bookTitle,
           singleChapterTitle: decision.singleChapterTitle,
-          renameExistingBook: decision.renameExistingBook
+          renameExistingBook: decision.renameExistingBook,
+          isHidden: Boolean(stagedImport.isHidden || secretModeRef.current)
         });
 
         await loadLibrary();
@@ -1428,6 +1643,7 @@ export default function App() {
       shelfStatus?: ReadingShelfStatus;
       translationStyle?: TranslationStyleId;
       autoDownloadTranslatedEpub?: boolean;
+      isHidden?: boolean;
     }) => {
       if (!detailBook) return;
       try {
@@ -1633,7 +1849,7 @@ export default function App() {
   const handleCheckAllUpdates = useCallback(async () => {
     if (radarSnapshot.running) return;
     const summary = await runUpdateRadarScan({
-      books,
+      books: visibleBooks,
       onBookUpdated: () => {
         void loadLibrary();
       }
@@ -1651,7 +1867,7 @@ export default function App() {
     } else {
       showToast('Tüm aktif seriler güncel.');
     }
-  }, [books, loadLibrary, radarSnapshot.running, showToast]);
+  }, [loadLibrary, radarSnapshot.running, showToast, visibleBooks]);
 
   const handleDownloadBookUpdates = useCallback(
     async (targetBook: Book) => {
@@ -1950,7 +2166,10 @@ export default function App() {
   }, [editorBook?.id, editorReturnTo, handleOpenReader, loadLibrary]);
 
   // History API Back Navigation layers for top-level tabs, screens, and global modals
-  useBackHistory('tab-scraper', screen === 'library' && mainTab === 'scraper', () => {
+  useBackHistory('secret-vault', secretMode, () => {
+    exitSecretMode();
+  });
+  useBackHistory('tab-scraper', !secretMode && screen === 'library' && mainTab === 'scraper', () => {
     setMainTab('library');
   });
   useBackHistory('screen-detail', screen === 'detail' && Boolean(detailBook), () => {
@@ -1981,11 +2200,23 @@ export default function App() {
 
   return (
     <div className="min-h-dvh w-full max-w-full overflow-x-clip oblivion-backdrop text-[#E2E8F0] cream:text-[#241E1A] transition-colors duration-200">
-      {screen === 'library' && (
+      {screen === 'library' && secretMode && (
+        <SecretVaultLibrary
+          books={hiddenBooks}
+          ttsMiniVisible={effectiveTtsMiniVisible}
+          onBeginFilePicker={beginSecretFilePicker}
+          onImportFiles={(files) => void handleImportFiles(files)}
+          onOpenBookInReader={(id) => void handleOpenReader(id)}
+          onSelectBook={(id) => void handleSelectBook(id)}
+          onDeleteBook={(book) => setDeleteTarget(book)}
+        />
+      )}
+
+      {screen === 'library' && !secretMode && (
         <MainTabPager
           activeTab={mainTab}
           onChangeTab={setMainTab}
-          bottomSpacerHeight={ttsMiniVisible ? 78 : 0}
+          bottomSpacerHeight={effectiveTtsMiniVisible ? 78 : 0}
           disabled={Boolean(
             deleteTarget ||
               statsModalOpen ||
@@ -1995,55 +2226,66 @@ export default function App() {
               updateCheckPrompt ||
               stagedImport ||
               loadingMessage ||
-              ttsPlayerExpanded
+              effectiveTtsPlayerExpanded
           )}
           libraryPanel={
-            <LibraryScreen
-              activeTab={mainTab}
-              onChangeTab={setMainTab}
-              books={books}
-              backgroundJob={backgroundJob}
-              backgroundJobs={backgroundJobs}
-              interruptedJobs={interruptedJobs}
-              translationJob={translationJob}
-              radarSnapshot={radarSnapshot}
-              autoTranslateOnImport={autoTranslateOnImport}
-              onChangeAutoTranslateOnImport={setAutoTranslateOnImport}
-              autoDownloadTranslatedEpubOnImport={autoDownloadTranslatedEpubOnImport}
-              onChangeAutoDownloadTranslatedEpubOnImport={setAutoDownloadTranslatedEpubOnImport}
-              importTranslationStyle={importTranslationStyle}
-              onChangeImportTranslationStyle={setImportTranslationStyle}
-              onCheckAllUpdates={() => void handleCheckAllUpdates()}
-              onDownloadBookUpdates={(book) => void handleDownloadBookUpdates(book)}
-              onOpenBookInReader={(id) => void handleOpenReader(id)}
-              onStopBackgroundDownload={stopBackgroundDownload}
-              onDismissBackgroundJob={dismissBackgroundJobBanner}
-              onStopDownloadJob={stopDownloadJobById}
-              onDismissDownloadJob={dismissBackgroundJobById}
-              onResumeInterruptedJob={handleResumeInterruptedJob}
-              onDismissInterruptedJob={handleDismissInterruptedJob}
-              onShowToast={showToast}
-              onPauseTranslation={pauseBookTranslation}
-              onResumeTranslation={handleResumeTranslation}
-              onDismissTranslation={dismissTranslationBanner}
-              onImportFiles={(files) => void handleImportFiles(files)}
-              onLoadSample={() => void handleLoadSample()}
-              onSelectBook={(id) => void handleSelectBook(id)}
-              onDeleteBook={(book) => setDeleteTarget(book)}
-              onChangeShelfStatus={(id, status) => void handleChangeShelfStatus(id, status)}
-              onOpenStats={() => setStatsModalOpen(true)}
-              onOpenBackup={() => setBackupModalOpen(true)}
-              onOpenSettings={() => setSettingsModalOpen(true)}
-            />
+            <SecretPullReveal
+              enabled={
+                !secretMode &&
+                screen === 'library' &&
+                mainTab === 'library' &&
+                !loadingMessage &&
+                !effectiveTtsPlayerExpanded
+              }
+              onReveal={triggerSecretEntrance}
+            >
+              <LibraryScreen
+                activeTab={mainTab}
+                onChangeTab={setMainTab}
+                books={visibleBooks}
+                backgroundJob={safeBackgroundJob}
+                backgroundJobs={safeBackgroundJobs}
+                interruptedJobs={safeInterruptedJobs}
+                translationJob={safeTranslationJob}
+                radarSnapshot={radarSnapshot}
+                autoTranslateOnImport={autoTranslateOnImport}
+                onChangeAutoTranslateOnImport={setAutoTranslateOnImport}
+                autoDownloadTranslatedEpubOnImport={autoDownloadTranslatedEpubOnImport}
+                onChangeAutoDownloadTranslatedEpubOnImport={setAutoDownloadTranslatedEpubOnImport}
+                importTranslationStyle={importTranslationStyle}
+                onChangeImportTranslationStyle={setImportTranslationStyle}
+                onCheckAllUpdates={() => void handleCheckAllUpdates()}
+                onDownloadBookUpdates={(book) => void handleDownloadBookUpdates(book)}
+                onOpenBookInReader={(id) => void handleOpenReader(id)}
+                onStopBackgroundDownload={stopBackgroundDownload}
+                onDismissBackgroundJob={dismissBackgroundJobBanner}
+                onStopDownloadJob={stopDownloadJobById}
+                onDismissDownloadJob={dismissBackgroundJobById}
+                onResumeInterruptedJob={handleResumeInterruptedJob}
+                onDismissInterruptedJob={handleDismissInterruptedJob}
+                onShowToast={showToast}
+                onPauseTranslation={pauseBookTranslation}
+                onResumeTranslation={handleResumeTranslation}
+                onDismissTranslation={dismissTranslationBanner}
+                onImportFiles={(files) => void handleImportFiles(files)}
+                onLoadSample={() => void handleLoadSample()}
+                onSelectBook={(id) => void handleSelectBook(id)}
+                onDeleteBook={(book) => setDeleteTarget(book)}
+                onChangeShelfStatus={(id, status) => void handleChangeShelfStatus(id, status)}
+                onOpenStats={() => setStatsModalOpen(true)}
+                onOpenBackup={() => setBackupModalOpen(true)}
+                onOpenSettings={() => setSettingsModalOpen(true)}
+              />
+            </SecretPullReveal>
           }
           scraperPanel={
             <WebScraperScreen
               activeTab={mainTab}
               onChangeTab={setMainTab}
-              backgroundJob={backgroundJob}
-              backgroundJobs={backgroundJobs}
-              interruptedJobs={interruptedJobs}
-              translationJob={translationJob}
+              backgroundJob={safeBackgroundJob}
+              backgroundJobs={safeBackgroundJobs}
+              interruptedJobs={safeInterruptedJobs}
+              translationJob={safeTranslationJob}
               onStopBackgroundDownload={stopBackgroundDownload}
               onDismissBackgroundJob={dismissBackgroundJobBanner}
               onStopDownloadJob={stopDownloadJobById}
@@ -2071,11 +2313,11 @@ export default function App() {
         />
       )}
 
-      {screen === 'library' && (
+      {screen === 'library' && !secretMode && (
         <MobileBottomTabBar
           activeTab={mainTab}
           onChangeTab={setMainTab}
-          isDownloading={backgroundJobs.some(
+          isDownloading={safeBackgroundJobs.some(
             (j) => j.status === 'running' || j.status === 'queued'
           )}
         />
@@ -2087,10 +2329,12 @@ export default function App() {
             book={detailBook}
             checkingUpdates={checkingUpdates}
             recapAvailable={recapServerAvailable && recapSettingEnabled}
-            backgroundJob={backgroundJob}
-            backgroundJobs={backgroundJobs}
-            interruptedJobs={interruptedJobs}
-            translationJob={translationJob}
+            backgroundJob={detailBook.isHidden || secretMode ? backgroundJob : safeBackgroundJob}
+            backgroundJobs={detailBook.isHidden || secretMode ? backgroundJobs : safeBackgroundJobs}
+            interruptedJobs={
+              detailBook.isHidden || secretMode ? interruptedJobs : safeInterruptedJobs
+            }
+            translationJob={detailBook.isHidden || secretMode ? translationJob : safeTranslationJob}
             onStopBackgroundDownload={stopBackgroundDownload}
             onDismissBackgroundJob={dismissBackgroundJobBanner}
             onStopDownloadJob={stopDownloadJobById}
@@ -2141,6 +2385,7 @@ export default function App() {
               );
             }}
             onRemoveHighlight={handleRemoveDetailHighlight}
+            onBeginFilePicker={beginSecretFilePicker}
             onShowToast={showToast}
           />
 
@@ -2277,10 +2522,20 @@ export default function App() {
                   }
                   checkingUpdates={checkingUpdates}
                   recapAvailable={recapServerAvailable && recapSettingEnabled}
-                  backgroundJob={backgroundJob}
-                  backgroundJobs={backgroundJobs}
-                  interruptedJobs={interruptedJobs}
-                  translationJob={translationJob}
+                  backgroundJob={
+                    readerData.book.isHidden || secretMode ? backgroundJob : safeBackgroundJob
+                  }
+                  backgroundJobs={
+                    readerData.book.isHidden || secretMode ? backgroundJobs : safeBackgroundJobs
+                  }
+                  interruptedJobs={
+                    readerData.book.isHidden || secretMode
+                      ? interruptedJobs
+                      : safeInterruptedJobs
+                  }
+                  translationJob={
+                    readerData.book.isHidden || secretMode ? translationJob : safeTranslationJob
+                  }
                   onStopBackgroundDownload={stopBackgroundDownload}
                   onDismissBackgroundJob={dismissBackgroundJobBanner}
                   onStopDownloadJob={stopDownloadJobById}
@@ -2370,7 +2625,7 @@ export default function App() {
       <ImportChapterConfirmModal
         open={Boolean(stagedImport)}
         staged={stagedImport?.staged || null}
-        existingBooks={books}
+        existingBooks={secretMode ? hiddenBooks : visibleBooks}
         saving={committingStagedImport}
         onConfirm={(decision) => void handleConfirmStagedImport(decision)}
         onCancel={() => {
@@ -2428,7 +2683,7 @@ export default function App() {
       {/* Reading Statistics & Activity Heatmap Modal */}
       <ReadingStatsModal
         open={statsModalOpen}
-        books={books}
+        books={visibleBooks}
         onClose={() => setStatsModalOpen(false)}
         onShowToast={showToast}
       />
@@ -2436,7 +2691,7 @@ export default function App() {
       {/* Library Backup / Restore Modal */}
       <LibraryBackupModal
         open={backupModalOpen}
-        existingBooks={books}
+        existingBooks={visibleBooks}
         initialInspectedBackup={pendingBackupForModal}
         onClose={() => {
           setBackupModalOpen(false);
@@ -2471,7 +2726,7 @@ export default function App() {
           open={settingsModalOpen}
           fontSize={fontSize}
           recapServerAvailable={recapServerAvailable}
-          translationJob={translationJob}
+          translationJob={safeTranslationJob}
           onResumeTranslation={handleResumeTranslation}
           onOpenBackup={() => setBackupModalOpen(true)}
           onShowToast={showToast}
@@ -2510,6 +2765,7 @@ export default function App() {
 
       <GlobalTtsHost
         screen={screen}
+        secretMode={secretMode}
         readerBarsHidden={readerBarsHidden}
         readerIsOled={readerIsOled}
         appTheme={appTheme}
@@ -2517,6 +2773,14 @@ export default function App() {
         readerChaptersList={readerData?.chaptersList ?? null}
         onOpenReader={handleOpenReader}
         onShowToast={showToast}
+      />
+
+      {/* Secret Shelf Entrance Veil & Hold-to-Exit Watermark */}
+      <SecretEntranceCurtain triggerNonce={secretEntranceNonce} onPeak={enterSecretMode} />
+      <SecretModeWatermark
+        visible={secretMode && screen === 'library'}
+        ttsMiniVisible={effectiveTtsMiniVisible}
+        onExitSecretMode={exitSecretMode}
       />
 
       {/* Offline Mode Indicator */}
@@ -2528,7 +2792,7 @@ export default function App() {
           role="alert"
           aria-live="assertive"
           className={`fixed left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl text-sm font-medium shadow-2xl border backdrop-blur-md max-w-[calc(100vw-32px)] text-center ${
-            ttsMiniVisible
+            effectiveTtsMiniVisible
               ? screen === 'library' || screen === 'detail'
                 ? 'bottom-[calc(140px+var(--safe-bottom))] md:bottom-[calc(92px+var(--safe-bottom))]'
                 : 'bottom-[calc(140px+var(--safe-bottom))]'

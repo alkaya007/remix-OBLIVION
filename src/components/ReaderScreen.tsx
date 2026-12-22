@@ -646,6 +646,7 @@ export function ReaderScreen({
 
   // Passive 30s visual reading duration tracker (TTS listening duration is tracked globally by GlobalTts)
   useEffect(() => {
+    if (book.isHidden) return;
     const TICK_SECONDS = 30;
     const intervalId = window.setInterval(() => {
       const snap = GlobalTts.getSnapshot();
@@ -658,7 +659,7 @@ export function ReaderScreen({
     return () => {
       window.clearInterval(intervalId);
     };
-  }, [book.id]);
+  }, [book.id, book.isHidden]);
 
   const markChapterAsRead = useCallback(
     async (indexToMark: number, isRead = true) => {
@@ -672,7 +673,7 @@ export function ReaderScreen({
         readChaptersRef.current = updated;
         setReadChapters(updated);
         onBookReadChaptersChange(updated);
-        if (isRead) {
+        if (isRead && !book.isHidden) {
           const chMeta = chaptersListRef.current[indexToMark];
           recordChapterRead(book.id, chMeta?.id || indexToMark);
         }
@@ -680,7 +681,7 @@ export function ReaderScreen({
         console.warn('Bölüm okundu durumu kaydedilemedi:', err);
       }
     },
-    [book.id, onBookReadChaptersChange]
+    [book.id, book.isHidden, onBookReadChaptersChange]
   );
 
   const handleMarkPreviousRead = useCallback(
@@ -1996,7 +1997,9 @@ export function ReaderScreen({
       snap.session && snap.session.bookId === book.id && snap.session.status === 'playing'
     );
     const finishedMeta = chaptersListRef.current[currentChapterIndex];
-    recordChapterRead(book.id, finishedMeta?.id || currentChapterIndex);
+    if (!book.isHidden) {
+      recordChapterRead(book.id, finishedMeta?.id || currentChapterIndex);
+    }
     await markChapterAsRead(currentChapterIndex, true);
     FenrirDB.touchBookActivity(book.id);
     void saveCurrentProgress(0, 0, {
@@ -2004,7 +2007,7 @@ export function ReaderScreen({
       chapterTitleOverride: chaptersListRef.current[nextIdx]?.title || `Bölüm ${nextIdx + 1}`
     });
     await loadChapter(nextIdx, 0, 0, keepPlaying, false, true, false);
-  }, [book.id, chaptersList.length, currentChapterIndex, loadChapter, markChapterAsRead, saveCurrentProgress]);
+  }, [book.id, book.isHidden, chaptersList.length, currentChapterIndex, loadChapter, markChapterAsRead, saveCurrentProgress]);
 
   const handlePrevChapter = useCallback(async () => {
     if (currentChapterIndex <= 0) return;

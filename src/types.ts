@@ -67,6 +67,7 @@ export interface Book {
   metadataTranslated?: boolean;
   translationStyle?: TranslationStyleId;
   translationState?: BookTranslationState;
+  isHidden?: boolean;
 }
 
 export interface ChapterMeta {

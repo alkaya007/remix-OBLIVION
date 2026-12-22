@@ -133,6 +133,7 @@ interface BookDetailScreenProps {
   onReaderSlideUpdate?: (state: DetailToReaderSlideState) => void;
   onProgressUpdated?: (progress: ReadingProgressRecord | null) => void;
   onRemoveHighlight: (chapterIndex: number, paragraphIndex: number) => Promise<void>;
+  onBeginFilePicker?: () => void;
   onShowToast?: (message: string, isError?: boolean) => void;
 }
 
@@ -208,6 +209,7 @@ export function BookDetailScreen({
   onReaderSlideUpdate,
   onProgressUpdated,
   onRemoveHighlight,
+  onBeginFilePicker,
   onShowToast
 }: BookDetailScreenProps) {
   const [title, setTitle] = useState(book.title);
@@ -1216,7 +1218,10 @@ export function BookDetailScreen({
               <div className="flex flex-wrap items-center gap-2 pt-0.5">
                 <button
                   type="button"
-                  onClick={() => coverInputRef.current?.click()}
+                  onClick={() => {
+                    if (book.isHidden) onBeginFilePicker?.();
+                    coverInputRef.current?.click();
+                  }}
                   className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#0D0B16]/85 cream:bg-[#FFFFFF] hover:bg-[#1A172B] cream:hover:bg-[#EFE7D9] border border-[#2A2442] cream:border-[#E2D8C8] text-xs font-medium text-[#E2E8F0] cream:text-[#241E1A] inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
                 >
                   <ImagePlus className="w-4 h-4 text-[#A855F7] cream:text-[#7C3AED]" aria-hidden="true" />
@@ -1276,23 +1281,25 @@ export function BookDetailScreen({
               />
             </div>
 
-            <div className="flex flex-col gap-1.5">
-              <label htmlFor="detail-shelf-select" className="text-xs font-semibold text-[#94A3B8] cream:text-[#6B6056]">
-                Kütüphane Raf Durumu
-              </label>
-              <select
-                id="detail-shelf-select"
-                value={shelfStatus}
-                onChange={(e) =>
-                  void onUpdateDetails({ shelfStatus: e.target.value as ReadingShelfStatus })
-                }
-                className="w-full min-h-[42px] bg-[#0D0B16]/85 cream:bg-[#FFFFFF] text-[#E2E8F0] cream:text-[#241E1A] border border-[#2A2442] cream:border-[#E2D8C8] focus:border-[#8B5CF6] rounded-xl px-3.5 py-2 text-sm outline-none transition-colors"
-              >
-                <option value="reading">Okunuyor</option>
-                <option value="awaiting_update">Askıda</option>
-                <option value="completed">Bitti</option>
-              </select>
-            </div>
+            {!book.isHidden && (
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="detail-shelf-select" className="text-xs font-semibold text-[#94A3B8] cream:text-[#6B6056]">
+                  Kütüphane Raf Durumu
+                </label>
+                <select
+                  id="detail-shelf-select"
+                  value={shelfStatus}
+                  onChange={(e) =>
+                    void onUpdateDetails({ shelfStatus: e.target.value as ReadingShelfStatus })
+                  }
+                  className="w-full min-h-[42px] bg-[#0D0B16]/85 cream:bg-[#FFFFFF] text-[#E2E8F0] cream:text-[#241E1A] border border-[#2A2442] cream:border-[#E2D8C8] focus:border-[#8B5CF6] rounded-xl px-3.5 py-2 text-sm outline-none transition-colors"
+                >
+                  <option value="reading">Okunuyor</option>
+                  <option value="awaiting_update">Askıda</option>
+                  <option value="completed">Bitti</option>
+                </select>
+              </div>
+            )}
 
             <div className="flex flex-col gap-1.5">
               <label htmlFor="detail-notes-input" className="text-xs font-semibold text-[#94A3B8] cream:text-[#6B6056]">
@@ -1766,7 +1773,10 @@ export function BookDetailScreen({
               <div className="grid grid-cols-2 gap-2 items-stretch">
                 <button
                   type="button"
-                  onClick={() => appendInputRef.current?.click()}
+                  onClick={() => {
+                    if (book.isHidden) onBeginFilePicker?.();
+                    appendInputRef.current?.click();
+                  }}
                   className="min-h-[48px] min-w-0 px-3 py-2 rounded-xl bg-[#12101E]/85 hover:bg-[#1A172B] border border-[#2A2442] hover:border-[#8B5CF6]/55 cream:bg-[#F3EDE2] cream:hover:bg-[#EBE2D3] cream:border-[#E2D8C8] cream:hover:border-[#7C3AED]/55 neon-green:bg-[#0E1713] neon-green:hover:bg-[#14221C] neon-green:border-[#00E676]/25 neon-green:hover:border-[#00E676]/55 text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#ECFDF5] inline-flex items-center justify-center gap-2 transition-colors"
                 >
                   <FilePlus2

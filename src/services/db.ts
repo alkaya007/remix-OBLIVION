@@ -762,9 +762,13 @@ function normalizeBook(book: Book): Book {
     translationStyle: isValidTranslationStyle(book.translationStyle)
       ? book.translationStyle
       : DEFAULT_TRANSLATION_STYLE,
-    translationState: normalizeTranslationState(book.translationState)
+    translationState: normalizeTranslationState(book.translationState),
+    ...(book.isHidden ? { isHidden: true } : {})
   };
 
+  if (!book.isHidden) {
+    delete normalized.isHidden;
+  }
   delete normalized.coverImage;
   return normalized;
 }
@@ -2690,6 +2694,9 @@ export async function updateBookPartial(
           if (patch.translationState !== undefined) {
             nextBook.translationState = normalizeTranslationState(patch.translationState);
           }
+          if (patch.isHidden !== undefined) {
+            nextBook.isHidden = Boolean(patch.isHidden);
+          }
 
           const storedBook = normalizeBook(nextBook);
           store.put(storedBook);
@@ -4041,39 +4048,48 @@ export async function getStorageOverview(): Promise<StorageOverview> {
     return existing;
   };
 
+  const hiddenBookIds = new Set<string>();
   // Scan the 5 object stores sequentially (one cursor/store active at a time) to keep peak RAM low
   const bookStats = await runWithDbRetry(
     (db) =>
-      new Promise<Map<string, { title: string; metaBytes: number }>>((resolve, reject) => {
-        const local = new Map<string, { title: string; metaBytes: number }>();
-        const tx = db.transaction('books', 'readonly');
-        const req = tx.objectStore('books').openCursor();
-        req.onsuccess = (ev) => {
-          const cursor = (ev.target as IDBRequest<IDBCursorWithValue | null>).result;
-          if (!cursor) return;
-          const b = cursor.value as Book | null | undefined;
-          if (b && typeof b === 'object' && b.id) {
-            let metaBytes = 0;
-            try {
-              metaBytes = getUtf8ByteLength(JSON.stringify(b));
-            } catch {
-              // Ignore non-serializable legacy fields
+      new Promise<Map<string, { title: string; metaBytes: number; isHidden: boolean }>>(
+        (resolve, reject) => {
+          const local = new Map<string, { title: string; metaBytes: number; isHidden: boolean }>();
+          const tx = db.transaction('books', 'readonly');
+          const req = tx.objectStore('books').openCursor();
+          req.onsuccess = (ev) => {
+            const cursor = (ev.target as IDBRequest<IDBCursorWithValue | null>).result;
+            if (!cursor) return;
+            const b = cursor.value as Book | null | undefined;
+            if (b && typeof b === 'object' && b.id) {
+              const isHidden = Boolean(b.isHidden);
+              let metaBytes = 0;
+              try {
+                metaBytes = getUtf8ByteLength(JSON.stringify(b));
+              } catch {
+                // Ignore non-serializable legacy fields
+              }
+              const prev = local.get(b.id);
+              local.set(b.id, {
+                title: b.title || prev?.title || 'Adsız Kitap',
+                metaBytes: (prev?.metaBytes || 0) + metaBytes,
+                isHidden: isHidden || Boolean(prev?.isHidden)
+              });
             }
-            const prev = local.get(b.id);
-            local.set(b.id, {
-              title: b.title || prev?.title || 'Adsız Kitap',
-              metaBytes: (prev?.metaBytes || 0) + metaBytes
-            });
-          }
-          cursor.continue();
-        };
-        req.onerror = () => reject(req.error);
-        tx.oncomplete = () => resolve(local);
-        tx.onerror = () => reject(tx.error);
-        tx.onabort = () => reject(tx.error || new Error('Depolama bilgisi okunamadı.'));
-      })
+            cursor.continue();
+          };
+          req.onerror = () => reject(req.error);
+          tx.oncomplete = () => resolve(local);
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error || new Error('Depolama bilgisi okunamadı.'));
+        }
+      )
   );
   for (const [bookId, info] of bookStats) {
+    if (info.isHidden) {
+      hiddenBookIds.add(bookId);
+      continue;
+    }
     const entry = ensureEntry(bookId);
     entry.title = info.title;
     entry.metaBytes += info.metaBytes;
@@ -4201,6 +4217,7 @@ export async function getStorageOverview(): Promise<StorageOverview> {
   let appCalculatedBytes = 0;
   const perBook: BookStorageBreakdown[] = [];
   for (const entry of bookMap.values()) {
+    if (hiddenBookIds.has(entry.bookId)) continue;
     entry.totalBytes =
       entry.metaBytes + entry.bodyBytes + entry.originalBytes + entry.imageBytes;
     appCalculatedBytes += entry.totalBytes;

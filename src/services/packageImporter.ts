@@ -566,6 +566,7 @@ export async function commitStagedImportToLibrary(params: {
   bookTitle: string;
   singleChapterTitle?: string;
   renameExistingBook?: boolean;
+  isHidden?: boolean;
 }): Promise<CommitStagedImportResult> {
   const { staged, targetBookId, renameExistingBook } = params;
   const cleanBookTitle = params.bookTitle.trim() || staged.bookTitle || 'Web Romanı';
@@ -603,7 +604,8 @@ export async function commitStagedImportToLibrary(params: {
       sourceUrl: staged.sourceUrl,
       lastScrapedChapterUrl:
         sortedForNewBook[sortedForNewBook.length - 1]?.sourceUrl || staged.lastScrapedChapterUrl,
-      termDictionary: []
+      termDictionary: [],
+      ...(params.isHidden ? { isHidden: true } : {})
     };
 
     const savedId = await FenrirDB.saveBook(

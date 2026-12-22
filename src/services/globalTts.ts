@@ -75,6 +75,7 @@ export interface TtsSession {
   status: TtsStatus;
   translationMode?: 'default' | 'instant' | 'forced-original';
   sentencesVersionKey?: string;
+  isHidden?: boolean;
 }
 
 export interface GlobalTtsSnapshot {
@@ -693,7 +694,12 @@ class GlobalTtsController {
   // -------------------------------------------------------------------------
 
   private isActivelyListeningForStats(): boolean {
-    return Boolean(this.session && this.session.status === 'playing' && !this.wakeCheckActive);
+    return Boolean(
+      this.session &&
+        !this.session.isHidden &&
+        this.session.status === 'playing' &&
+        !this.wakeCheckActive
+    );
   }
 
   private flushListeningDuration(options?: {
@@ -702,6 +708,11 @@ class GlobalTtsController {
   }): void {
     const keepTracking = options?.keepTracking ?? false;
     const minSeconds = options?.minSeconds ?? 1;
+
+    if (this.session?.isHidden) {
+      this.lastListeningFlushAt = null;
+      return;
+    }
 
     if (this.lastListeningFlushAt === null) {
       if (keepTracking && this.isActivelyListeningForStats()) {
@@ -1077,7 +1088,7 @@ class GlobalTtsController {
 
   private syncNotification(force = true): void {
     if (!this.notificationApiSupported) return;
-    if (!this.notificationPanelEnabled || !this.session) {
+    if (!this.notificationPanelEnabled || !this.session || this.session.isHidden) {
       void closeNotificationPanel();
       return;
     }
@@ -1111,6 +1122,16 @@ class GlobalTtsController {
   }
 
   private updateMediaSessionMetadata(session: TtsSession): void {
+    if (session.isHidden) {
+      FenrirMediaSession.updateMetadata({
+        title: 'OBLIVION',
+        artist: 'Sesli Okuma',
+        album: '',
+        coverSrc: null,
+        suppressArtwork: true
+      });
+      return;
+    }
     FenrirMediaSession.updateMetadata({
       title: session.chapterTitle || session.bookTitle,
       artist: session.bookTitle,
@@ -1535,7 +1556,8 @@ class GlobalTtsController {
       currentSentenceIndex: startSentenceIdx,
       currentParagraphIndex: startParagraphIdx,
       status: shouldAutoPlay ? FenrirTTS.getStatus() : 'stopped',
-      translationMode: resolvedTranslationMode
+      translationMode: resolvedTranslationMode,
+      isHidden: Boolean(params.book.isHidden)
     };
 
     this.session = nextSession;
@@ -1871,12 +1893,22 @@ class GlobalTtsController {
     this.playerVisible = true;
 
     // Update lock-screen & Bluetooth AVRCP metadata without ever pausing or clearing MediaSession
-    FenrirMediaSession.updateMetadata({
-      title: "Uyku Kontrolü · Devam için İleri'ye bas",
-      artist: activeSession.bookTitle,
-      album: `Sonraki bölüm bekleniyor (${durationSec} sn)`,
-      coverSrc: activeSession.coverSrc
-    });
+    if (activeSession.isHidden) {
+      FenrirMediaSession.updateMetadata({
+        title: 'OBLIVION',
+        artist: 'Sesli Okuma',
+        album: '',
+        coverSrc: null,
+        suppressArtwork: true
+      });
+    } else {
+      FenrirMediaSession.updateMetadata({
+        title: "Uyku Kontrolü · Devam için İleri'ye bas",
+        artist: activeSession.bookTitle,
+        album: `Sonraki bölüm bekleniyor (${durationSec} sn)`,
+        coverSrc: activeSession.coverSrc
+      });
+    }
     FenrirMediaSession.setPlaybackState('playing');
     FenrirMediaSession.updatePositionState({
       duration: durationSec,
@@ -2139,6 +2171,17 @@ class GlobalTtsController {
     }
   }
 
+  stopAndClearHiddenSession(): void {
+    if (!this.session?.isHidden) return;
+    this.stop();
+    this.cancelAutoCacheNext3({ resetStatus: true, silentEmit: true });
+    this.session = null;
+    this.playerVisible = false;
+    this.playerExpanded = false;
+    FenrirMediaSession.setPlaybackState('none');
+    this.emit();
+  }
+
   hideMiniPlayer(): void {
     if (this.session?.status === 'playing' || this.wakeCheckActive) return;
     this.playerVisible = false;
@@ -2351,7 +2394,8 @@ class GlobalTtsController {
       currentSentenceIndex: sentenceIdx,
       currentParagraphIndex: paragraphIdx,
       status: 'stopped',
-      translationMode: params.translationMode ?? 'default'
+      translationMode: params.translationMode ?? 'default',
+      isHidden: Boolean(params.book.isHidden)
     };
     this.updateMediaSessionMetadata(this.session);
     this.scheduleAutoCacheEvaluation();

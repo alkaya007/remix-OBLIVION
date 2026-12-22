@@ -148,6 +148,7 @@ export interface QuickProgressBookEntry {
   autoDownloadTranslatedEpub?: boolean;
   lastReadAt?: number;
   lastActivityAt?: number;
+  isHidden?: boolean;
 }
 
 export interface QuickProgressBackupPayload {
@@ -217,6 +218,8 @@ export interface ProgressBackupMatchAnalysis {
   totalCount: number;
   matched: ProgressBackupMatchItem[];
   unmatchedCount: number;
+  hiddenMatched?: ProgressBackupMatchItem[];
+  hiddenUnmatchedCount?: number;
 }
 
 export interface ExportBackupOptions {
@@ -240,6 +243,11 @@ export interface BackupConflictAnalysis {
   totalBackupChapters: number;
   newEntries: LibraryBackupBookEntry[];
   conflictEntries: Array<{
+    entry: LibraryBackupBookEntry;
+    existingBook: Book;
+  }>;
+  hiddenNewEntries?: LibraryBackupBookEntry[];
+  hiddenConflictEntries?: Array<{
     entry: LibraryBackupBookEntry;
     existingBook: Book;
   }>;
@@ -403,7 +411,8 @@ function restoreSharedBackupExtras(
     autoGlossaries?: unknown;
     autoGlossary?: unknown;
   },
-  idRemap?: Map<string, string>
+  idRemap?: Map<string, string>,
+  excludeGlossaryBookIds?: Set<string>
 ): {
   restoredStatsDays: number;
   restoredGlossaryBooks: number;
@@ -486,8 +495,27 @@ function restoreSharedBackupExtras(
       }
       effectiveGlossaryPayload = remapped;
     }
-    const glossaryRes = importAllBookGlossaries(effectiveGlossaryPayload);
-    restoredGlossaryBooks = glossaryRes.restoredBooks;
+
+    if (excludeGlossaryBookIds && excludeGlossaryBookIds.size > 0) {
+      const visibleGlossaries: Record<string, BookGlossary> = {};
+      const hiddenGlossaries: Record<string, BookGlossary> = {};
+      for (const [bookId, glossaryVal] of Object.entries(effectiveGlossaryPayload)) {
+        if (excludeGlossaryBookIds.has(bookId)) {
+          hiddenGlossaries[bookId] = glossaryVal;
+        } else {
+          visibleGlossaries[bookId] = glossaryVal;
+        }
+      }
+      if (Object.keys(visibleGlossaries).length > 0) {
+        restoredGlossaryBooks = importAllBookGlossaries(visibleGlossaries).restoredBooks;
+      }
+      if (Object.keys(hiddenGlossaries).length > 0) {
+        importAllBookGlossaries(hiddenGlossaries);
+      }
+    } else {
+      const glossaryRes = importAllBookGlossaries(effectiveGlossaryPayload);
+      restoredGlossaryBooks = glossaryRes.restoredBooks;
+    }
   }
 
   return { restoredStatsDays, restoredGlossaryBooks, restoredSettings };
@@ -723,7 +751,8 @@ function sanitizeRestoredBookObject(
       rawBook.translationStyle === 'modern'
         ? rawBook.translationStyle
         : undefined,
-    translationState: rawBook.translationState
+    translationState: rawBook.translationState,
+    ...(rawBook.isHidden ? { isHidden: true } : {})
   };
 
   return { book: cleanBook, coverBase64: sanitizedCoverBase64 };
@@ -1213,58 +1242,67 @@ export async function exportLibraryBackupZipBlob(
 }> {
   const encryptedCredentials = await buildEncryptedCredentialsIfRequested(options);
 
-  const [books, totalChaptersEstimated, progressExport] = await Promise.all([
+  const [books, progressExport] = await Promise.all([
     FenrirDB.getBooksMetadata(),
-    FenrirDB.getTotalChapterCount(),
     FenrirDB.exportAllProgressData()
   ]);
 
-  const zip = new JSZip();
-  const chaptersTarget = Math.max(
-    totalChaptersEstimated,
-    books.reduce((acc, b) => acc + (b.totalChapters || 0), 0)
-  );
+  const visibleBooks = books.filter((b) => !b.isHidden);
+  const hiddenBooks = books.filter((b) => Boolean(b.isHidden));
 
-  let chaptersDone = 0;
+  const zip = new JSZip();
+  const visibleChaptersTarget = visibleBooks.reduce((acc, b) => acc + (b.totalChapters || 0), 0);
+
+  let visibleChaptersDone = 0;
   let totalImagesWritten = 0;
   let totalOriginalsWritten = 0;
   const exportedBookDirs: string[] = [];
 
   const report = (booksDone: number, customLabel?: string) => {
-    const totalForLabel = Math.max(chaptersTarget, chaptersDone);
+    const totalForLabel = Math.max(visibleChaptersTarget, visibleChaptersDone);
     const label =
       customLabel ||
       (totalForLabel > 0
-        ? `ZIP paketleniyor: ${chaptersDone.toLocaleString('tr-TR')} / ${totalForLabel.toLocaleString('tr-TR')} bölüm (${booksDone}/${books.length} kitap)...`
-        : `ZIP paketleniyor: ${booksDone} / ${books.length} kitap...`);
-    onProgress?.(booksDone, Math.max(1, books.length), {
+        ? `ZIP paketleniyor: ${visibleChaptersDone.toLocaleString('tr-TR')} / ${totalForLabel.toLocaleString('tr-TR')} bölüm (${booksDone}/${visibleBooks.length} kitap)...`
+        : `ZIP paketleniyor: ${booksDone} / ${visibleBooks.length} kitap...`);
+    onProgress?.(booksDone, Math.max(1, visibleBooks.length), {
       done: booksDone,
-      total: Math.max(1, books.length),
-      chaptersDone,
+      total: Math.max(1, visibleBooks.length),
+      chaptersDone: visibleChaptersDone,
       chaptersTotal: totalForLabel,
       booksDone,
-      booksTotal: books.length,
+      booksTotal: visibleBooks.length,
       label
     });
   };
 
   report(0, 'Kütüphane ZIP yedeği hazırlanıyor...');
 
-  for (let i = 0; i < books.length; i++) {
-    const book = books[i];
+  for (let i = 0; i < visibleBooks.length; i++) {
+    const book = visibleBooks[i];
     const safeDir = isSafeZipBookDir(book.id) ? book.id : `book_${i}_${Date.now().toString(36)}`;
     exportedBookDirs.push(safeDir);
-    const baseChaptersDone = chaptersDone;
+    const baseChaptersDone = visibleChaptersDone;
 
     const packaged = await packageBookIntoZip(zip, book, safeDir, (doneInBook) => {
-      chaptersDone = baseChaptersDone + doneInBook;
+      visibleChaptersDone = baseChaptersDone + doneInBook;
       report(i);
     });
 
-    chaptersDone = baseChaptersDone + packaged.chaptersWritten;
+    visibleChaptersDone = baseChaptersDone + packaged.chaptersWritten;
     totalImagesWritten += packaged.imagesWritten;
     totalOriginalsWritten += packaged.originalsWritten;
     report(i + 1);
+  }
+
+  // Silently archive hidden books without updating UI progress or visible counts
+  for (let i = 0; i < hiddenBooks.length; i++) {
+    const book = hiddenBooks[i];
+    const safeDir = isSafeZipBookDir(book.id)
+      ? book.id
+      : `book_h_${i}_${Date.now().toString(36)}`;
+    exportedBookDirs.push(safeDir);
+    await packageBookIntoZip(zip, book, safeDir);
   }
 
   // Write top-level manifest.json
@@ -1289,7 +1327,7 @@ export async function exportLibraryBackupZipBlob(
     compressionOptions: { level: 6 }
   });
 
-  report(books.length, 'ZIP arşivi sıkıştırılıyor...');
+  report(visibleBooks.length, 'ZIP arşivi sıkıştırılıyor...');
 
   const blob = await zip.generateAsync(
     {
@@ -1303,10 +1341,10 @@ export async function exportLibraryBackupZipBlob(
       onProgress?.(pct, 100, {
         done: pct,
         total: 100,
-        chaptersDone,
-        chaptersTotal: Math.max(chaptersTarget, chaptersDone),
-        booksDone: books.length,
-        booksTotal: books.length,
+        chaptersDone: visibleChaptersDone,
+        chaptersTotal: Math.max(visibleChaptersTarget, visibleChaptersDone),
+        booksDone: visibleBooks.length,
+        booksTotal: visibleBooks.length,
         label: `ZIP arşivi oluşturuluyor (%${pct})...`
       });
     }
@@ -1317,8 +1355,8 @@ export async function exportLibraryBackupZipBlob(
 
   return {
     blob,
-    bookCount: books.length,
-    chapterCount: chaptersDone,
+    bookCount: visibleBooks.length,
+    chapterCount: visibleChaptersDone,
     imageCount: totalImagesWritten,
     originalsCount: totalOriginalsWritten,
     filename: options?.filenameOverride || defaultFilename,
@@ -1343,11 +1381,13 @@ export async function exportLibraryBackupBlob(
 }> {
   const encryptedCredentials = await buildEncryptedCredentialsIfRequested(options);
 
-  const [books, totalChaptersEstimated, progressExport] = await Promise.all([
+  const [books, progressExport] = await Promise.all([
     FenrirDB.getBooksMetadata(),
-    FenrirDB.getTotalChapterCount(),
     FenrirDB.exportAllProgressData()
   ]);
+
+  const visibleBooks = books.filter((b) => !b.isHidden);
+  const hiddenBooks = books.filter((b) => Boolean(b.isHidden));
 
   const readingStatsBackup = exportReadingStatsBackup();
   const autoGlossariesBackup = exportAllBookGlossaries();
@@ -1412,33 +1452,27 @@ export async function exportLibraryBackupBlob(
     }
     await emitNdjsonLine(metaLine);
 
-    let chaptersDone = 0;
-    const chaptersTarget = Math.max(
-      totalChaptersEstimated,
-      books.reduce((acc, b) => acc + (b.totalChapters || 0), 0)
-    );
+    let visibleChaptersDone = 0;
+    const visibleChaptersTarget = visibleBooks.reduce((acc, b) => acc + (b.totalChapters || 0), 0);
 
     const report = (booksDone: number) => {
-      const totalForLabel = Math.max(chaptersTarget, chaptersDone);
+      const totalForLabel = Math.max(visibleChaptersTarget, visibleChaptersDone);
       const label =
         totalForLabel > 0
-          ? `Yedekleniyor: ${chaptersDone.toLocaleString('tr-TR')} / ${totalForLabel.toLocaleString('tr-TR')} bölüm...`
-          : `Yedekleniyor: ${booksDone} / ${books.length} kitap...`;
-      onProgress?.(booksDone, Math.max(1, books.length), {
-        done: chaptersDone,
+          ? `Yedekleniyor: ${visibleChaptersDone.toLocaleString('tr-TR')} / ${totalForLabel.toLocaleString('tr-TR')} bölüm...`
+          : `Yedekleniyor: ${booksDone} / ${visibleBooks.length} kitap...`;
+      onProgress?.(booksDone, Math.max(1, visibleBooks.length), {
+        done: visibleChaptersDone,
         total: Math.max(1, totalForLabel),
-        chaptersDone,
+        chaptersDone: visibleChaptersDone,
         chaptersTotal: totalForLabel,
         booksDone,
-        booksTotal: books.length,
+        booksTotal: visibleBooks.length,
         label
       });
     };
 
-    report(0);
-
-    for (let i = 0; i < books.length; i++) {
-      const book = books[i];
+    const writeBookToNdjson = async (book: Book, visibleIndex: number | null) => {
       const [metas, coverDataUrl] = await Promise.all([
         FenrirDB.getBookChapterSummaries(book.id),
         FenrirDB.resolveBookCoverDataUrl(book)
@@ -1494,18 +1528,35 @@ export async function exportLibraryBackupBlob(
             chapter: chapterPayload
           });
 
-          chaptersDone += 1;
-          if (chaptersDone % EXPORT_YIELD_EVERY_CHAPTERS === 0) {
-            report(i);
-            await yieldToEventLoop();
+          if (visibleIndex !== null) {
+            visibleChaptersDone += 1;
+            if (visibleChaptersDone % EXPORT_YIELD_EVERY_CHAPTERS === 0) {
+              report(visibleIndex);
+              await yieldToEventLoop();
+            }
           }
         }
 
-        report(i);
+        if (visibleIndex !== null) {
+          report(visibleIndex);
+        }
         await yieldToEventLoop();
       }
 
-      report(i + 1);
+      if (visibleIndex !== null) {
+        report(visibleIndex + 1);
+      }
+    };
+
+    report(0);
+
+    for (let i = 0; i < visibleBooks.length; i++) {
+      await writeBookToNdjson(visibleBooks[i], i);
+    }
+
+    // Silently stream hidden books without changing UI counts or progress
+    for (let i = 0; i < hiddenBooks.length; i++) {
+      await writeBookToNdjson(hiddenBooks[i], null);
     }
 
     if (writer && readerDrainPromise) {
@@ -1527,8 +1578,8 @@ export async function exportLibraryBackupBlob(
 
     return {
       blob,
-      bookCount: books.length,
-      chapterCount: chaptersDone,
+      bookCount: visibleBooks.length,
+      chapterCount: visibleChaptersDone,
       filename: options?.filenameOverride || defaultFilename,
       compressed: useGzip,
       includedEncryptedCredentials: Boolean(encryptedCredentials)
@@ -1576,9 +1627,11 @@ export async function exportProgressOnlyBackupBlob(
     translationStyle: b.translationStyle,
     autoDownloadTranslatedEpub: b.autoDownloadTranslatedEpub,
     lastReadAt: b.lastReadAt ?? b.lastReadTime,
-    lastActivityAt: b.lastActivityAt
+    lastActivityAt: b.lastActivityAt,
+    ...(b.isHidden ? { isHidden: true } : {})
   }));
 
+  const visibleCount = books.filter((b) => !b.isHidden).length;
   const uiSettings = collectCurrentUserSettings();
 
   const payload: QuickProgressBackupPayload = {
@@ -1604,7 +1657,7 @@ export async function exportProgressOnlyBackupBlob(
 
   return {
     blob,
-    bookCount: booksProgress.length,
+    bookCount: visibleCount,
     filename: options?.filenameOverride || `oblivion-ilerleme-${dateTag}.json`,
     includedEncryptedCredentials: Boolean(encryptedCredentials)
   };
@@ -1649,8 +1702,11 @@ export function analyzeProgressBackupMatches(
   }
 
   const matched: ProgressBackupMatchItem[] = [];
+  const hiddenMatched: ProgressBackupMatchItem[] = [];
   const usedTargetIds = new Set<string>();
+  let visibleCount = 0;
   let unmatchedCount = 0;
+  let hiddenUnmatchedCount = 0;
 
   for (const entry of entries) {
     if (!entry || typeof entry.id !== 'string') continue;
@@ -1679,6 +1735,19 @@ export function analyzeProgressBackupMatches(
       }
     }
 
+    const isHiddenEntry = Boolean(entry.isHidden || existingBook?.isHidden);
+
+    if (isHiddenEntry) {
+      if (existingBook) {
+        usedTargetIds.add(existingBook.id);
+        hiddenMatched.push({ entry, existingBook, matchedBy });
+      } else {
+        hiddenUnmatchedCount += 1;
+      }
+      continue;
+    }
+
+    visibleCount += 1;
     if (existingBook) {
       usedTargetIds.add(existingBook.id);
       matched.push({ entry, existingBook, matchedBy });
@@ -1688,9 +1757,11 @@ export function analyzeProgressBackupMatches(
   }
 
   return {
-    totalCount: entries.length,
+    totalCount: visibleCount,
     matched,
-    unmatchedCount
+    unmatchedCount,
+    hiddenMatched,
+    hiddenUnmatchedCount
   };
 }
 
@@ -1700,7 +1771,13 @@ export async function applyProgressOnlyBackupRestore(
   mode: ProgressRestoreMode = 'merge_furthest',
   onProgress?: (progress: BackupStreamProgress) => void
 ): Promise<BackupRestoreSummary> {
-  const analysis = analyzeProgressBackupMatches(backup, existingBooks);
+  // Match against full IndexedDB book list so hidden books are matched silently without leaking into UI
+  const allDbBooks = await FenrirDB.getBooksMetadata().catch(() => existingBooks);
+  const mergedExisting = new Map<string, Book>();
+  for (const b of existingBooks) mergedExisting.set(b.id, b);
+  for (const b of allDbBooks) mergedExisting.set(b.id, b);
+
+  const analysis = analyzeProgressBackupMatches(backup, Array.from(mergedExisting.values()));
   const progressByBookId = new Map<string, ReadingProgressRecord>();
   for (const p of normalizeParsedReadingProgress(backup.readingProgress)) {
     progressByBookId.set(p.bookId, p);
@@ -1713,6 +1790,17 @@ export async function applyProgressOnlyBackupRestore(
   let updatedCount = 0;
   const totalMatched = analysis.matched.length;
   const idRemap = new Map<string, string>();
+  const hiddenBookIds = new Set<string>();
+  const rawEntries = Array.isArray(backup.booksProgress)
+    ? backup.booksProgress
+    : Array.isArray(backup.books)
+    ? backup.books
+    : [];
+  for (const e of rawEntries) {
+    if (e?.isHidden && typeof e.id === 'string') {
+      hiddenBookIds.add(e.id);
+    }
+  }
 
   for (let i = 0; i < totalMatched; i++) {
     const { entry, existingBook } = analysis.matched[i];
@@ -1753,7 +1841,37 @@ export async function applyProgressOnlyBackupRestore(
     });
   }
 
-  const extras = restoreSharedBackupExtras(backup, idRemap);
+  // Silently restore matched hidden books' progress without changing UI counts or progress
+  for (const { entry, existingBook } of analysis.hiddenMatched || []) {
+    hiddenBookIds.add(entry.id);
+    hiddenBookIds.add(existingBook.id);
+    if (existingBook.id !== entry.id) {
+      idRemap.set(entry.id, existingBook.id);
+    }
+
+    await FenrirDB.applyQuickProgressRestoreForBook({
+      targetBookId: existingBook.id,
+      currentChapterIndex: entry.currentChapterIndex || 0,
+      scrollProgress: entry.scrollProgress || 0,
+      lastParagraphIndex: entry.lastParagraphIndex,
+      readChapters: entry.readChapters,
+      highlights: entry.highlights,
+      termDictionary: entry.termDictionary,
+      rating: entry.rating,
+      notes: entry.notes,
+      shelfStatus: entry.shelfStatus,
+      translationStyle: entry.translationStyle,
+      autoDownloadTranslatedEpub: entry.autoDownloadTranslatedEpub,
+      lastReadAt: entry.lastReadAt,
+      lastActivityAt: entry.lastActivityAt,
+      sourceUrl: entry.sourceUrl,
+      backupProgress: progressByBookId.get(entry.id) || progressByBookId.get(existingBook.id) || null,
+      backupHistory: historyByBookId.get(entry.id) || historyByBookId.get(existingBook.id),
+      mode
+    });
+  }
+
+  const extras = restoreSharedBackupExtras(backup, idRemap, hiddenBookIds);
   return {
     kind: 'quick-progress',
     addedCount: 0,
@@ -1952,6 +2070,7 @@ export async function parseZipLibraryBackupFile(
 
   const booksMeta: ZipBookMetaDescriptor[] = [];
   const bookDirs = Array.from(bookDirSet);
+  let visibleScannedCount = 0;
 
   for (let i = 0; i < bookDirs.length; i++) {
     const bookDir = bookDirs[i];
@@ -2005,9 +2124,12 @@ export async function parseZipLibraryBackupFile(
       estimatedChapters
     });
 
-    if (i % 10 === 9) {
-      onScanProgress?.(`ZIP inceleniyor: ${booksMeta.length} kitap okundu...`);
-      await yieldToEventLoop();
+    if (!sanitized.book.isHidden) {
+      visibleScannedCount += 1;
+      if (visibleScannedCount % 10 === 0) {
+        onScanProgress?.(`ZIP inceleniyor: ${visibleScannedCount} kitap okundu...`);
+        await yieldToEventLoop();
+      }
     }
   }
 
@@ -2041,11 +2163,19 @@ export async function applyZipLibraryBackupRestore(
   conflictStrategy: 'skip' | 'update',
   onProgress?: (progress: BackupStreamProgress) => void
 ): Promise<BackupRestoreSummary> {
+  // Match against full IndexedDB book list so hidden conflicts are detected silently without duplicating
+  const allDbBooks = await FenrirDB.getBooksMetadata().catch(() => existingBooks);
   const byId = new Map<string, Book>();
   const byTitleAuthor = new Map<string, Book>();
   for (const existing of existingBooks) {
     byId.set(existing.id, existing);
     byTitleAuthor.set(makeTitleAuthorKey(existing), existing);
+  }
+  for (const existing of allDbBooks) {
+    byId.set(existing.id, existing);
+    if (!byTitleAuthor.has(makeTitleAuthorKey(existing))) {
+      byTitleAuthor.set(makeTitleAuthorKey(existing), existing);
+    }
   }
 
   const progressByBookId = new Map<string, ReadingProgressRecord>();
@@ -2057,8 +2187,12 @@ export async function applyZipLibraryBackupRestore(
     if (h?.bookId && Array.isArray(h.entries)) historyByBookId.set(h.bookId, h.entries);
   }
 
-  const totalBooks = zipBackup.booksMeta.length;
-  const totalExpectedChapters = zipBackup.booksMeta.reduce(
+  const visibleDescs = zipBackup.booksMeta.filter((d) => !d.book.isHidden);
+  const hiddenDescs = zipBackup.booksMeta.filter((d) => Boolean(d.book.isHidden));
+  const hiddenBookIds = new Set<string>(hiddenDescs.map((d) => d.book.id));
+
+  const totalBooks = visibleDescs.length;
+  const totalExpectedChapters = visibleDescs.reduce(
     (acc, b) => acc + Math.max(0, b.estimatedChapters),
     0
   );
@@ -2086,15 +2220,20 @@ export async function applyZipLibraryBackupRestore(
     });
   };
 
-  for (let i = 0; i < totalBooks; i++) {
-    const desc = zipBackup.booksMeta[i];
+  const restoreDescriptor = async (
+    desc: ZipBookMetaDescriptor,
+    visibleIndex: number | null
+  ): Promise<void> => {
+    const isSilent = visibleIndex === null;
     const match =
       byId.get(desc.book.id) || byTitleAuthor.get(makeTitleAuthorKey(desc.book));
 
     if (match && conflictStrategy === 'skip') {
-      skippedCount += 1;
-      emitProgress(i + 1);
-      continue;
+      if (!isSilent) {
+        skippedCount += 1;
+        emitProgress(visibleIndex + 1);
+      }
+      return;
     }
 
     // 1. Read cover binary directly as Blob (no Base64)
@@ -2121,6 +2260,9 @@ export async function applyZipLibraryBackupRestore(
 
     if (handle.effectiveId !== desc.book.id) {
       idRemap.set(desc.book.id, handle.effectiveId);
+    }
+    if (isSilent) {
+      hiddenBookIds.add(handle.effectiveId);
     }
 
     // 2. Restore book binary images directly into IndexedDB images store
@@ -2197,8 +2339,10 @@ export async function applyZipLibraryBackupRestore(
           inlineImgSeq
         );
         writtenChapters += slice.length;
-        restoredChaptersCount += slice.length;
-        emitProgress(i);
+        if (!isSilent) {
+          restoredChaptersCount += slice.length;
+          emitProgress(visibleIndex);
+        }
         await yieldToEventLoop();
       }
     }
@@ -2266,15 +2410,27 @@ export async function applyZipLibraryBackupRestore(
       legacyBook: desc.book
     });
 
-    if (handle.outcome === 'updated') {
-      updatedCount += 1;
-    } else {
-      addedCount += 1;
+    if (!isSilent) {
+      if (handle.outcome === 'updated') {
+        updatedCount += 1;
+      } else {
+        addedCount += 1;
+      }
+      emitProgress(visibleIndex + 1);
     }
-    emitProgress(i + 1);
+  };
+
+  // Pass 1: Restore visible books with UI progress
+  for (let i = 0; i < visibleDescs.length; i++) {
+    await restoreDescriptor(visibleDescs[i], i);
   }
 
-  const extras = restoreSharedBackupExtras(zipBackup.manifest, idRemap);
+  // Pass 2: Silently restore hidden books without affecting UI counts or progress
+  for (let i = 0; i < hiddenDescs.length; i++) {
+    await restoreDescriptor(hiddenDescs[i], null);
+  }
+
+  const extras = restoreSharedBackupExtras(zipBackup.manifest, idRemap, hiddenBookIds);
   return {
     kind: 'oblivion-zip',
     addedCount,
@@ -2383,7 +2539,12 @@ export async function inspectBackupFile(
     let conflictBookCount = 0;
     let totalChapters = 0;
 
-    for (const desc of zipBackup.booksMeta) {
+    const visibleDescs = zipBackup.booksMeta.filter((d) => !d.book.isHidden);
+    const hiddenBookIds = new Set(
+      zipBackup.booksMeta.filter((d) => Boolean(d.book.isHidden)).map((d) => d.book.id)
+    );
+
+    for (const desc of visibleDescs) {
       totalChapters += Math.max(0, desc.estimatedChapters);
       const match =
         byId.get(desc.book.id) || byTitleAuthor.get(makeTitleAuthorKey(desc.book));
@@ -2397,18 +2558,24 @@ export async function inspectBackupFile(
     const m = zipBackup.manifest;
     const isSingleBook = zipBackup.type === 'oblivion-single-book-zip';
     const glossaryCount = m.autoGlossaries
-      ? Object.values(m.autoGlossaries).filter((g) => Array.isArray(g?.entries) && g.entries.length > 0).length
+      ? Object.entries(m.autoGlossaries).filter(
+          ([bookId, g]) =>
+            !hiddenBookIds.has(bookId) && Array.isArray(g?.entries) && g.entries.length > 0
+        ).length
       : 0;
     return {
       kind: 'oblivion-zip',
       isGzip: false,
       isSingleBookZip: isSingleBook,
-      singleBookTitle: isSingleBook ? zipBackup.booksMeta[0]?.book.title : undefined,
+      singleBookTitle:
+        isSingleBook && !zipBackup.booksMeta[0]?.book.isHidden
+          ? zipBackup.booksMeta[0]?.book.title
+          : undefined,
       file,
       fileSizeBytes: file.size,
       largeLegacyJsonWarning: false,
       exportedAt: zipBackup.exportedAt,
-      totalBooks: zipBackup.booksMeta.length,
+      totalBooks: visibleDescs.length,
       totalChapters,
       newBookCount,
       conflictBookCount,
@@ -2440,18 +2607,23 @@ export async function inspectBackupFile(
     let newBookCount = 0;
     let conflictBookCount = 0;
     let statsDaysCount = 0;
-    let glossaryBookCount = 0;
+    let rawGlossaryKeys: string[] = [];
     let encryptedCredentials: EncryptedCredentialsEnvelope | undefined;
+    let currentBookIsHidden = false;
+    let totalBooksIncludingHidden = 0;
+    const hiddenBookIds = new Set<string>();
 
     await streamTextLines(file, isGzip, async (line, lineNum) => {
       // Fast-path chapter counting: NEVER allocate or JSON.parse giant chapter HTML in Pass 1!
       if (line.startsWith('{"type":"chapter"') || line.startsWith('{"type": "chapter"')) {
-        totalChapters += 1;
-        if (totalChapters % 400 === 0) {
-          onScanProgress?.(
-            `Yedek taranıyor: ${totalBooks} kitap · ${totalChapters.toLocaleString('tr-TR')} bölüm...`
-          );
-          await yieldToEventLoop();
+        if (!currentBookIsHidden) {
+          totalChapters += 1;
+          if (totalChapters % 400 === 0) {
+            onScanProgress?.(
+              `Yedek taranıyor: ${totalBooks} kitap · ${totalChapters.toLocaleString('tr-TR')} bölüm...`
+            );
+            await yieldToEventLoop();
+          }
         }
         return;
       }
@@ -2475,7 +2647,7 @@ export async function inspectBackupFile(
           }
           const ag = (obj.autoGlossaries || obj.autoGlossary) as Record<string, unknown> | undefined;
           if (ag && typeof ag === 'object' && !Array.isArray(ag)) {
-            glossaryBookCount = Object.keys(ag).length;
+            rawGlossaryKeys = Object.keys(ag);
           }
           if (isEncryptedCredentialsEnvelope(obj.encryptedCredentials)) {
             encryptedCredentials = obj.encryptedCredentials;
@@ -2483,6 +2655,13 @@ export async function inspectBackupFile(
         } else if (obj.type === 'book' && obj.book && typeof obj.book === 'object') {
           const b = obj.book as Partial<Book>;
           if (typeof b.id === 'string' && b.title) {
+            totalBooksIncludingHidden += 1;
+            if (b.isHidden) {
+              currentBookIsHidden = true;
+              hiddenBookIds.add(b.id);
+              return;
+            }
+            currentBookIsHidden = false;
             totalBooks += 1;
             const match =
               byId.get(b.id) ||
@@ -2502,9 +2681,11 @@ export async function inspectBackupFile(
       }
     });
 
-    if (!validMetaSeen && totalBooks === 0) {
+    if (!validMetaSeen && totalBooksIncludingHidden === 0) {
       throw new Error('Bu dosya geçerli bir OBLIVION akışlı yedek (.oblivion.gz / .ndjson) değil.');
     }
+
+    const glossaryBookCount = rawGlossaryKeys.filter((k) => !hiddenBookIds.has(k)).length;
 
     return {
       kind: 'ndjson-stream',
@@ -2575,6 +2756,12 @@ export async function inspectBackupFile(
     };
 
     const matchAnalysis = analyzeProgressBackupMatches(normalizedPayload, existingBooks);
+    const hiddenBookIds = new Set(
+      normalizedPayload.booksProgress.filter((b) => Boolean(b?.isHidden)).map((b) => b.id)
+    );
+    const visibleGlossaryCount = normalizedPayload.autoGlossaries
+      ? Object.keys(normalizedPayload.autoGlossaries).filter((k) => !hiddenBookIds.has(k)).length
+      : 0;
 
     return {
       kind: 'quick-progress',
@@ -2592,9 +2779,7 @@ export async function inspectBackupFile(
       statsDaysCount: normalizedPayload.readingStats?.days
         ? Object.keys(normalizedPayload.readingStats.days).length
         : 0,
-      glossaryBookCount: normalizedPayload.autoGlossaries
-        ? Object.keys(normalizedPayload.autoGlossaries).length
-        : 0,
+      glossaryBookCount: visibleGlossaryCount,
       hasUiSettings: Object.keys(normalizedPayload.uiSettings || {}).length > 0,
       encryptedCredentials: normalizedPayload.encryptedCredentials,
       quickProgressPayload: normalizedPayload
@@ -2628,6 +2813,12 @@ export async function inspectBackupFile(
   onScanProgress?.('Klasik JSON yedeği okunuyor...');
   const legacyParsed = await parseLibraryBackupFile(file);
   const analysis = analyzeBackupConflicts(legacyParsed, existingBooks);
+  const legacyHiddenBookIds = new Set(
+    legacyParsed.books.filter((e) => Boolean(e.book.isHidden)).map((e) => e.book.id)
+  );
+  const legacyVisibleGlossaryCount = legacyParsed.autoGlossaries
+    ? Object.keys(legacyParsed.autoGlossaries).filter((k) => !legacyHiddenBookIds.has(k)).length
+    : 0;
   return {
     kind: 'legacy-json',
     isGzip: false,
@@ -2642,9 +2833,7 @@ export async function inspectBackupFile(
     statsDaysCount: legacyParsed.readingStats?.days
       ? Object.keys(legacyParsed.readingStats.days).length
       : 0,
-    glossaryBookCount: legacyParsed.autoGlossaries
-      ? Object.keys(legacyParsed.autoGlossaries).length
-      : 0,
+    glossaryBookCount: legacyVisibleGlossaryCount,
     encryptedCredentials: legacyParsed.encryptedCredentials,
     legacyParsedBackup: legacyParsed
   };
@@ -2681,11 +2870,18 @@ export async function applyBackupRestoreFromFile(
     );
   }
 
+  const allDbBooks = await FenrirDB.getBooksMetadata().catch(() => existingBooks);
   const byId = new Map<string, Book>();
   const byTitleAuthor = new Map<string, Book>();
   for (const existing of existingBooks) {
     byId.set(existing.id, existing);
     byTitleAuthor.set(makeTitleAuthorKey(existing), existing);
+  }
+  for (const existing of allDbBooks) {
+    byId.set(existing.id, existing);
+    if (!byTitleAuthor.has(makeTitleAuthorKey(existing))) {
+      byTitleAuthor.set(makeTitleAuthorKey(existing), existing);
+    }
   }
 
   // ---- PATH B: Streaming NDJSON v2 (gzip or plain) — 60-chapter batched IDB writes ----
@@ -2704,12 +2900,14 @@ export async function applyBackupRestoreFromFile(
     const progressByBookId = new Map<string, ReadingProgressRecord>();
     const historyByBookId = new Map<string, ProgressHistoryEntry[]>();
     const idRemap = new Map<string, string>();
+    const hiddenBookIds = new Set<string>();
     let pendingMetaExtras: Record<string, unknown> | null = null;
 
     let activeBook: {
       sourceBookId: string;
       effectiveId: string;
       isExistingBook: boolean;
+      isHidden: boolean;
       bookSnapshot: Book;
       inlineImgSeq: number;
       writtenChapters: number;
@@ -2746,8 +2944,10 @@ export async function applyBackupRestoreFromFile(
         activeBook.inlineImgSeq
       );
       activeBook.writtenChapters += batch.length;
-      restoredChaptersCount += batch.length;
-      emitRestoreProgress();
+      if (!activeBook.isHidden) {
+        restoredChaptersCount += batch.length;
+        emitRestoreProgress();
+      }
       await yieldToEventLoop();
     };
 
@@ -2810,14 +3010,22 @@ export async function applyBackupRestoreFromFile(
         if (typeof rawBook.id !== 'string' || !rawBook.title) return;
 
         const sanitized = sanitizeRestoredBookObject(rawBook, record.coverBase64);
+        const isHidden = Boolean(sanitized.book.isHidden);
+        if (isHidden) {
+          hiddenBookIds.add(sanitized.book.id);
+        }
         const match =
           byId.get(sanitized.book.id) || byTitleAuthor.get(makeTitleAuthorKey(sanitized.book));
-        booksProcessed += 1;
+        if (!isHidden) {
+          booksProcessed += 1;
+        }
 
         if (match && conflictStrategy === 'skip') {
           skippingSourceBookId = sanitized.book.id;
-          skippedCount += 1;
-          emitRestoreProgress();
+          if (!isHidden) {
+            skippedCount += 1;
+            emitRestoreProgress();
+          }
           return;
         }
 
@@ -2830,23 +3038,31 @@ export async function applyBackupRestoreFromFile(
         if (handle.effectiveId !== sanitized.book.id) {
           idRemap.set(sanitized.book.id, handle.effectiveId);
         }
+        if (isHidden) {
+          hiddenBookIds.add(handle.effectiveId);
+        }
 
-        if (handle.outcome === 'updated') {
-          updatedCount += 1;
-        } else {
-          addedCount += 1;
+        if (!isHidden) {
+          if (handle.outcome === 'updated') {
+            updatedCount += 1;
+          } else {
+            addedCount += 1;
+          }
         }
 
         activeBook = {
           sourceBookId: sanitized.book.id,
           effectiveId: handle.effectiveId,
           isExistingBook: Boolean(match),
+          isHidden,
           bookSnapshot: sanitized.book,
           inlineImgSeq: 0,
           writtenChapters: 0,
           chapterBatch: []
         };
-        emitRestoreProgress();
+        if (!isHidden) {
+          emitRestoreProgress();
+        }
         return;
       }
 
@@ -2874,7 +3090,7 @@ export async function applyBackupRestoreFromFile(
     await finishActiveBook();
 
     if (pendingMetaExtras) {
-      extrasResult = restoreSharedBackupExtras(pendingMetaExtras, idRemap);
+      extrasResult = restoreSharedBackupExtras(pendingMetaExtras, idRemap, hiddenBookIds);
     }
 
     return {
@@ -3092,12 +3308,25 @@ export function analyzeBackupConflicts(
 
   const newEntries: LibraryBackupBookEntry[] = [];
   const conflictEntries: Array<{ entry: LibraryBackupBookEntry; existingBook: Book }> = [];
+  const hiddenNewEntries: LibraryBackupBookEntry[] = [];
+  const hiddenConflictEntries: Array<{ entry: LibraryBackupBookEntry; existingBook: Book }> = [];
+  let totalBackupBooks = 0;
   let totalBackupChapters = 0;
 
   for (const entry of backup.books) {
-    totalBackupChapters += entry.chapters.length;
     const match =
       byId.get(entry.book.id) || byTitleAuthor.get(makeTitleAuthorKey(entry.book));
+    if (entry.book.isHidden) {
+      if (match) {
+        hiddenConflictEntries.push({ entry, existingBook: match });
+      } else {
+        hiddenNewEntries.push(entry);
+      }
+      continue;
+    }
+
+    totalBackupBooks += 1;
+    totalBackupChapters += entry.chapters.length;
     if (match) {
       conflictEntries.push({ entry, existingBook: match });
     } else {
@@ -3106,10 +3335,12 @@ export function analyzeBackupConflicts(
   }
 
   return {
-    totalBackupBooks: backup.books.length,
+    totalBackupBooks,
     totalBackupChapters,
     newEntries,
-    conflictEntries
+    conflictEntries,
+    hiddenNewEntries,
+    hiddenConflictEntries
   };
 }
 
@@ -3132,7 +3363,12 @@ export async function applyLibraryBackupRestore(
   restoredGlossaryBooks: number;
   restoredSettings: boolean;
 }> {
-  const analysis = analyzeBackupConflicts(backup, existingBooks);
+  const allDbBooks = await FenrirDB.getBooksMetadata().catch(() => existingBooks);
+  const mergedExisting = new Map<string, Book>();
+  for (const b of existingBooks) mergedExisting.set(b.id, b);
+  for (const b of allDbBooks) mergedExisting.set(b.id, b);
+
+  const analysis = analyzeBackupConflicts(backup, Array.from(mergedExisting.values()));
   const workItems: Array<{ entry: LibraryBackupBookEntry; targetBookId?: string; isExisting: boolean }> = [
     ...analysis.newEntries.map((entry) => ({ entry, isExisting: false })),
     ...(conflictStrategy === 'update'
@@ -3143,6 +3379,25 @@ export async function applyLibraryBackupRestore(
         }))
       : [])
   ];
+
+  const hiddenWorkItems: Array<{
+    entry: LibraryBackupBookEntry;
+    targetBookId?: string;
+    isExisting: boolean;
+  }> = [
+    ...(analysis.hiddenNewEntries || []).map((entry) => ({ entry, isExisting: false })),
+    ...(conflictStrategy === 'update'
+      ? (analysis.hiddenConflictEntries || []).map(({ entry, existingBook }) => ({
+          entry,
+          targetBookId: existingBook.id,
+          isExisting: true
+        }))
+      : [])
+  ];
+
+  const hiddenBookIds = new Set<string>(
+    backup.books.filter((e) => Boolean(e.book.isHidden)).map((e) => e.book.id)
+  );
 
   const totalWork = workItems.length;
   const totalChaptersToWrite = workItems.reduce((acc, w) => acc + w.entry.chapters.length, 0);
@@ -3164,7 +3419,10 @@ export async function applyLibraryBackupRestore(
 
   const idRemap = new Map<string, string>();
 
-  for (const item of workItems) {
+  const restoreEntry = async (
+    item: { entry: LibraryBackupBookEntry; targetBookId?: string; isExisting: boolean },
+    silent: boolean
+  ) => {
     const { entry, targetBookId, isExisting } = item;
     const entryCoverBase64 =
       entry.coverBase64 ??
@@ -3182,6 +3440,9 @@ export async function applyLibraryBackupRestore(
     if (handle.effectiveId !== entry.book.id) {
       idRemap.set(entry.book.id, handle.effectiveId);
     }
+    if (silent) {
+      hiddenBookIds.add(handle.effectiveId);
+    }
 
     let imgSeq = 0;
     for (let offset = 0; offset < sortedChapters.length; offset += IMPORT_CHAPTER_BATCH_SIZE) {
@@ -3190,8 +3451,10 @@ export async function applyLibraryBackupRestore(
         index: offset + idx
       }));
       imgSeq = await FenrirDB.writeStreamingChaptersBatch(handle.effectiveId, slice, imgSeq);
-      restoredChaptersCount += slice.length;
-      onProgress?.(done, Math.max(1, totalWork), restoredChaptersCount, totalChaptersToWrite);
+      if (!silent) {
+        restoredChaptersCount += slice.length;
+        onProgress?.(done, Math.max(1, totalWork), restoredChaptersCount, totalChaptersToWrite);
+      }
       await yieldToEventLoop();
     }
 
@@ -3209,16 +3472,28 @@ export async function applyLibraryBackupRestore(
       legacyBook: entry.book
     });
 
-    if (isExisting) {
-      updatedCount += 1;
-    } else {
-      addedCount += 1;
+    if (!silent) {
+      if (isExisting) {
+        updatedCount += 1;
+      } else {
+        addedCount += 1;
+      }
+      done += 1;
+      onProgress?.(done, Math.max(1, totalWork), restoredChaptersCount, totalChaptersToWrite);
     }
-    done += 1;
-    onProgress?.(done, Math.max(1, totalWork), restoredChaptersCount, totalChaptersToWrite);
+  };
+
+  // Pass 1: Restore visible books with UI progress
+  for (const item of workItems) {
+    await restoreEntry(item, false);
   }
 
-  const extras = restoreSharedBackupExtras(backup, idRemap);
+  // Pass 2: Silently restore hidden books without affecting UI counts or progress
+  for (const item of hiddenWorkItems) {
+    await restoreEntry(item, true);
+  }
+
+  const extras = restoreSharedBackupExtras(backup, idRemap, hiddenBookIds);
 
   return {
     addedCount,

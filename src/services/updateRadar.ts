@@ -218,9 +218,10 @@ export async function runUpdateRadarScan(options?: {
 
   const allBooks = options?.books ?? (await FenrirDB.getAllBooks());
 
-  // Focus on books with sourceUrl in "Okunuyor" or "Güncel Bekliyor" shelves
+  // Focus on visible (non-hidden) books with sourceUrl in "Okunuyor" or "Güncel Bekliyor" shelves
   const eligible = allBooks
     .filter((b) => {
+      if (b.isHidden) return false;
       if (!b.sourceUrl || !b.sourceUrl.trim()) return false;
       const shelf = b.shelfStatus || 'reading';
       return shelf === 'reading' || shelf === 'awaiting_update';

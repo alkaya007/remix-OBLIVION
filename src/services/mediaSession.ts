@@ -3,6 +3,7 @@ export interface MediaSessionMetadataInput {
   artist: string;
   album?: string;
   coverSrc?: string | null;
+  suppressArtwork?: boolean;
 }
 
 export interface MediaSessionPositionInput {
@@ -346,41 +347,50 @@ class MediaSessionManager {
 
     const normTitle = meta.title || 'OBLIVION';
     const normArtist = meta.artist || 'Sesli Okuma';
-    const normAlbum = meta.album || 'OBLIVION';
-    const normCover = meta.coverSrc || '';
-    const signature = JSON.stringify([normTitle, normArtist, normAlbum, normCover]);
+    const normAlbum = meta.suppressArtwork ? (meta.album ?? '') : meta.album || 'OBLIVION';
+    const normCover = meta.suppressArtwork ? '' : meta.coverSrc || '';
+    const signature = JSON.stringify([
+      normTitle,
+      normArtist,
+      normAlbum,
+      normCover,
+      Boolean(meta.suppressArtwork)
+    ]);
 
     if (this.lastAppliedMetadataSignature === signature && navigator.mediaSession.metadata !== null) {
       return;
     }
 
-    const icon192 = resolveAbsoluteUrl('/icon-192.png');
-    const icon512 = resolveAbsoluteUrl('/icon-512.png');
     const artwork: MediaImage[] = [];
 
-    if (normCover && !normCover.includes('/assets/aistudio/')) {
-      const resolvedCover = resolveAbsoluteUrl(normCover);
-      if (resolvedCover && !resolvedCover.includes('/assets/aistudio/')) {
-        const entry: MediaImage = {
-          src: resolvedCover,
-          sizes: '512x512'
-        };
-        if (resolvedCover.startsWith('data:image/jpeg') || /\.jpe?g(\?|$)/i.test(resolvedCover)) {
-          entry.type = 'image/jpeg';
-        } else if (resolvedCover.startsWith('data:image/png') || /\.png(\?|$)/i.test(resolvedCover)) {
-          entry.type = 'image/png';
-        } else if (resolvedCover.startsWith('data:image/webp') || /\.webp(\?|$)/i.test(resolvedCover)) {
-          entry.type = 'image/webp';
-        }
-        artwork.push(entry);
-      }
-    }
+    if (!meta.suppressArtwork) {
+      const icon192 = resolveAbsoluteUrl('/icon-192.png');
+      const icon512 = resolveAbsoluteUrl('/icon-512.png');
 
-    if (!artwork.some((a) => a.src === icon512)) {
-      artwork.push({ src: icon512, sizes: '512x512', type: 'image/png' });
-    }
-    if (!artwork.some((a) => a.src === icon192)) {
-      artwork.push({ src: icon192, sizes: '192x192', type: 'image/png' });
+      if (normCover && !normCover.includes('/assets/aistudio/')) {
+        const resolvedCover = resolveAbsoluteUrl(normCover);
+        if (resolvedCover && !resolvedCover.includes('/assets/aistudio/')) {
+          const entry: MediaImage = {
+            src: resolvedCover,
+            sizes: '512x512'
+          };
+          if (resolvedCover.startsWith('data:image/jpeg') || /\.jpe?g(\?|$)/i.test(resolvedCover)) {
+            entry.type = 'image/jpeg';
+          } else if (resolvedCover.startsWith('data:image/png') || /\.png(\?|$)/i.test(resolvedCover)) {
+            entry.type = 'image/png';
+          } else if (resolvedCover.startsWith('data:image/webp') || /\.webp(\?|$)/i.test(resolvedCover)) {
+            entry.type = 'image/webp';
+          }
+          artwork.push(entry);
+        }
+      }
+
+      if (!artwork.some((a) => a.src === icon512)) {
+        artwork.push({ src: icon512, sizes: '512x512', type: 'image/png' });
+      }
+      if (!artwork.some((a) => a.src === icon192)) {
+        artwork.push({ src: icon192, sizes: '192x192', type: 'image/png' });
+      }
     }
 
     try {
@@ -397,10 +407,7 @@ class MediaSessionManager {
           title: normTitle,
           artist: normArtist,
           album: normAlbum,
-          artwork: [
-            { src: icon512, sizes: '512x512', type: 'image/png' },
-            { src: icon192, sizes: '192x192', type: 'image/png' }
-          ]
+          artwork: []
         });
         this.lastAppliedMetadataSignature = signature;
       } catch {
