@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   Bookmark,
@@ -28,7 +28,8 @@ import {
   GlobalTts,
   getGlobalTtsSnapshot,
   subscribeGlobalTts,
-  subscribeGlobalTtsChapterAutoAdvanced
+  subscribeGlobalTtsChapterAutoAdvanced,
+  type GlobalTtsSnapshot
 } from '../services/globalTts';
 import { countWordsInText } from '../services/bookSearch';
 import {
@@ -67,7 +68,8 @@ import type {
   ChapterMeta,
   HighlightColor,
   ProgressHistoryEntry,
-  ReadingProgressRecord
+  ReadingProgressRecord,
+  TtsStatus
 } from '../types';
 import { useBackHistory } from '../utils/backHistory';
 import { sanitizeChapterHtml } from '../utils/htmlSanitizer';
@@ -210,6 +212,86 @@ async function resolveHtmlWithInternalImages(
   return { html, blobUrls: createdBlobUrls };
 }
 
+interface ReaderTtsUiState {
+  playerVisible: boolean;
+  playerExpanded: boolean;
+  rate: number;
+  voiceURI: string;
+  wakeCheckActive: boolean;
+  sessionBookId: string | null;
+  sessionChapterIndex: number;
+  sessionStatus: TtsStatus;
+}
+
+function pickReaderTtsUiState(snap: GlobalTtsSnapshot): ReaderTtsUiState {
+  return {
+    playerVisible: snap.playerVisible,
+    playerExpanded: snap.playerExpanded,
+    rate: snap.rate,
+    voiceURI: snap.voiceURI,
+    wakeCheckActive: snap.wakeCheckActive,
+    sessionBookId: snap.session?.bookId ?? null,
+    sessionChapterIndex: snap.session?.chapterIndex ?? -1,
+    sessionStatus: snap.session?.status ?? 'stopped'
+  };
+}
+
+function isSameReaderTtsUiState(a: ReaderTtsUiState, b: ReaderTtsUiState): boolean {
+  return (
+    a.playerVisible === b.playerVisible &&
+    a.playerExpanded === b.playerExpanded &&
+    a.rate === b.rate &&
+    a.voiceURI === b.voiceURI &&
+    a.wakeCheckActive === b.wakeCheckActive &&
+    a.sessionBookId === b.sessionBookId &&
+    a.sessionChapterIndex === b.sessionChapterIndex &&
+    a.sessionStatus === b.sessionStatus
+  );
+}
+
+const ReaderSleepTimerBadge = memo(function ReaderSleepTimerBadge() {
+  const [sleepState, setSleepState] = useState(() => {
+    const snap = getGlobalTtsSnapshot();
+    return {
+      mode: snap.sleepTimerMode,
+      remainingSec: snap.sleepRemainingSec
+    };
+  });
+
+  useEffect(() => {
+    const sync = () => {
+      const snap = getGlobalTtsSnapshot();
+      setSleepState((prev) =>
+        prev.mode === snap.sleepTimerMode && prev.remainingSec === snap.sleepRemainingSec
+          ? prev
+          : { mode: snap.sleepTimerMode, remainingSec: snap.sleepRemainingSec }
+      );
+    };
+    sync();
+    return subscribeGlobalTts(sync);
+  }, []);
+
+  if (sleepState.mode === 'off') return null;
+
+  return (
+    <button
+      type="button"
+      onClick={() => GlobalTts.setPlayerExpanded(true)}
+      title="Uyku zamanlayıcısı aktif"
+      className="min-h-[28px] px-2 py-0.5 rounded-md bg-[#8B5CF6]/15 border border-[#8B5CF6]/35 text-[11px] font-medium text-[#C4B5FD] inline-flex items-center gap-1 tabular-nums shrink-0"
+    >
+      <Moon className="w-3 h-3" />
+      <span>
+        {sleepState.mode === 'chapter'
+          ? 'Bölüm sonu'
+          : `${String(Math.floor(sleepState.remainingSec / 60)).padStart(2, '0')}:${String(
+              sleepState.remainingSec % 60
+            ).padStart(2, '0')}`}
+      </span>
+    </button>
+  );
+});
+
 export function ReaderScreen({
   book,
   chaptersList,
@@ -228,27 +310,25 @@ export function ReaderScreen({
   onShowToast
 }: ReaderScreenProps) {
   const resolvedCoverUrl = useBookCoverUrl(book);
-  const ttsSnapshot = useSyncExternalStore(
-    subscribeGlobalTts,
-    getGlobalTtsSnapshot,
-    getGlobalTtsSnapshot
+  const [ttsUiState, setTtsUiState] = useState<ReaderTtsUiState>(() =>
+    pickReaderTtsUiState(getGlobalTtsSnapshot())
   );
 
-  const activeBookTtsSession =
-    ttsSnapshot.session &&
-    ttsSnapshot.session.bookId === book.id &&
-    (ttsSnapshot.session.status === 'playing' ||
-      ttsSnapshot.session.status === 'paused' ||
-      ttsSnapshot.wakeCheckActive)
-      ? ttsSnapshot.session
-      : null;
-
   const [currentChapterIndex, setCurrentChapterIndex] = useState(() => {
+    const initialSnap = getGlobalTtsSnapshot();
+    const initialActiveSession =
+      initialSnap.session &&
+      initialSnap.session.bookId === book.id &&
+      (initialSnap.session.status === 'playing' ||
+        initialSnap.session.status === 'paused' ||
+        initialSnap.wakeCheckActive)
+        ? initialSnap.session
+        : null;
     const raw =
       initialTarget && typeof initialTarget.chapterIndex === 'number'
         ? initialTarget.chapterIndex
-        : activeBookTtsSession
-        ? activeBookTtsSession.chapterIndex
+        : initialActiveSession
+        ? initialActiveSession.chapterIndex
         : book.currentChapterIndex || 0;
     return Math.max(0, Math.min(chaptersList.length - 1, raw));
   });
@@ -264,7 +344,7 @@ export function ReaderScreen({
   const [retranslateStatusText, setRetranslateStatusText] = useState<string | null>(null);
   const [retranslateError, setRetranslateError] = useState<string | null>(null);
   const [forcedOriginalInstantActive, setForcedOriginalInstantActive] = useState(false);
-  const activeChapterBlobUrlsRef = useRef<string[]>([]);
+  const activeChapterBlobUrlsRef = useRef<Set<string>>(new Set());
   const adjacentChapterCacheRef = useRef<
     Map<number, NonNullable<Awaited<ReturnType<typeof FenrirDB.getChapter>>>>
   >(new Map());
@@ -319,8 +399,8 @@ export function ReaderScreen({
   } | null>(null);
   const [quoteCardText, setQuoteCardText] = useState<string | null>(null);
 
-  // 24h+ Recap Intro ("Önceki Bölümde Neler Oldu?") state
-  const recapCheckRef = useRef<{ eligible: boolean; gapLabel: string }>((() => {
+  // 24h+ Recap Intro ("Önceki Bölümde Neler Oldu?") state — computed strictly once on mount
+  const [recapCheck] = useState<{ eligible: boolean; gapLabel: string }>(() => {
     const lastTs = book.lastReadAt || book.lastReadTime || 0;
     const gapMs = lastTs > 0 ? Date.now() - lastTs : 0;
     const hasProgress =
@@ -336,10 +416,8 @@ export function ReaderScreen({
     const days = Math.floor(gapMs / (24 * 60 * 60 * 1000));
     const gapLabel = days >= 2 ? `${days} gün ara verildi` : '24+ saat ara verildi';
     return { eligible, gapLabel };
-  })());
-  const [recapIntroVisible, setRecapIntroVisible] = useState<boolean>(
-    recapCheckRef.current.eligible
-  );
+  });
+  const [recapIntroVisible, setRecapIntroVisible] = useState<boolean>(recapCheck.eligible);
   const [recapIntroLoading, setRecapIntroLoading] = useState(false);
   const [recapIntroPlaying, setRecapIntroPlaying] = useState(false);
   const [recapIntroData, setRecapIntroData] = useState<RecapIntroResult | null>(null);
@@ -385,6 +463,9 @@ export function ReaderScreen({
   const warnedBrowserBgRef = useRef(false);
   const loadChapterTokenRef = useRef(0);
   const lastAppliedChapterLoadTokenRef = useRef(-1);
+  const loadChapterAppliedInstantKeyRef = useRef<string | null>(null);
+  const instantRetryNonceRef = useRef(instantRetryNonce);
+  instantRetryNonceRef.current = instantRetryNonce;
   const instantTranslateEnabledRef = useRef(instantTranslateEnabled);
   const chapterIsPermanentlyTranslatedRef = useRef(false);
   const loadedChapterRef = useRef<ChapterContent | null>(null);
@@ -430,6 +511,41 @@ export function ReaderScreen({
   }, [chaptersList]);
 
   useEffect(() => {
+    const incoming = book.readChapters || [];
+    setReadChapters((prev) => {
+      if (
+        prev.length === incoming.length &&
+        prev.every((val, idx) => val === incoming[idx])
+      ) {
+        return prev;
+      }
+      readChaptersRef.current = incoming;
+      return incoming;
+    });
+  }, [book.id, book.readChapters]);
+
+  useEffect(() => {
+    const incoming = book.highlights || [];
+    setHighlights((prev) => {
+      if (
+        prev.length === incoming.length &&
+        prev.every(
+          (hl, idx) =>
+            hl.id === incoming[idx].id &&
+            hl.color === incoming[idx].color &&
+            hl.note === incoming[idx].note &&
+            hl.chapterIndex === incoming[idx].chapterIndex &&
+            hl.paragraphIndex === incoming[idx].paragraphIndex
+        )
+      ) {
+        return prev;
+      }
+      highlightsRef.current = incoming;
+      return incoming;
+    });
+  }, [book.id, book.highlights]);
+
+  useEffect(() => {
     readChaptersRef.current = readChapters;
   }, [readChapters]);
 
@@ -447,9 +563,9 @@ export function ReaderScreen({
   }, [onThemeChange, readerTheme]);
 
   const replaceActiveChapterBlobUrls = useCallback((nextUrls: string[]) => {
-    const keepSet = new Set(nextUrls);
+    const nextSet = new Set(nextUrls);
     for (const oldUrl of activeChapterBlobUrlsRef.current) {
-      if (!keepSet.has(oldUrl)) {
+      if (!nextSet.has(oldUrl)) {
         try {
           URL.revokeObjectURL(oldUrl);
         } catch {
@@ -457,12 +573,14 @@ export function ReaderScreen({
         }
       }
     }
-    activeChapterBlobUrlsRef.current = [...nextUrls];
+    activeChapterBlobUrlsRef.current = nextSet;
   }, []);
 
   const appendActiveChapterBlobUrls = useCallback((extraUrls: string[]) => {
     if (!extraUrls.length) return;
-    activeChapterBlobUrlsRef.current = [...activeChapterBlobUrlsRef.current, ...extraUrls];
+    for (const url of extraUrls) {
+      activeChapterBlobUrlsRef.current.add(url);
+    }
   }, []);
 
   const pruneAdjacentChapterCache = useCallback((activeListIdx: number) => {
@@ -501,7 +619,7 @@ export function ReaderScreen({
           // Ignore
         }
       }
-      activeChapterBlobUrlsRef.current = [];
+      activeChapterBlobUrlsRef.current.clear();
       onBarsHiddenChange?.(false);
     };
   }, [onBarsHiddenChange]);
@@ -597,6 +715,8 @@ export function ReaderScreen({
         node.classList.add('tts-active-paragraph');
         activeParagraphIndexRef.current = index;
         setTtsActiveIdx(index);
+      } else if (!node.classList.contains('tts-active-paragraph')) {
+        node.classList.add('tts-active-paragraph');
       }
       if (shouldScroll) {
         node.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -924,17 +1044,22 @@ export function ReaderScreen({
               allowLocalBlobUrls: false
             });
           }
+          loadChapterAppliedInstantKeyRef.current = `${book.id}:${chapterMeta.index}:${
+            isForcedOrig ? '1' : '0'
+          }:${loadToken}:${instantRetryNonceRef.current}`;
           setInstantTitle(cachedInstant.translatedTitle);
           setInstantHtml(cachedRenderHtml);
           setInstantProvider(cachedInstant.provider);
           setInstantStatus('ready');
         } else {
+          loadChapterAppliedInstantKeyRef.current = null;
           setInstantTitle(null);
           setInstantHtml(null);
           setInstantProvider(null);
           setInstantStatus('idle');
         }
       } else {
+        loadChapterAppliedInstantKeyRef.current = null;
         setInstantTitle(null);
         setInstantHtml(null);
         setInstantProvider(null);
@@ -1075,6 +1200,7 @@ export function ReaderScreen({
       (instantTranslateEnabled && !chapterIsPermanentlyTranslated);
 
     if (!shouldTranslate || !chapterHtml || !chapterData) {
+      loadChapterAppliedInstantKeyRef.current = null;
       setInstantStatus('idle');
       setInstantError(null);
       setInstantTitle(null);
@@ -1084,6 +1210,13 @@ export function ReaderScreen({
     }
 
     const forceFromOriginal = forcedOriginalInstantActive;
+    const appliedKey = `${book.id}:${chapterData.index}:${
+      forceFromOriginal ? '1' : '0'
+    }:${loadChapterTokenRef.current}:${instantRetryNonce}`;
+    if (loadChapterAppliedInstantKeyRef.current === appliedKey) {
+      return;
+    }
+
     const controller = new AbortController();
     instantAbortRef.current = controller;
 
@@ -1106,6 +1239,7 @@ export function ReaderScreen({
         });
       }
       if (controller.signal.aborted || unmountedRef.current) return;
+      loadChapterAppliedInstantKeyRef.current = appliedKey;
       setInstantTitle(res.translatedTitle);
       setInstantHtml(renderHtml);
       setInstantProvider(res.provider);
@@ -1148,6 +1282,7 @@ export function ReaderScreen({
       controller.abort();
     };
   }, [
+    appendActiveChapterBlobUrls,
     book.id,
     chapterHtml,
     chapterIsPermanentlyTranslated,
@@ -1533,28 +1668,68 @@ export function ReaderScreen({
     });
   }, [book.id, loadChapter]);
 
+  // Selective GlobalTts subscription: ignores 1s sleep/wake countdowns and intra-paragraph sentence ticks
+  useEffect(() => {
+    const syncFromGlobalTts = () => {
+      const snap = getGlobalTtsSnapshot();
+      const nextUi = pickReaderTtsUiState(snap);
+      setTtsUiState((prev) => (isSameReaderTtsUiState(prev, nextUi) ? prev : nextUi));
+
+      const isBound = Boolean(
+        snap.session &&
+          snap.session.bookId === book.id &&
+          snap.session.chapterIndex === currentChapterIndexRef.current &&
+          (snap.session.status === 'playing' ||
+            snap.session.status === 'paused' ||
+            snap.wakeCheckActive)
+      );
+      if (!isBound) {
+        if (activeParagraphIndexRef.current !== -1) {
+          clearParagraphHighlight();
+        }
+        return;
+      }
+      const nextPIdx = snap.session?.currentParagraphIndex ?? -1;
+      if (nextPIdx < 0) {
+        if (activeParagraphIndexRef.current !== -1) {
+          clearParagraphHighlight();
+        }
+      } else if (nextPIdx !== activeParagraphIndexRef.current) {
+        highlightParagraph(nextPIdx, true);
+      }
+    };
+
+    syncFromGlobalTts();
+    return subscribeGlobalTts(syncFromGlobalTts);
+  }, [book.id, clearParagraphHighlight, highlightParagraph]);
+
   // Sync paragraph highlight in ReaderScreen with GlobalTts session when viewing the playing book/chapter
   const isCurrentChapterBoundToTts = Boolean(
-    ttsSnapshot.session &&
-      ttsSnapshot.session.bookId === book.id &&
-      ttsSnapshot.session.chapterIndex === currentChapterIndex &&
-      (ttsSnapshot.session.status === 'playing' ||
-        ttsSnapshot.session.status === 'paused' ||
-        ttsSnapshot.wakeCheckActive)
+    ttsUiState.sessionBookId === book.id &&
+      ttsUiState.sessionChapterIndex === currentChapterIndex &&
+      (ttsUiState.sessionStatus === 'playing' ||
+        ttsUiState.sessionStatus === 'paused' ||
+        ttsUiState.wakeCheckActive)
   );
-  const boundParagraphIdx = ttsSnapshot.session?.currentParagraphIndex ?? -1;
 
   useEffect(() => {
-    if (!isCurrentChapterBoundToTts || boundParagraphIdx < 0) {
+    if (!isCurrentChapterBoundToTts) {
+      clearParagraphHighlight();
+      return;
+    }
+    const boundParagraphIdx = getGlobalTtsSnapshot().session?.currentParagraphIndex ?? -1;
+    if (boundParagraphIdx < 0) {
       clearParagraphHighlight();
       return;
     }
     highlightParagraph(boundParagraphIdx, true);
-  }, [boundParagraphIdx, renderedChapterHtml, clearParagraphHighlight, highlightParagraph, isCurrentChapterBoundToTts]);
+  }, [renderedChapterHtml, clearParagraphHighlight, highlightParagraph, isCurrentChapterBoundToTts]);
 
   // Scroll listener + instant save on visibilitychange (hidden), pagehide, beforeunload
   useEffect(() => {
     let scrollRafId: number | null = null;
+    let lastScrollUiCommitAt = 0;
+    let lastCommittedScrollRatio = -1;
 
     const flushImmediateSave = () => {
       if (scrollSaveTimerRef.current) {
@@ -1574,7 +1749,15 @@ export function ReaderScreen({
             return;
           }
           const ratio = getCurrentScrollRatio();
-          setScrollRatioState(ratio);
+          const now = Date.now();
+          if (
+            now - lastScrollUiCommitAt >= 350 &&
+            Math.abs(ratio - lastCommittedScrollRatio) >= 0.01
+          ) {
+            lastScrollUiCommitAt = now;
+            lastCommittedScrollRatio = ratio;
+            setScrollRatioState(ratio);
+          }
           FenrirDB.touchBookActivity(book.id, { throttleMs: 4000 });
           if (ratio >= 0.72) {
             void markChapterAsRead(currentChapterIndexRef.current, true);
@@ -1585,6 +1768,18 @@ export function ReaderScreen({
       if (scrollSaveTimerRef.current) window.clearTimeout(scrollSaveTimerRef.current);
       scrollSaveTimerRef.current = window.setTimeout(() => {
         scrollSaveTimerRef.current = null;
+        if (!isRestoringScrollRef.current && isProgressLoadedRef.current && !unmountedRef.current) {
+          const settledRatio = getCurrentScrollRatio();
+          if (
+            Math.abs(settledRatio - lastCommittedScrollRatio) >= 0.005 ||
+            settledRatio === 0 ||
+            settledRatio === 1
+          ) {
+            lastScrollUiCommitAt = Date.now();
+            lastCommittedScrollRatio = settledRatio;
+            setScrollRatioState(settledRatio);
+          }
+        }
         void saveCurrentProgress();
       }, 200);
     };
@@ -1779,19 +1974,6 @@ export function ReaderScreen({
   );
   useBackHistory('reader-quote-card', Boolean(quoteCardText), () => setQuoteCardText(null));
 
-  // Close popovers with Escape key
-  useEffect(() => {
-    if (!themeMenuOpen && !translateMenuOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setThemeMenuOpen(false);
-        setTranslateMenuOpen(false);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [themeMenuOpen, translateMenuOpen]);
-
   const handleNextChapter = useCallback(async () => {
     if (currentChapterIndex >= chaptersList.length - 1) return;
     if (scrollSaveTimerRef.current) {
@@ -1834,9 +2016,36 @@ export function ReaderScreen({
     await loadChapter(prevIdx, 0, 0, keepPlaying, false, true, false);
   }, [book.id, currentChapterIndex, loadChapter, saveCurrentProgress]);
 
-  // Keyboard navigation
+  // Keyboard navigation (guarded against editable inputs and external modals)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+
+      const targetEl = e.target instanceof HTMLElement ? e.target : null;
+      const activeEl =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const isEditableEl = (el: HTMLElement | null) =>
+        Boolean(
+          el &&
+            (el.tagName === 'INPUT' ||
+              el.tagName === 'TEXTAREA' ||
+              el.tagName === 'SELECT' ||
+              el.isContentEditable)
+        );
+      if (isEditableEl(targetEl) || isEditableEl(activeEl)) {
+        return;
+      }
+
+      const readerRoot = readerSectionRef.current;
+      const openDialogs = document.querySelectorAll(
+        '[role="dialog"][aria-modal="true"]:not([aria-hidden="true"]), [role="alertdialog"][aria-modal="true"]:not([aria-hidden="true"])'
+      );
+      for (const dialog of Array.from(openDialogs)) {
+        if (!readerRoot || !readerRoot.contains(dialog)) {
+          return;
+        }
+      }
+
       if (e.key === 'Escape') {
         if (quoteCardText !== null) {
           setQuoteCardText(null);
@@ -1852,7 +2061,7 @@ export function ReaderScreen({
           setThemeMenuOpen(false);
         } else if (drawerOpen) {
           setDrawerOpen(false);
-        } else if (ttsSnapshot.playerExpanded) {
+        } else if (ttsUiState.playerExpanded) {
           GlobalTts.setPlayerExpanded(false);
         } else {
           triggerSlideToBookDetail(false);
@@ -1863,9 +2072,11 @@ export function ReaderScreen({
         !drawerOpen &&
         !searchOpen &&
         !historyModalOpen &&
+        !themeMenuOpen &&
+        !translateMenuOpen &&
         !highlightPickerTarget &&
         quoteCardText === null &&
-        !ttsSnapshot.playerExpanded
+        !ttsUiState.playerExpanded
       ) {
         void handlePrevChapter();
       } else if (
@@ -1874,9 +2085,11 @@ export function ReaderScreen({
         !drawerOpen &&
         !searchOpen &&
         !historyModalOpen &&
+        !themeMenuOpen &&
+        !translateMenuOpen &&
         !highlightPickerTarget &&
         quoteCardText === null &&
-        !ttsSnapshot.playerExpanded
+        !ttsUiState.playerExpanded
       ) {
         void handleNextChapter();
       }
@@ -1896,7 +2109,7 @@ export function ReaderScreen({
     themeMenuOpen,
     translateMenuOpen,
     triggerSlideToBookDetail,
-    ttsSnapshot.playerExpanded
+    ttsUiState.playerExpanded
   ]);
 
   const handleStopRecapIntro = () => {
@@ -2079,6 +2292,7 @@ export function ReaderScreen({
       if (controller.signal.aborted || unmountedRef.current) return;
 
       // Clear any stale Google Instant Translation cache & forced-original flag for this chapter
+      loadChapterAppliedInstantKeyRef.current = null;
       clearInstantTranslationCacheForChapter(book.id, chapterMeta.index);
       setChapterForcedOriginalMode(book.id, chapterMeta.index, false);
       setForcedOriginalInstantActive(false);
@@ -2140,9 +2354,9 @@ export function ReaderScreen({
   const isOled = readerTheme === 'oled';
   const isCream = readerTheme === 'cream';
   const isNeonGreen = readerTheme === 'neon-green';
-  const ttsRate = ttsSnapshot.rate;
-  const ttsVoiceURI = ttsSnapshot.voiceURI;
-  const ttsStatus = ttsSnapshot.session?.status ?? 'stopped';
+  const ttsRate = ttsUiState.rate;
+  const ttsVoiceURI = ttsUiState.voiceURI;
+  const ttsStatus = ttsUiState.sessionStatus;
 
   const readingEstimate = useMemo(() => {
     const { totalWords, paragraphCounts } = chapterWordStats;
@@ -2221,7 +2435,7 @@ export function ReaderScreen({
     historyModalOpen ||
     Boolean(highlightPickerTarget) ||
     quoteCardText !== null ||
-    ttsSnapshot.playerExpanded;
+    ttsUiState.playerExpanded;
   cancelLongPressRef.current = cancelLongPress;
 
   // Conflict-safe horizontal gestures (stable deps so parent re-renders NEVER interrupt an active drag):
@@ -2726,12 +2940,13 @@ export function ReaderScreen({
             onClick={() => {
               setThemeMenuOpen(false);
               setTranslateMenuOpen(false);
-              const activeSession = ttsSnapshot.session;
+              const snap = GlobalTts.getSnapshot();
+              const activeSession = snap.session;
               if (activeSession && activeSession.bookId === book.id) {
-                if (!ttsSnapshot.playerVisible) {
+                if (!snap.playerVisible) {
                   GlobalTts.setPlayerExpanded(true);
                 } else {
-                  GlobalTts.setPlayerExpanded(!ttsSnapshot.playerExpanded);
+                  GlobalTts.setPlayerExpanded(!snap.playerExpanded);
                 }
                 return;
               }
@@ -2755,7 +2970,7 @@ export function ReaderScreen({
             aria-label="Sesli Okuma"
             title="Sesli Okuma"
             className={`min-h-[40px] min-w-[40px] rounded-full flex items-center justify-center transition-colors ${
-              ttsSnapshot.playerVisible || ttsStatus === 'playing'
+              ttsUiState.playerVisible || ttsStatus === 'playing'
                 ? 'text-[#A855F7] bg-[#8B5CF6]/20 shadow-[0_0_12px_rgba(139,92,246,0.3)]'
                 : 'text-[#E2E8F0] hover:bg-[#1A172B]'
             }`}
@@ -3162,7 +3377,7 @@ export function ReaderScreen({
           handleContentClick(e);
         }}
         className={`flex-1 w-full max-w-[720px] mx-auto px-5 sm:px-8 pt-[calc(56px+var(--safe-top)+28px)] ${
-          ttsSnapshot.playerVisible && !ttsSnapshot.playerExpanded
+          ttsUiState.playerVisible && !ttsUiState.playerExpanded
             ? 'pb-[calc(148px+var(--safe-bottom)+48px)]'
             : 'pb-[calc(76px+var(--safe-bottom)+48px)]'
         }`}
@@ -3290,7 +3505,7 @@ export function ReaderScreen({
                       Önceki Bölümde Neler Oldu? (Sesli Özet)
                     </h2>
                     <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-[#8B5CF6]/15 border border-[#8B5CF6]/35 text-[#C4B5FD]">
-                      {recapCheckRef.current.gapLabel}
+                      {recapCheck.gapLabel}
                     </span>
                   </div>
                   <p className="text-xs text-[#94A3B8] leading-relaxed">
@@ -3582,23 +3797,7 @@ export function ReaderScreen({
               </span>
             )}
 
-            {ttsSnapshot.sleepTimerMode !== 'off' && (
-              <button
-                type="button"
-                onClick={() => GlobalTts.setPlayerExpanded(true)}
-                title="Uyku zamanlayıcısı aktif"
-                className="min-h-[28px] px-2 py-0.5 rounded-md bg-[#8B5CF6]/15 border border-[#8B5CF6]/35 text-[11px] font-medium text-[#C4B5FD] inline-flex items-center gap-1 tabular-nums shrink-0"
-              >
-                <Moon className="w-3 h-3" />
-                <span>
-                  {ttsSnapshot.sleepTimerMode === 'chapter'
-                    ? 'Bölüm sonu'
-                    : `${String(Math.floor(ttsSnapshot.sleepRemainingSec / 60)).padStart(2, '0')}:${String(
-                        ttsSnapshot.sleepRemainingSec % 60
-                      ).padStart(2, '0')}`}
-                </span>
-              </button>
-            )}
+            <ReaderSleepTimerBadge />
           </div>
 
           <button

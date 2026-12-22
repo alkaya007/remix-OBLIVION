@@ -200,6 +200,10 @@ export function TtsPlayerSheet({
   const [dragOffsetY, setDragOffsetY] = useState(0);
 
   const trackRef = useRef<HTMLDivElement>(null);
+  const sheetDialogRef = useRef<HTMLDivElement>(null);
+  const optionsDialogRef = useRef<HTMLDivElement>(null);
+  const onCollapseRef = useRef(onCollapse);
+  onCollapseRef.current = onCollapse;
   const sheetDragStartYRef = useRef<number | null>(null);
   const isSeekingRef = useRef(false);
   const wakeConfirmFiredRef = useRef(false);
@@ -213,6 +217,44 @@ export function TtsPlayerSheet({
       setDragOffsetY(0);
     }
   }, [visible, expanded]);
+
+  // Escape key closes options -> speed picker -> expanded player sheet cleanly
+  useEffect(() => {
+    if (!visible || !expanded) return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+
+      const anchorDialog = optionsDialogRef.current || sheetDialogRef.current;
+      if (anchorDialog) {
+        const openDialogs = document.querySelectorAll(
+          '[role="dialog"][aria-modal="true"]:not([aria-hidden="true"]), [role="alertdialog"][aria-modal="true"]:not([aria-hidden="true"])'
+        );
+        for (const dialog of Array.from(openDialogs)) {
+          if (dialog === sheetDialogRef.current || dialog === optionsDialogRef.current) {
+            continue;
+          }
+          if (anchorDialog.compareDocumentPosition(dialog) & Node.DOCUMENT_POSITION_FOLLOWING) {
+            return;
+          }
+        }
+      }
+
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (optionsOpen) {
+        setOptionsOpen(false);
+      } else if (speedPickerOpen) {
+        setSpeedPickerOpen(false);
+      } else {
+        onCollapseRef.current();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [expanded, optionsOpen, speedPickerOpen, visible]);
 
   useEffect(() => {
     if (wakeCheckActive) {
@@ -702,6 +744,7 @@ export function TtsPlayerSheet({
     <>
       {wakeCheckOverlay}
       <div
+        ref={sheetDialogRef}
         className="fixed inset-0 z-40 bg-black/65 cream:bg-[#241E1A]/40 backdrop-blur-sm flex items-end justify-center"
         onClick={onCollapse}
         role="dialog"
@@ -1042,6 +1085,7 @@ export function TtsPlayerSheet({
       {/* Three-Dot (...) Audio Options Sheet */}
       {optionsOpen && (
         <div
+          ref={optionsDialogRef}
           className="fixed inset-0 z-50 bg-black/70 cream:bg-[#241E1A]/45 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
           onClick={() => setOptionsOpen(false)}
           role="dialog"
