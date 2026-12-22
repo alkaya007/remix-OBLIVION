@@ -72,10 +72,6 @@ export function isInstantTranslateEnabled(): boolean {
   }
 }
 
-export function getInstantTranslateEnabled(): boolean {
-  return isInstantTranslateEnabled();
-}
-
 export function setInstantTranslateEnabled(enabled: boolean): void {
   const next = Boolean(enabled);
   const prev = isInstantTranslateEnabled();

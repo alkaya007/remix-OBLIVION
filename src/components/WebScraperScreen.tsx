@@ -597,18 +597,6 @@ export function WebScraperScreen({
     setBlockedPromptError(null);
     try {
       const data = await inspectNovelHtml(htmlInput, urlInput);
-      if (data.links.length === 0 && onStageImportPackage) {
-        const extracted = extractSingleChapterFromHtml(htmlInput, urlInput);
-        if (extracted.charCount >= 100) {
-          onStageImportPackage(buildStagedImportFromExtractedChapter(extracted), {
-            autoTranslate,
-            translationStyle,
-            autoDownloadTranslatedEpub,
-            onCommitted: (result) => setImportedPackageResult(result)
-          });
-          return;
-        }
-      }
       applyInspectResult(data);
     } catch (err) {
       if (onStageImportPackage) {

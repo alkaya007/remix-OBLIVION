@@ -126,14 +126,10 @@ export function isValidGeminiKeyFormat(candidate: string): boolean {
   return GEMINI_KEY_RE.test(cleaned);
 }
 
-export function parseBulkGeminiKeysInput(
-  rawInput: string,
-  options?: { allowLegacy?: boolean }
-): {
+export function parseBulkGeminiKeysInput(rawInput: string): {
   validKeys: string[];
   invalidEntries: string[];
 } {
-  void options;
   const cleanedInput = stripInvisibleCharacters(rawInput || '').trim();
   if (!cleanedInput) {
     return { validKeys: [], invalidEntries: [] };
@@ -501,10 +497,7 @@ export function markLocalKeyInvalid(id: string, reason = 'Geçersiz veya yetkisi
   emitPoolChange();
 }
 
-export function addLocalGeminiKeys(
-  rawInput: string,
-  options?: { allowLegacy?: boolean }
-): {
+export function addLocalGeminiKeys(rawInput: string): {
   addedCount: number;
   duplicateCount: number;
   skippedLimitCount: number;
@@ -512,7 +505,7 @@ export function addLocalGeminiKeys(
   totalKeys: number;
 } {
   const records = [...loadRecordsFromStorage()];
-  const { validKeys, invalidEntries } = parseBulkGeminiKeysInput(rawInput, options);
+  const { validKeys, invalidEntries } = parseBulkGeminiKeysInput(rawInput);
   const existingKeys = new Set(records.map((r) => r.key));
 
   let addedCount = 0;
@@ -590,7 +583,7 @@ export function resetLocalGeminiKeyStatuses(): number {
 
 export function importLocalGeminiKeysFromBackup(keys: string[]): number {
   if (!Array.isArray(keys) || keys.length === 0) return 0;
-  const res = addLocalGeminiKeys(keys.join('\n'), { allowLegacy: true });
+  const res = addLocalGeminiKeys(keys.join('\n'));
   return res.addedCount;
 }
 

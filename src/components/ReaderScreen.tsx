@@ -473,7 +473,6 @@ export function ReaderScreen({
   const instantAbortRef = useRef<AbortController | null>(null);
   const retranslateAbortRef = useRef<AbortController | null>(null);
   const retranslateTargetMetaIndexRef = useRef<number | null>(null);
-  const ttsSyncedRenderKeyRef = useRef('');
 
   useEffect(() => {
     instantTranslateEnabledRef.current = instantTranslateEnabled;
@@ -1366,7 +1365,6 @@ export function ReaderScreen({
     applySavedHighlightsToDom(currentChapterIndexRef.current, highlightsRef.current);
 
     const isNewChapterLoad = lastAppliedChapterLoadTokenRef.current !== loadChapterTokenRef.current;
-    const renderModeKey = `${book.id}:${currentChapterIndexRef.current}:${currentRenderTranslationMode}:${loadChapterTokenRef.current}`;
 
     const currentGlobal = GlobalTts.getSnapshot().session;
     const isPlayingThisChapter = Boolean(
@@ -1380,7 +1378,6 @@ export function ReaderScreen({
       // Same chapter swapped between Original and Instant Translation — preserve scroll position.
       // Active (playing/paused) GlobalTts sessions already auto-refresh via subscribeInstantTranslate / subscribeForcedOriginalMode.
       if (!currentGlobal || currentGlobal.status === 'stopped') {
-        ttsSyncedRenderKeyRef.current = renderModeKey;
         GlobalTts.syncViewChapterForActiveBook({
           book,
           chaptersList: chaptersListRef.current,
@@ -1408,7 +1405,6 @@ export function ReaderScreen({
         : 0;
 
     if (autoPlayTTS) {
-      ttsSyncedRenderKeyRef.current = renderModeKey;
       const readyForTts = !isInstantModeApplicable || showInstantTranslation;
       void GlobalTts.openOrStartBookChapter({
         book,
@@ -1423,7 +1419,6 @@ export function ReaderScreen({
         autoPlay: true
       });
     } else if (!isPlayingThisChapter) {
-      ttsSyncedRenderKeyRef.current = renderModeKey;
       GlobalTts.syncViewChapterForActiveBook({
         book,
         chaptersList: chaptersListRef.current,

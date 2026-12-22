@@ -3,7 +3,6 @@ import { parseEpubFile } from './parsers/epubParser';
 import { parseTxtFile } from './parsers/txtParser';
 import type { ExtractedDomChapter } from './bookmarkletGenerator';
 import {
-  compareChaptersByNumber,
   extractChapterNumber,
   smartMergeChaptersIntoBook
 } from '../utils/chapterNumbering';
@@ -579,11 +578,9 @@ export async function commitStagedImportToLibrary(params: {
         : ch.title || `Bölüm ${idx + 1}`
   }));
 
-  // Case 1: Create new book (deduplicate & sort naturally by chapterNumber)
+  // Case 1: Create new book
   if (!targetBookId) {
-    const sortedForNewBook = effectiveChapters
-      .map((ch, idx) => ({ ...ch, order: idx }))
-      .sort(compareChaptersByNumber);
+    const sortedForNewBook = effectiveChapters;
 
     const now = Date.now();
     const bookId = `book_${now}_${Math.random().toString(36).slice(2, 8)}`;

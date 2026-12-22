@@ -188,10 +188,6 @@ class MediaSessionManager {
     }
   }
 
-  triggerKeepAliveTick(): void {
-    this.emitKeepAliveTicks();
-  }
-
   private registerMediaSessionHandlers(): void {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) {
       return;
@@ -336,12 +332,6 @@ class MediaSessionManager {
     this.handlers = handlers;
     this.bindVisibilityListener();
     this.registerMediaSessionHandlers();
-  }
-
-  clearHandlers(): void {
-    // Clear logical callbacks only; keep OS action handlers registered (never null)
-    // so Android does not drop Bluetooth AVRCP routing.
-    this.handlers = {};
   }
 
   updateMetadata(meta: MediaSessionMetadataInput): void {

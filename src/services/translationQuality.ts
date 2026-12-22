@@ -43,7 +43,7 @@ const COMMON_ENGLISH_WORDS = new Set<string>([
   'man', 'woman', 'boy', 'girl', 'people', 'father', 'mother', 'brother', 'sister',
   'friend', 'enemy', 'master', 'elder', 'sect', 'young', 'great', 'little', 'small',
   'large', 'long', 'high', 'deep', 'cold', 'warm', 'true', 'right', 'wrong',
-  'back', 'away', 'down', 'off', 'too', 'own', 'why', 'any', 'into', 'onto'
+  'back', 'away', 'down', 'off', 'too', 'own', 'why', 'any', 'onto'
 ]);
 
 const AI_CHATTER_PATTERNS: RegExp[] = [

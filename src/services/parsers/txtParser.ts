@@ -197,7 +197,6 @@ export async function parseTxtFile(file: File): Promise<ParsedBookResult> {
       author: 'Bilinmeyen Yazar',
       format: 'txt',
       cover: null,
-      coverImage: null,
       rating: 0,
       notes: '',
       totalChapters: chapters.length,

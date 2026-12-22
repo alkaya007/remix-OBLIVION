@@ -456,9 +456,6 @@
     return true;
   };
 
-  // Compatibility wrapper wired directly to the strict isValidChapterContent lock
-  const isLoadingOrChromeText = (text) => !isValidChapterContent(text);
-
   const PRIMARY_BOOK_TITLE_SELECTORS = [
     '.novel-title',
     '.book-title',
@@ -3035,9 +3032,7 @@
               const added = mergeDiscoveredIntoCollector(
                 discoverLinksFromDoc(document, location.href)
               );
-              if (added === 0 && !changed) {
-                emptyStreak++;
-              } else if (added === 0) {
+              if (added === 0) {
                 emptyStreak++;
               } else {
                 emptyStreak = 0;

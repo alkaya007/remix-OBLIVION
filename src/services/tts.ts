@@ -956,13 +956,6 @@ class FenrirTTSEngine {
     this.activeBookId = bookId;
   }
 
-  private formatForSpeech(rawText: string, bookIdOverride?: string | null): string {
-    const effectiveBookId = bookIdOverride !== undefined ? bookIdOverride : this.activeBookId;
-    const withRules = applyPronunciationRules(rawText, effectiveBookId);
-    const cleaned = sanitizeSpeechText(withRules);
-    return hasSpeakableSpeechText(cleaned) ? cleaned : '';
-  }
-
   private getSelectedPitchValue(): number {
     return PITCH_PROFILES.find((p) => p.id === this.pitchProfile)?.pitch ?? 1.0;
   }
@@ -1291,7 +1284,12 @@ class FenrirTTSEngine {
 
       if (tooEarlyForCompletion && this.sentenceRetryCount < 3) {
         this.sentenceRetryCount++;
-        this.speakWithBrowser(sentence, this.formatForSpeech(sentence.text), playbackId, false);
+        this.speakWithBrowser(
+          sentence,
+          formatTextForSpeech(sentence.text, this.activeBookId),
+          playbackId,
+          false
+        );
         return;
       }
 
@@ -2375,7 +2373,7 @@ class FenrirTTSEngine {
     for (let i = Math.max(0, fromIndex); i < this.sentences.length; i++) {
       const candidate = this.sentences[i];
       if (!candidate) continue;
-      if (hasSpeakableSpeechText(this.formatForSpeech(candidate.text))) {
+      if (hasSpeakableSpeechText(formatTextForSpeech(candidate.text, this.activeBookId))) {
         return i;
       }
     }
@@ -3262,7 +3260,6 @@ class FenrirTTSEngine {
 
   private async speakWithAi(
     sentence: SpeechSentence,
-    _spokenText: string,
     playbackId: string,
     epoch: number
   ): Promise<void> {
@@ -3500,7 +3497,6 @@ class FenrirTTSEngine {
     this.currentIndex = nextIdx;
     this.sentenceRetryCount = 0;
     const sentence = this.sentences[nextIdx];
-    const spokenText = this.formatForSpeech(sentence.text);
     const playbackId = `pb_${Date.now()}_${++this.playbackCounter}`;
     const epoch = this.playbackEpoch;
     this.activePlaybackId = playbackId;
@@ -3509,8 +3505,9 @@ class FenrirTTSEngine {
     }
 
     if (isPersistentAudioVoiceId(this.voiceURI)) {
-      void this.speakWithAi(sentence, spokenText, playbackId, epoch);
+      void this.speakWithAi(sentence, playbackId, epoch);
     } else {
+      const spokenText = formatTextForSpeech(sentence.text, this.activeBookId);
       this.speakWithBrowser(sentence, spokenText, playbackId, delayBeforeSpeak);
     }
   }
@@ -4358,7 +4355,7 @@ class FenrirTTSEngine {
       this.emitState('stopped');
     }
 
-    const spokenText = this.formatForSpeech(trimmed, bookId ?? this.activeBookId);
+    const spokenText = formatTextForSpeech(trimmed, bookId ?? this.activeBookId);
     if (!spokenText) {
       onEnd?.();
       return;

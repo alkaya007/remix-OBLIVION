@@ -2464,28 +2464,6 @@ export function repairBrokenTranslations(
   });
 }
 
-export async function scanAndQueueBrokenTranslations(bookId: string): Promise<{
-  scannedCount: number;
-  faultyCount: number;
-  outcome: 'none' | 'started' | 'queued' | 'already_active';
-}> {
-  const scan = await scanBookBrokenTranslations(bookId);
-  if (scan.faultyCount === 0) {
-    return {
-      scannedCount: scan.scannedCount,
-      faultyCount: 0,
-      outcome: 'none'
-    };
-  }
-  const book = await FenrirDB.getBook(bookId);
-  const outcome = repairBrokenTranslations(bookId, scan.faultyIndices, book?.translationStyle);
-  return {
-    scannedCount: scan.scannedCount,
-    faultyCount: scan.faultyCount,
-    outcome
-  };
-}
-
 export async function testTranslationApiConnection(
   preferredModel?: string
 ): Promise<ApiConnectionTestResult> {

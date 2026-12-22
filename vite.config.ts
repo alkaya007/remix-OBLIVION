@@ -116,9 +116,6 @@ function emitSwAssetsManifestPlugin(): Plugin {
   return {
     name: 'oblivion-emit-sw-assets-manifest',
     apply: 'build',
-    writeBundle(): void {
-      writeManifest();
-    },
     closeBundle(error?: Error): void {
       if (error) return;
       writeManifest();

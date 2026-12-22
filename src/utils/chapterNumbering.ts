@@ -175,17 +175,6 @@ export function isLoadingOrChromeChapterHtml(html: string | null | undefined): b
 }
 
 /**
- * Preserves the incoming/source natural order so unnumbered chapters (specials,
- * announcements, interludes) are NEVER dumped to the end of a book.
- */
-export function compareChaptersByNumber<T extends { chapterNumber: number | null; order: number }>(
-  a: T,
-  b: T
-): number {
-  return a.order - b.order;
-}
-
-/**
  * Orients a batch of chapters chronologically without disturbing unnumbered chapters:
  * only reverses the whole list once if the first numbered chapter is greater than the last.
  */

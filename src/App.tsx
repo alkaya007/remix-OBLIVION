@@ -25,7 +25,6 @@ import {
   getTranslationJobSnapshot,
   pauseBookTranslation,
   resumeBookTranslation,
-  scanAndQueueBrokenTranslations,
   startBookTranslation,
   subscribeBookTranslated,
   subscribeTranslationJob,
@@ -602,13 +601,6 @@ export default function App() {
   const [importTranslationStyle, setImportTranslationStyle] = useState<TranslationStyleId>(
     DEFAULT_TRANSLATION_STYLE
   );
-
-  const [appendPrompt, setAppendPrompt] = useState<{
-    book: Book;
-    chapters: Array<{ title: string; content: string }>;
-    embeddedImages?: Array<{ id: string; blob: Blob; mimeType: string }>;
-    lastScrapedChapterUrl?: string | null;
-  } | null>(null);
 
   const showToast = useCallback((message: string, isError = false) => {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -1667,41 +1659,6 @@ export default function App() {
     [showToast]
   );
 
-  const handleScanAndRepairTranslations = useCallback(
-    async (bookId: string) => {
-      try {
-        const res = await scanAndQueueBrokenTranslations(bookId);
-        await loadLibrary();
-        const freshBook = await FenrirDB.getBook(bookId);
-        if (freshBook) {
-          setDetailBook((prev) => (prev && prev.id === bookId ? freshBook : prev));
-        }
-
-        if (res.faultyCount === 0) {
-          showToast(
-            res.scannedCount > 0
-              ? `${res.scannedCount} çevrilmiş bölüm denetlendi, sorunlu bölüm bulunamadı.`
-              : 'Henüz denetlenecek çevrilmiş bölüm bulunmuyor.'
-          );
-        } else if (res.outcome === 'queued') {
-          showToast(
-            `${res.faultyCount} eksik/hatalı bölüm işaretlendi ve onarım sırasına eklendi.`
-          );
-        } else {
-          showToast(
-            `${res.faultyCount} eksik/hatalı bölüm bulundu ve onarım çevirisi başlatıldı.`
-          );
-        }
-      } catch (err) {
-        showToast(
-          err instanceof Error ? err.message : 'Çeviriler denetlenemedi.',
-          true
-        );
-      }
-    },
-    [loadLibrary, showToast]
-  );
-
   const handleOpenReader = useCallback(
     async (
       bookId: string,
@@ -1937,9 +1894,6 @@ export default function App() {
   useBackHistory('modal-confirm-delete', Boolean(deleteTarget), () => {
     setDeleteTarget(null);
   });
-  useBackHistory('modal-confirm-append', Boolean(appendPrompt), () => {
-    setAppendPrompt(null);
-  });
   useBackHistory('modal-confirm-update', Boolean(updateCheckPrompt), () => {
     setUpdateCheckPrompt(null);
   });
@@ -1960,7 +1914,6 @@ export default function App() {
               backupModalOpen ||
               settingsModalOpen ||
               accessPinModalOpen ||
-              appendPrompt ||
               updateCheckPrompt ||
               stagedImport ||
               loadingMessage ||
@@ -2076,7 +2029,6 @@ export default function App() {
             onAppendFile={(file) => void handleAppendFile(file)}
             onCheckNewChapters={() => void handleCheckForNewChapters()}
             onDownloadPendingUpdates={() => void handleDownloadBookUpdates(detailBook)}
-            onScanAndRepairTranslations={() => handleScanAndRepairTranslations(detailBook.id)}
             onOpenEditor={handleOpenEditorFromDetail}
             onContinueReading={() => void handleOpenReader(detailBook.id)}
             onJumpToReaderTarget={(target) => void handleOpenReader(detailBook.id, target)}
@@ -2267,7 +2219,6 @@ export default function App() {
                   onAppendFile={() => {}}
                   onCheckNewChapters={() => {}}
                   onDownloadPendingUpdates={() => {}}
-                  onScanAndRepairTranslations={async () => {}}
                   onOpenEditor={() => {}}
                   onContinueReading={() => {}}
                   onJumpToReaderTarget={() => {}}
@@ -2347,37 +2298,6 @@ export default function App() {
         onCancel={() => {
           if (!committingStagedImport) setStagedImport(null);
         }}
-      />
-
-      {/* Append Chapters Choice Modal */}
-      <ConfirmModal
-        open={Boolean(appendPrompt)}
-        title="Yeni Bölümler Bulundu"
-        description={
-          appendPrompt
-            ? `Dosyada ${appendPrompt.chapters.length} bölüm bulundu (mevcut kitap: ${appendPrompt.book.totalChapters} bölüm).\n\nSadece mevcut bölüm sayısından sonraki ${appendPrompt.chapters.length - appendPrompt.book.totalChapters} yeni bölümü eklemek ister misiniz?`
-            : ''
-        }
-        confirmLabel="Sadece Yeni Bölümleri Ekle"
-        cancelLabel="Tümünü Sona Ekle"
-        onConfirm={() => {
-          if (!appendPrompt) return;
-          const { book, chapters, embeddedImages, lastScrapedChapterUrl } = appendPrompt;
-          setAppendPrompt(null);
-          void executeAppendChapters(
-            book.id,
-            chapters.slice(book.totalChapters),
-            embeddedImages,
-            lastScrapedChapterUrl
-          );
-        }}
-        onCancel={() => {
-          if (!appendPrompt) return;
-          const { book, chapters, embeddedImages, lastScrapedChapterUrl } = appendPrompt;
-          setAppendPrompt(null);
-          void executeAppendChapters(book.id, chapters, embeddedImages, lastScrapedChapterUrl);
-        }}
-        onDismiss={() => setAppendPrompt(null)}
       />
 
       {/* Missing & New Chapters Update Confirmation Modal */}

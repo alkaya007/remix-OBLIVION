@@ -124,7 +124,6 @@ interface BookDetailScreenProps {
   onAppendFile: (file: File) => void;
   onCheckNewChapters?: () => void;
   onDownloadPendingUpdates?: () => void;
-  onScanAndRepairTranslations?: () => Promise<void>;
   onOpenEditor: () => void;
   onContinueReading: () => void;
   onJumpToReaderTarget: (target: ReaderJumpTarget) => void;
@@ -200,7 +199,6 @@ export function BookDetailScreen({
   onAppendFile,
   onCheckNewChapters,
   onDownloadPendingUpdates,
-  onScanAndRepairTranslations,
   onOpenEditor,
   onContinueReading,
   onJumpToReaderTarget,
@@ -1633,9 +1631,6 @@ export function BookDetailScreen({
               onUpdateDetails={onUpdateDetails}
               onAfterScan={() => {
                 refreshTranslationStateFromDb();
-                if (onScanAndRepairTranslations) {
-                  // Kept for backward compatibility if parent hooks exist
-                }
               }}
               onShowToast={onShowToast}
             />

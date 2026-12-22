@@ -2369,7 +2369,6 @@ async function startServer() {
     '/api/scraper/jobs/:jobId/ack',
     scraperJobPollRateLimiter,
     requireOptionalAccessPin,
-    express.json({ limit: '16kb' }),
     (req, res) => {
       const jobId = String(req.params.jobId || '').trim();
       if (!VALID_SCRAPE_JOB_ID_RE.test(jobId)) {
@@ -2515,18 +2514,7 @@ async function startServer() {
     app.use(
       express.static(distPath, {
         setHeaders(res, filePath) {
-          const base = path.basename(filePath);
-          if (base === 'sw.js') {
-            res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-            res.setHeader('Service-Worker-Allowed', '/');
-          } else if (base === 'sw-assets.json') {
-            res.setHeader('Content-Type', 'application/json; charset=utf-8');
-            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-          } else if (base === 'manifest.json' || base === 'manifest.webmanifest') {
-            res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
-            res.setHeader('Cache-Control', 'no-cache');
-          } else if (base === 'index.html') {
+          if (path.basename(filePath) === 'index.html') {
             res.setHeader('Cache-Control', 'no-cache');
           }
         },

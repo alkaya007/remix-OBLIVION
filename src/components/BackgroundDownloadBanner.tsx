@@ -139,7 +139,7 @@ export function BackgroundDownloadBanner({
     }
   };
 
-  const handleCopyBookmarkletForJob = async (rec: DownloadJobRecord, _savedCount: number) => {
+  const handleCopyBookmarkletForJob = async (rec: DownloadJobRecord) => {
     const code = buildBookmarkletMiniLoader();
     let copied = false;
     try {
@@ -214,7 +214,7 @@ export function BackgroundDownloadBanner({
                 {isCloudflarePaused && (
                   <button
                     type="button"
-                    onClick={() => void handleCopyBookmarkletForJob(interrupted, counts.saved)}
+                    onClick={() => void handleCopyBookmarkletForJob(interrupted)}
                     className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-[0_0_12px_rgba(139,92,246,0.35)] transition-all whitespace-nowrap"
                   >
                     {isCopied ? (
