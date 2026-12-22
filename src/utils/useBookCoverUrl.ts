@@ -9,7 +9,7 @@ export interface BookCoverState {
   handleImageError: () => void;
 }
 
-const MAX_CACHED_COVERS = 400;
+const MAX_CACHED_COVERS = 120;
 const coverUrlCache = new Map<string, string>();
 const missingCoverIds = new Set<string>();
 const inFlightCoverLoads = new Map<string, Promise<string | null>>();

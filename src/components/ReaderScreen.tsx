@@ -264,7 +264,10 @@ export function ReaderScreen({
   const [retranslateStatusText, setRetranslateStatusText] = useState<string | null>(null);
   const [retranslateError, setRetranslateError] = useState<string | null>(null);
   const [forcedOriginalInstantActive, setForcedOriginalInstantActive] = useState(false);
-  const [chapterBlobUrls, setChapterBlobUrls] = useState<string[]>([]);
+  const activeChapterBlobUrlsRef = useRef<string[]>([]);
+  const adjacentChapterCacheRef = useRef<
+    Map<number, NonNullable<Awaited<ReturnType<typeof FenrirDB.getChapter>>>>
+  >(new Map());
 
   // Instant Translation ("Bu Sayfayı Çevir") ephemeral mode — never mutates IndexedDB isTranslated
   const [instantTranslateEnabled, setInstantTranslateEnabledState] = useState<boolean>(() =>
@@ -443,22 +446,65 @@ export function ReaderScreen({
     onThemeChange?.(readerTheme === 'oled');
   }, [onThemeChange, readerTheme]);
 
+  const replaceActiveChapterBlobUrls = useCallback((nextUrls: string[]) => {
+    const keepSet = new Set(nextUrls);
+    for (const oldUrl of activeChapterBlobUrlsRef.current) {
+      if (!keepSet.has(oldUrl)) {
+        try {
+          URL.revokeObjectURL(oldUrl);
+        } catch {
+          // Ignore already-revoked URL
+        }
+      }
+    }
+    activeChapterBlobUrlsRef.current = [...nextUrls];
+  }, []);
+
+  const appendActiveChapterBlobUrls = useCallback((extraUrls: string[]) => {
+    if (!extraUrls.length) return;
+    activeChapterBlobUrlsRef.current = [...activeChapterBlobUrlsRef.current, ...extraUrls];
+  }, []);
+
+  const pruneAdjacentChapterCache = useCallback((activeListIdx: number) => {
+    const list = chaptersListRef.current;
+    const allowedMetaIndices = new Set<number>();
+    const prevMeta = list[activeListIdx - 1];
+    const currMeta = list[activeListIdx];
+    const nextMeta = list[activeListIdx + 1];
+    if (prevMeta) allowedMetaIndices.add(prevMeta.index);
+    if (currMeta) allowedMetaIndices.add(currMeta.index);
+    if (nextMeta) allowedMetaIndices.add(nextMeta.index);
+
+    for (const cachedMetaIdx of Array.from(adjacentChapterCacheRef.current.keys())) {
+      if (!allowedMetaIndices.has(cachedMetaIdx)) {
+        adjacentChapterCacheRef.current.delete(cachedMetaIdx);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    adjacentChapterCacheRef.current.clear();
+  }, [book.id, chaptersList]);
+
   useEffect(() => {
     return () => {
       retranslateAbortRef.current?.abort();
       retranslateAbortRef.current = null;
       instantAbortRef.current?.abort();
       instantAbortRef.current = null;
+      adjacentChapterCacheRef.current.clear();
+      loadedChapterRef.current = null;
+      for (const url of activeChapterBlobUrlsRef.current) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // Ignore
+        }
+      }
+      activeChapterBlobUrlsRef.current = [];
       onBarsHiddenChange?.(false);
     };
   }, [onBarsHiddenChange]);
-
-  // Revoke any Blob ObjectURLs created for chapter images when chapter changes or component unmounts
-  useEffect(() => {
-    return () => {
-      chapterBlobUrls.forEach((url) => URL.revokeObjectURL(url));
-    };
-  }, [chapterBlobUrls]);
 
   // Passive 30s reading & TTS listening duration tracker (zero side effects on reader or TTS)
   useEffect(() => {
@@ -782,17 +828,21 @@ export function ReaderScreen({
       }
 
       const chapterMeta = list[chapterIndex];
-      let chapterData: Awaited<ReturnType<typeof FenrirDB.getChapter>> | undefined;
-      for (let attempt = 0; attempt < 4; attempt++) {
-        try {
-          chapterData = await FenrirDB.getChapter(book.id, chapterMeta.index);
-          if (chapterData) break;
-        } catch {
-          // Retry transient busy IndexedDB error
-        }
-        if (loadToken !== loadChapterTokenRef.current || unmountedRef.current) return;
-        if (attempt < 3) {
-          await new Promise((resolve) => window.setTimeout(resolve, 120 * (attempt + 1)));
+      let chapterData: Awaited<ReturnType<typeof FenrirDB.getChapter>> | undefined =
+        adjacentChapterCacheRef.current.get(chapterMeta.index);
+
+      if (!chapterData) {
+        for (let attempt = 0; attempt < 4; attempt++) {
+          try {
+            chapterData = await FenrirDB.getChapter(book.id, chapterMeta.index);
+            if (chapterData) break;
+          } catch {
+            // Retry transient busy IndexedDB error
+          }
+          if (loadToken !== loadChapterTokenRef.current || unmountedRef.current) return;
+          if (attempt < 3) {
+            await new Promise((resolve) => window.setTimeout(resolve, 120 * (attempt + 1)));
+          }
         }
       }
       if (loadToken !== loadChapterTokenRef.current || unmountedRef.current) return;
@@ -800,6 +850,9 @@ export function ReaderScreen({
         onShowToast('Bölüm içeriği yüklenemedi.', true);
         return;
       }
+
+      adjacentChapterCacheRef.current.set(chapterMeta.index, chapterData);
+      pruneAdjacentChapterCache(chapterIndex);
 
       const { html: sanitizedForRender, blobUrls: createdBlobUrls } =
         await resolveHtmlWithInternalImages(chapterData.content);
@@ -896,11 +949,11 @@ export function ReaderScreen({
       setChapterTitle(chapterData.title);
       setChapterHasOriginal(Boolean(chapterData.hasOriginalContent));
       setChapterIsPermanentlyTranslated(isPermTranslated);
-      setChapterBlobUrls(createdBlobUrls);
+      replaceActiveChapterBlobUrls(createdBlobUrls);
       setChapterHtml(sanitizedForRender);
       setScrollRatioState(restoreScrollRatio);
     },
-    [book.id, onShowToast]
+    [book.id, onShowToast, pruneAdjacentChapterCache, replaceActiveChapterBlobUrls]
   );
 
   const isInstantModeApplicable =
@@ -1043,7 +1096,7 @@ export function ReaderScreen({
           return;
         }
         if (resolved.blobUrls.length > 0) {
-          setChapterBlobUrls((prev) => [...prev, ...resolved.blobUrls]);
+          appendActiveChapterBlobUrls(resolved.blobUrls);
         }
         renderHtml = resolved.html;
       } else {
@@ -1105,6 +1158,33 @@ export function ReaderScreen({
     onShowToast
   ]);
 
+  // Lightly prefetch only the next adjacent chapter body (max 1 prev + current + 1 next in RAM)
+  useEffect(() => {
+    if (!chapterHtml) return;
+    const nextIdx = currentChapterIndex + 1;
+    const nextMeta = chaptersListRef.current[nextIdx];
+    if (!nextMeta || adjacentChapterCacheRef.current.has(nextMeta.index)) return;
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (cancelled || unmountedRef.current) return;
+      void FenrirDB.getChapter(book.id, nextMeta.index)
+        .then((nextChapter) => {
+          if (cancelled || unmountedRef.current || !nextChapter) return;
+          adjacentChapterCacheRef.current.set(nextMeta.index, nextChapter);
+          pruneAdjacentChapterCache(currentChapterIndexRef.current);
+        })
+        .catch(() => {
+          // Best-effort silent adjacent prefetch
+        });
+    }, 650);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [book.id, chapterHtml, currentChapterIndex, pruneAdjacentChapterCache]);
+
   // Pre-warm the next untranslated chapter in memory cache so next-chapter navigation & TTS switch seamlessly
   useEffect(() => {
     if (!instantTranslateEnabled || !chapterHtml) return;
@@ -1119,7 +1199,9 @@ export function ReaderScreen({
       if (cancelled || unmountedRef.current) return;
       void (async () => {
         try {
-          const nextChapter = await FenrirDB.getChapter(book.id, nextMeta.index);
+          const nextChapter =
+            adjacentChapterCacheRef.current.get(nextMeta.index) ||
+            (await FenrirDB.getChapter(book.id, nextMeta.index));
           if (cancelled || unmountedRef.current || !nextChapter) return;
           await prefetchInstantTranslation(book.id, nextChapter);
         } catch {
@@ -2006,7 +2088,10 @@ export function ReaderScreen({
       setInstantStatus('idle');
       setInstantError(null);
 
-      const updatedList = await FenrirDB.getBookChaptersList(book.id);
+      // Invalidate bounded adjacent cache so fresh retranslated content loads from IndexedDB
+      adjacentChapterCacheRef.current.delete(chapterMeta.index);
+
+      const updatedList = await FenrirDB.getBookChapterSummaries(book.id);
       if (updatedList.length > 0) {
         chaptersListRef.current = updatedList;
         onChaptersListUpdated?.(updatedList);

@@ -333,6 +333,11 @@ export default function App() {
   // Silently prefetch chapters metadata & current chapter preview while viewing BookDetailScreen
   // so left-swipe / "Okumaya Devam Et" renders real chapter text immediately and hands off with zero flash
   useEffect(() => {
+    if (screen === 'library') {
+      detailReaderPrefetchRef.current = null;
+      setDetailReaderPreview(null);
+      return;
+    }
     if (screen !== 'detail' || !detailBook) {
       return;
     }
@@ -341,7 +346,7 @@ export default function App() {
 
     void (async () => {
       try {
-        const chaptersList = await FenrirDB.getBookChaptersList(bookSnapshot.id);
+        const chaptersList = await FenrirDB.getBookChapterSummaries(bookSnapshot.id);
         if (cancelled || chaptersList.length === 0) return;
 
         const targetIdx = Math.min(
@@ -418,7 +423,7 @@ export default function App() {
 
   const loadLibrary = useCallback(async () => {
     try {
-      const list = await FenrirDB.getAllBooks();
+      const list = await FenrirDB.getBooksMetadata();
       setBooks(list);
       return list;
     } catch (err) {
@@ -577,7 +582,7 @@ export default function App() {
 
       void Promise.all([
         FenrirDB.getBook(event.bookId),
-        event.reordered ? FenrirDB.getBookChaptersList(event.bookId) : Promise.resolve(null)
+        event.reordered ? FenrirDB.getBookChapterSummaries(event.bookId) : Promise.resolve(null)
       ]).then(([freshBook, freshChaptersList]) => {
         if (!freshBook) return;
         setBooks((prev) =>
@@ -701,7 +706,7 @@ export default function App() {
       }
       void Promise.all([
         FenrirDB.getBook(event.bookId),
-        FenrirDB.getBookChaptersList(event.bookId)
+        FenrirDB.getBookChapterSummaries(event.bookId)
       ]).then(([freshBook, freshChapters]) => {
         if (!freshBook) return;
         if (freshBook.translationState?.status === 'completed') {
@@ -1514,7 +1519,7 @@ export default function App() {
         // Refresh fresh IndexedDB metadata silently in background
         void Promise.all([
           FenrirDB.getBook(bookId),
-          FenrirDB.getBookChaptersList(bookId)
+          FenrirDB.getBookChapterSummaries(bookId)
         ])
           .then(([freshBook, freshChapters]) => {
             if (freshBook && freshChapters && freshChapters.length > 0) {
@@ -1541,7 +1546,7 @@ export default function App() {
           try {
             const [fetchedBook, fetchedChapters] = await Promise.all([
               FenrirDB.getBook(bookId),
-              FenrirDB.getBookChaptersList(bookId)
+              FenrirDB.getBookChapterSummaries(bookId)
             ]);
             if (fetchedBook && fetchedChapters && fetchedChapters.length > 0) {
               book = fetchedBook;
@@ -2271,6 +2276,8 @@ export default function App() {
           recapServerAvailable={recapServerAvailable}
           translationJob={translationJob}
           onResumeTranslation={handleResumeTranslation}
+          onOpenBackup={() => setBackupModalOpen(true)}
+          onShowToast={showToast}
           onChangeFontSize={handleChangeFontSize}
           onRecapSettingChange={setRecapSettingEnabled}
           onClose={() => setSettingsModalOpen(false)}

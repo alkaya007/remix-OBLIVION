@@ -27,8 +27,13 @@ export interface FileSystemDirectoryHandleLike {
   requestPermission?: (descriptor?: FileSystemPermissionDescriptorLike) => Promise<PermissionState>;
 }
 
-export const SMART_BACKUP_FILENAME = 'oblivion-guncel-yedek.json';
-const SMART_BACKUP_TEMP_FILENAME = 'oblivion-guncel-yedek.json.tmp';
+export const SMART_BACKUP_FILENAME_GZ = 'oblivion-guncel-yedek.oblivion.gz';
+export const SMART_BACKUP_FILENAME_NDJSON = 'oblivion-guncel-yedek.oblivion.ndjson';
+export const SMART_BACKUP_FILENAME =
+  typeof CompressionStream !== 'undefined'
+    ? SMART_BACKUP_FILENAME_GZ
+    : SMART_BACKUP_FILENAME_NDJSON;
+const SMART_BACKUP_TEMP_FILENAME = 'oblivion-guncel-yedek.tmp';
 
 export function isFileSystemBackupSupported(): boolean {
   return (
@@ -77,12 +82,24 @@ export async function ensureDirectoryReadWritePermission(
 
 async function verifyWrittenBackupFile(
   fileHandle: FileSystemFileHandleLike,
-  expectedSize: number
+  expectedSize: number,
+  targetFilename: string
 ): Promise<void> {
   const file = await fileHandle.getFile();
   if (file.size !== expectedSize || file.size < 2) {
     throw new Error('Yedek dosyası boyut doğrulamasından geçemedi.');
   }
+
+  const headBytes = new Uint8Array(await file.slice(0, Math.min(4, file.size)).arrayBuffer());
+  const isGzip = headBytes.length >= 2 && headBytes[0] === 0x1f && headBytes[1] === 0x8b;
+  if (targetFilename.toLowerCase().endsWith('.gz')) {
+    if (!isGzip) {
+      throw new Error('Yazılan sıkıştırılmış yedek dosyası Gzip bütünlük doğrulamasından geçemedi.');
+    }
+    return;
+  }
+
+  if (isGzip) return;
 
   const headText = await file.slice(0, Math.min(64, file.size)).text();
   const tailText = await file.slice(Math.max(0, file.size - 16), file.size).text();
@@ -114,8 +131,8 @@ export async function writeVerifiedBackupToDirectory(
     throw err;
   }
 
-  // 2. Verify temporary file size and JSON envelope before replacing the target file
-  await verifyWrittenBackupFile(tempHandle, blob.size);
+  // 2. Verify temporary file size and envelope (Gzip or JSON/NDJSON) before replacing the target file
+  await verifyWrittenBackupFile(tempHandle, blob.size, targetFilename);
 
   // 3. Atomically replace or overwrite target file
   let movedDirectly = false;
@@ -133,11 +150,11 @@ export async function writeVerifiedBackupToDirectory(
     const targetWritable = await targetHandle.createWritable({ keepExistingData: false });
     await targetWritable.write(blob);
     await targetWritable.close();
-    await verifyWrittenBackupFile(targetHandle, blob.size);
+    await verifyWrittenBackupFile(targetHandle, blob.size, targetFilename);
     await dirHandle.removeEntry(SMART_BACKUP_TEMP_FILENAME).catch(() => {});
     return;
   }
 
   const verifiedTarget = await dirHandle.getFileHandle(targetFilename, { create: false });
-  await verifyWrittenBackupFile(verifiedTarget, blob.size);
+  await verifyWrittenBackupFile(verifiedTarget, blob.size, targetFilename);
 }

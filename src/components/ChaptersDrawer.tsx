@@ -1,8 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { BookOpen, Check, CheckCircle2, Circle, Compass, Search, X } from 'lucide-react';
+import {
+  BookOpen,
+  Check,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Circle,
+  Compass,
+  Search,
+  X
+} from 'lucide-react';
 import type { ChapterMeta } from '../types';
 
 type ChapterFilter = 'all' | 'unread' | 'read';
+
+const DRAWER_CHAPTERS_PER_PAGE = 100;
 
 interface ChaptersDrawerProps {
   open: boolean;
@@ -27,7 +39,12 @@ export function ChaptersDrawer({
 }: ChaptersDrawerProps) {
   const [filter, setFilter] = useState<ChapterFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [pageIndex, setPageIndex] = useState<number>(() =>
+    Math.floor(Math.max(0, currentChapterIndex) / DRAWER_CHAPTERS_PER_PAGE)
+  );
+  const [searchVisibleLimit, setSearchVisibleLimit] = useState<number>(DRAWER_CHAPTERS_PER_PAGE);
   const activeItemRef = useRef<HTMLLIElement>(null);
+  const listRef = useRef<HTMLUListElement>(null);
   const asideRef = useRef<HTMLElement>(null);
   const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
 
@@ -61,13 +78,50 @@ export function ChaptersDrawer({
     });
   }, [chapters, filter, readSet, searchQuery]);
 
+  const isSearchActive = searchQuery.trim().length > 0;
+  const totalPages = Math.max(1, Math.ceil(filteredChapters.length / DRAWER_CHAPTERS_PER_PAGE));
+  const safePageIndex = Math.max(0, Math.min(pageIndex, totalPages - 1));
+
+  const activePosInFiltered = useMemo(() => {
+    return filteredChapters.findIndex((ch) => ch.index === currentChapterIndex);
+  }, [currentChapterIndex, filteredChapters]);
+
+  const activePageInFiltered =
+    activePosInFiltered >= 0
+      ? Math.floor(activePosInFiltered / DRAWER_CHAPTERS_PER_PAGE)
+      : -1;
+
+  const visibleChapters = useMemo(() => {
+    if (isSearchActive) {
+      return filteredChapters.slice(0, searchVisibleLimit);
+    }
+    const start = safePageIndex * DRAWER_CHAPTERS_PER_PAGE;
+    return filteredChapters.slice(start, start + DRAWER_CHAPTERS_PER_PAGE);
+  }, [filteredChapters, isSearchActive, safePageIndex, searchVisibleLimit]);
+
+  useEffect(() => {
+    setSearchVisibleLimit(DRAWER_CHAPTERS_PER_PAGE);
+  }, [searchQuery, filter]);
+
   useEffect(() => {
     if (!open) return;
+    if (!isSearchActive && activePosInFiltered >= 0) {
+      setPageIndex(Math.floor(activePosInFiltered / DRAWER_CHAPTERS_PER_PAGE));
+    } else if (!isSearchActive) {
+      setPageIndex(0);
+    }
     const timer = window.setTimeout(() => {
       activeItemRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-    }, 80);
+    }, 90);
     return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+
+  const handleChangePage = (nextPage: number) => {
+    const clamped = Math.max(0, Math.min(totalPages - 1, nextPage));
+    setPageIndex(clamped);
+    listRef.current?.scrollTo({ top: 0, behavior: 'auto' });
+  };
 
   // Passive swipe-right-to-close gesture on the drawer
   useEffect(() => {
@@ -80,7 +134,7 @@ export function ChaptersDrawer({
         return;
       }
       const target = e.target as HTMLElement | null;
-      if (target && target.closest('input, textarea')) {
+      if (target && target.closest('input, textarea, select')) {
         swipeStartRef.current = null;
         return;
       }
@@ -129,7 +183,7 @@ export function ChaptersDrawer({
     >
       <aside
         ref={asideRef}
-        className={`fixed top-0 bottom-0 right-0 w-[86%] max-w-[380px] bg-[#12101E]/96 cream:bg-[#FBF7F0]/98 backdrop-blur-xl border-l border-[#2A2442] cream:border-[#E2D8C8] flex flex-col shadow-2xl pt-[var(--safe-top)] pb-[var(--safe-bottom)] transition-transform duration-250 ease-out ${
+        className={`fixed top-0 bottom-0 right-0 w-[86%] max-w-[380px] bg-[#12101E]/96 cream:bg-[#FBF7F0]/98 neon-green:bg-[#0B120F]/98 backdrop-blur-xl border-l border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/25 flex flex-col shadow-2xl pt-[var(--safe-top)] pb-[var(--safe-bottom)] transition-transform duration-250 ease-out ${
           open ? 'translate-x-0' : 'translate-x-full'
         }`}
       >
@@ -155,7 +209,7 @@ export function ChaptersDrawer({
         </div>
 
         {/* Progress & Filter Controls */}
-        <div className="px-4 py-3 border-b border-[#2A2442] space-y-3 shrink-0 bg-[#0D0B16]/85">
+        <div className="px-4 py-3 border-b border-[#2A2442] space-y-2.5 shrink-0 bg-[#0D0B16]/85">
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-xs text-[#94A3B8] tabular-nums">
               <span>Okuma İlerlemesi</span>
@@ -203,7 +257,10 @@ export function ChaptersDrawer({
               type="button"
               role="tab"
               aria-selected={filter === 'all'}
-              onClick={() => setFilter('all')}
+              onClick={() => {
+                setFilter('all');
+                setPageIndex(Math.floor(Math.max(0, currentChapterIndex) / DRAWER_CHAPTERS_PER_PAGE));
+              }}
               className={`min-h-[36px] px-2 py-1 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
                 filter === 'all'
                   ? 'bg-[#8B5CF6]/25 border border-[#8B5CF6]/45 text-[#E2E8F0]'
@@ -216,7 +273,10 @@ export function ChaptersDrawer({
               type="button"
               role="tab"
               aria-selected={filter === 'unread'}
-              onClick={() => setFilter('unread')}
+              onClick={() => {
+                setFilter('unread');
+                setPageIndex(0);
+              }}
               className={`min-h-[36px] px-2 py-1 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
                 filter === 'unread'
                   ? 'bg-[#8B5CF6]/25 border border-[#8B5CF6]/45 text-[#E2E8F0]'
@@ -229,7 +289,10 @@ export function ChaptersDrawer({
               type="button"
               role="tab"
               aria-selected={filter === 'read'}
-              onClick={() => setFilter('read')}
+              onClick={() => {
+                setFilter('read');
+                setPageIndex(0);
+              }}
               className={`min-h-[36px] px-2 py-1 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
                 filter === 'read'
                   ? 'bg-emerald-500/20 border border-emerald-500/40 text-emerald-300'
@@ -239,6 +302,57 @@ export function ChaptersDrawer({
               Okunan ({readCount})
             </button>
           </div>
+
+          {!isSearchActive && totalPages > 1 && (
+            <div className="flex items-center justify-between gap-1.5">
+              <button
+                type="button"
+                disabled={safePageIndex <= 0}
+                onClick={() => handleChangePage(safePageIndex - 1)}
+                aria-label="Önceki bölüm sayfası"
+                className="min-h-[32px] px-2 rounded-lg bg-[#1A172B] hover:bg-[#231F3A] disabled:opacity-35 border border-[#2A2442] text-[11px] font-semibold text-[#E2E8F0] inline-flex items-center gap-0.5 shrink-0"
+              >
+                <ChevronLeft className="w-3.5 h-3.5 text-[#A855F7]" aria-hidden="true" />
+                <span>Önceki</span>
+              </button>
+
+              <select
+                aria-label="Bölüm aralığı seçin"
+                value={safePageIndex}
+                onChange={(e) => handleChangePage(Number(e.target.value))}
+                className="min-h-[32px] flex-1 min-w-0 px-2 rounded-lg bg-[#09080E] border border-[#2A2442] text-[11px] font-semibold text-[#E2E8F0] text-center tabular-nums outline-none"
+              >
+                {Array.from({ length: totalPages }, (_, idx) => {
+                  const firstCh = filteredChapters[idx * DRAWER_CHAPTERS_PER_PAGE];
+                  const lastCh =
+                    filteredChapters[
+                      Math.min(filteredChapters.length - 1, (idx + 1) * DRAWER_CHAPTERS_PER_PAGE - 1)
+                    ];
+                  const fromNo = firstCh ? firstCh.index + 1 : idx * DRAWER_CHAPTERS_PER_PAGE + 1;
+                  const toNo = lastCh
+                    ? lastCh.index + 1
+                    : Math.min(filteredChapters.length, (idx + 1) * DRAWER_CHAPTERS_PER_PAGE);
+                  return (
+                    <option key={idx} value={idx}>
+                      {fromNo}–{toNo}
+                      {idx === activePageInFiltered ? ' ★' : ''}
+                    </option>
+                  );
+                })}
+              </select>
+
+              <button
+                type="button"
+                disabled={safePageIndex >= totalPages - 1}
+                onClick={() => handleChangePage(safePageIndex + 1)}
+                aria-label="Sonraki bölüm sayfası"
+                className="min-h-[32px] px-2 rounded-lg bg-[#1A172B] hover:bg-[#231F3A] disabled:opacity-35 border border-[#2A2442] text-[11px] font-semibold text-[#E2E8F0] inline-flex items-center gap-0.5 shrink-0"
+              >
+                <span>Sonraki</span>
+                <ChevronRight className="w-3.5 h-3.5 text-[#A855F7]" aria-hidden="true" />
+              </button>
+            </div>
+          )}
 
           <div className="flex items-center justify-between text-[11px] text-[#94A3B8]">
             <span className="inline-flex items-center gap-1.5 text-[#C4B5FD]">
@@ -256,106 +370,125 @@ export function ChaptersDrawer({
           </div>
         </div>
 
-        {/* Chapters List */}
-        <ul className="flex-1 overflow-y-auto p-2 space-y-1">
-          {filteredChapters.length === 0 ? (
+        {/* Chapters List (Capped to 100 rows per page for 10,000+ chapter speed) */}
+        <ul ref={listRef} className="flex-1 overflow-y-auto p-2 space-y-1">
+          {visibleChapters.length === 0 ? (
             <li className="py-12 px-4 text-center text-sm text-[#94A3B8]">
-              {filter === 'read'
+              {isSearchActive
+                ? `"${searchQuery.trim()}" ile eşleşen bölüm bulunamadı.`
+                : filter === 'read'
                 ? 'Henüz okundu olarak işaretlenmiş bölüm yok.'
                 : 'Tüm bölümler okunmuş görünüyor.'}
             </li>
           ) : (
-            filteredChapters.map((ch) => {
-              const isCurrent = ch.index === currentChapterIndex;
-              const isRead = readSet.has(ch.index);
-              const isTranslated =
-                ch.status === 'translated' ||
-                ch.translationStatus === 'translated' ||
-                Boolean(ch.isTranslated);
+            <>
+              {visibleChapters.map((ch) => {
+                const isCurrent = ch.index === currentChapterIndex;
+                const isRead = readSet.has(ch.index);
+                const isTranslated =
+                  ch.status === 'translated' ||
+                  ch.translationStatus === 'translated' ||
+                  Boolean(ch.isTranslated);
 
-              let rowClasses =
-                'bg-transparent hover:bg-[#1A172B]/80 border-transparent text-[#CBD5E1]';
-              let indexClasses = 'text-[#64748B]';
+                let rowClasses =
+                  'bg-transparent hover:bg-[#1A172B]/80 border-transparent text-[#CBD5E1]';
+                let indexClasses = 'text-[#64748B]';
 
-              if (isCurrent) {
-                rowClasses =
-                  'bg-[#8B5CF6]/20 hover:bg-[#8B5CF6]/25 border-[#8B5CF6]/55 text-[#E2E8F0] font-semibold shadow-[0_0_14px_rgba(139,92,246,0.2)]';
-                indexClasses = 'text-[#C4B5FD] font-semibold';
-              } else if (isRead) {
-                rowClasses =
-                  'bg-emerald-500/10 hover:bg-emerald-500/16 border-emerald-500/20 text-emerald-300 font-medium';
-                indexClasses = 'text-emerald-400 font-semibold';
-              }
+                if (isCurrent) {
+                  rowClasses =
+                    'bg-[#8B5CF6]/20 hover:bg-[#8B5CF6]/25 border-[#8B5CF6]/55 text-[#E2E8F0] font-semibold shadow-[0_0_14px_rgba(139,92,246,0.2)]';
+                  indexClasses = 'text-[#C4B5FD] font-semibold';
+                } else if (isRead) {
+                  rowClasses =
+                    'bg-emerald-500/10 hover:bg-emerald-500/16 border-emerald-500/20 text-emerald-300 font-medium';
+                  indexClasses = 'text-emerald-400 font-semibold';
+                }
 
-              return (
-                <li
-                  key={ch.index}
-                  ref={isCurrent ? activeItemRef : undefined}
-                  className={`rounded-xl border transition-colors flex items-center gap-1 min-h-[48px] ${rowClasses}`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClose();
-                      if (!isCurrent) {
-                        onSelectChapter(ch.index);
+                return (
+                  <li
+                    key={ch.index}
+                    ref={isCurrent ? activeItemRef : undefined}
+                    className={`rounded-xl border transition-colors flex items-center gap-1 min-h-[48px] ${rowClasses}`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        if (!isCurrent) {
+                          onSelectChapter(ch.index);
+                        }
+                      }}
+                      className="flex-1 min-w-0 min-h-[48px] px-3 py-2.5 flex items-center gap-2.5 text-left"
+                    >
+                      <span className={`text-xs min-w-[28px] tabular-nums ${indexClasses}`}>
+                        {ch.index + 1}
+                      </span>
+
+                      <span className="flex-1 truncate text-sm">{ch.title}</span>
+
+                      <span className="inline-flex items-center gap-1.5 shrink-0">
+                        {isTranslated && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/12 border border-emerald-500/35 text-[10px] font-semibold text-emerald-300">
+                            TR
+                          </span>
+                        )}
+                        {isCurrent && (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#C4B5FD]">
+                            <BookOpen className="w-3.5 h-3.5 text-[#A855F7]" aria-hidden="true" />
+                            <span>Okunuyor</span>
+                          </span>
+                        )}
+                        {!isCurrent && isRead && (
+                          <span className="text-[11px] font-medium text-emerald-400/90">
+                            Okundu
+                          </span>
+                        )}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleChapterRead(ch.index, !isRead);
+                      }}
+                      title={isRead ? 'Okunmadı olarak işaretle' : 'Okundu olarak işaretle'}
+                      aria-label={
+                        isRead
+                          ? `${ch.title} bölümünü okunmadı olarak işaretle`
+                          : `${ch.title} bölümünü okundu olarak işaretle`
                       }
-                    }}
-                    className="flex-1 min-w-0 min-h-[48px] px-3 py-2.5 flex items-center gap-2.5 text-left"
-                  >
-                    <span className={`text-xs min-w-[28px] tabular-nums ${indexClasses}`}>
-                      {ch.index + 1}
-                    </span>
-
-                    <span className="flex-1 truncate text-sm">{ch.title}</span>
-
-                    <span className="inline-flex items-center gap-1.5 shrink-0">
-                      {isTranslated && (
-                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/12 border border-emerald-500/35 text-[10px] font-semibold text-emerald-300">
-                          TR
-                        </span>
+                      className={`min-h-[44px] min-w-[44px] mr-0.5 rounded-lg flex items-center justify-center transition-colors shrink-0 ${
+                        isRead
+                          ? 'text-emerald-400 hover:bg-emerald-500/20'
+                          : 'text-[#64748B] hover:text-emerald-400 hover:bg-[#1A172B]'
+                      }`}
+                    >
+                      {isRead ? (
+                        <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
+                      ) : (
+                        <Circle className="w-4 h-4" aria-hidden="true" />
                       )}
-                      {isCurrent && (
-                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#C4B5FD]">
-                          <BookOpen className="w-3.5 h-3.5 text-[#A855F7]" aria-hidden="true" />
-                          <span>Okunuyor</span>
-                        </span>
-                      )}
-                      {!isCurrent && isRead && (
-                        <span className="text-[11px] font-medium text-emerald-400/90">
-                          Okundu
-                        </span>
-                      )}
-                    </span>
-                  </button>
+                    </button>
+                  </li>
+                );
+              })}
 
+              {isSearchActive && filteredChapters.length > visibleChapters.length && (
+                <li className="pt-2 pb-1 text-center">
                   <button
                     type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onToggleChapterRead(ch.index, !isRead);
-                    }}
-                    title={isRead ? 'Okunmadı olarak işaretle' : 'Okundu olarak işaretle'}
-                    aria-label={
-                      isRead
-                        ? `${ch.title} bölümünü okunmadı olarak işaretle`
-                        : `${ch.title} bölümünü okundu olarak işaretle`
+                    onClick={() =>
+                      setSearchVisibleLimit((prev) => prev + DRAWER_CHAPTERS_PER_PAGE)
                     }
-                    className={`min-h-[44px] min-w-[44px] mr-0.5 rounded-lg flex items-center justify-center transition-colors shrink-0 ${
-                      isRead
-                        ? 'text-emerald-400 hover:bg-emerald-500/20'
-                        : 'text-[#64748B] hover:text-emerald-400 hover:bg-[#1A172B]'
-                    }`}
+                    className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-[#8B5CF6]/20 hover:bg-[#8B5CF6]/30 border border-[#8B5CF6]/45 text-xs font-semibold text-[#E2E8F0] tabular-nums"
                   >
-                    {isRead ? (
-                      <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
-                    ) : (
-                      <Circle className="w-4 h-4" aria-hidden="true" />
-                    )}
+                    Daha fazla göster (+{DRAWER_CHAPTERS_PER_PAGE} · Kalan{' '}
+                    {(filteredChapters.length - visibleChapters.length).toLocaleString('tr-TR')})
                   </button>
                 </li>
-              );
-            })
+              )}
+            </>
           )}
         </ul>
 
@@ -366,9 +499,13 @@ export function ChaptersDrawer({
             onClick={() => {
               setFilter('all');
               setSearchQuery('');
+              const targetIdx = chapters.findIndex((c) => c.index === currentChapterIndex);
+              if (targetIdx >= 0) {
+                setPageIndex(Math.floor(targetIdx / DRAWER_CHAPTERS_PER_PAGE));
+              }
               window.setTimeout(() => {
                 activeItemRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-              }, 30);
+              }, 45);
             }}
             className="min-h-[40px] flex-1 px-3 py-1.5 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] border border-[#2A2442] text-xs font-medium text-[#E2E8F0] inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
           >

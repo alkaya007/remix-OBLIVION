@@ -4,6 +4,7 @@ import {
   Bell,
   CheckCircle2,
   Database,
+  DatabaseBackup,
   HardDrive,
   Headphones,
   KeyRound,
@@ -22,7 +23,8 @@ import {
   Trash2,
   Type,
   Volume2,
-  X
+  X,
+  Zap
 } from 'lucide-react';
 import {
   DAILY_REFERENCE_REQUEST_LIMIT,
@@ -65,6 +67,8 @@ import {
   saveAutoRadarOnStartupEnabled
 } from '../services/updateRadar';
 import { apiFetch, buildApiHeaders } from '../utils/apiAuth';
+import { triggerJsonDownload } from '../utils/chapterEditorUtils';
+import { exportQuickProgressBackupBlob, isNativeGzipSupported } from '../services/libraryBackup';
 import { useAppTheme, type AppTheme } from '../utils/theme';
 import { PWAInstallButton } from './PWAInstallButton';
 import type { StorageOverview } from '../types';
@@ -120,6 +124,8 @@ interface SettingsModalProps {
   recapServerAvailable: boolean;
   translationJob?: TranslationJob | null;
   onResumeTranslation?: (bookId: string) => void;
+  onOpenBackup?: () => void;
+  onShowToast?: (message: string, isError?: boolean) => void;
   onChangeFontSize: (delta: number) => void;
   onRecapSettingChange: (enabled: boolean) => void;
   onRecapIntroSettingChange?: (enabled: boolean) => void;
@@ -231,6 +237,8 @@ export function SettingsModal({
   recapServerAvailable,
   translationJob = null,
   onResumeTranslation,
+  onOpenBackup,
+  onShowToast,
   onChangeFontSize,
   onRecapSettingChange,
   onRecapIntroSettingChange,
@@ -300,6 +308,8 @@ export function SettingsModal({
   const [hasWaitingSwUpdate, setHasWaitingSwUpdate] = useState<boolean>(false);
   const [applyingSwUpdate, setApplyingSwUpdate] = useState<boolean>(false);
   const [refreshingApp, setRefreshingApp] = useState<boolean>(false);
+  const [exportingQuickBackup, setExportingQuickBackup] = useState<boolean>(false);
+  const [quickBackupNotice, setQuickBackupNotice] = useState<string | null>(null);
 
   const fetchPoolStatus = useCallback(async () => {
     try {
@@ -553,6 +563,27 @@ export function SettingsModal({
 
     triggerSingleReload();
   }, [applyingSwUpdate, refreshingApp]);
+
+  const handleQuickProgressBackup = useCallback(async () => {
+    if (exportingQuickBackup) return;
+    setExportingQuickBackup(true);
+    setQuickBackupNotice(null);
+    try {
+      const result = await exportQuickProgressBackupBlob();
+      triggerJsonDownload(result.blob, result.filename);
+      const kb = Math.max(1, Math.round(result.blob.size / 1024));
+      const msg = `Hızlı ilerleme yedeği indirildi (${result.bookCount} kitap · ${kb} KB).`;
+      setQuickBackupNotice(msg);
+      onShowToast?.(msg);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Hızlı ilerleme yedeği oluşturulamadı.';
+      setQuickBackupNotice(msg);
+      onShowToast?.(msg, true);
+    } finally {
+      setExportingQuickBackup(false);
+    }
+  }, [exportingQuickBackup, onShowToast]);
 
   // Keep GlobalTts chime toggle synced without violating Rules of Hooks
   useEffect(() => {
@@ -1651,6 +1682,66 @@ export function SettingsModal({
                     )}
                   </div>
                 )}
+
+              {/* Compact Backup & Quick Progress Backup Card */}
+              <div
+                className={`rounded-xl border p-3.5 space-y-2.5 ${
+                  isOledTheme
+                    ? 'bg-[#08070D] border-[#1E1A2D]'
+                    : 'bg-[#0D0B16]/85 cream:bg-[#F3EDE2] neon-green:bg-[#0A110E] border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/24'
+                }`}
+              >
+                <div className="space-y-0.5">
+                  <div className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]">
+                    <DatabaseBackup
+                      className="w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span>Yedekleme ve Hızlı İlerleme Yedeği</span>
+                  </div>
+                  <p className="text-[11px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696] leading-snug">
+                    Yalnızca kaldığınız yerleri, yer imlerini, istatistikleri ve ayarları (&lt; 1 MB)
+                    hızla yedekleyin veya akışlı {isNativeGzipSupported() ? '.oblivion.gz' : '.ndjson'}{' '}
+                    tam yedek panelini açın.
+                  </p>
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <button
+                    type="button"
+                    disabled={exportingQuickBackup}
+                    onClick={() => void handleQuickProgressBackup()}
+                    className="min-h-[40px] flex-1 px-3 py-2 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] cream:bg-[#FFFFFF] cream:hover:bg-[#EFE7D9] neon-green:bg-[#13201A] neon-green:hover:bg-[#1A2B23] border border-[#8B5CF6]/45 cream:border-[#7C3AED]/40 neon-green:border-[#00E676]/35 disabled:opacity-50 text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    {exportingQuickBackup ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#C4B5FD] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0" />
+                    ) : (
+                      <Zap className="w-3.5 h-3.5 text-amber-400 cream:text-amber-600 neon-green:text-[#00E676] shrink-0" />
+                    )}
+                    <span>Hızlı Yedek (Sadece İlerleme &amp; Ayarlar)</span>
+                  </button>
+
+                  {onOpenBackup && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenBackup();
+                      }}
+                      className="min-h-[40px] px-3 py-2 rounded-xl bg-[#8B5CF6]/20 hover:bg-[#8B5CF6]/30 cream:bg-[#7C3AED]/14 cream:hover:bg-[#7C3AED]/22 neon-green:bg-[#00E676]/16 neon-green:hover:bg-[#00E676]/24 border border-[#8B5CF6]/45 cream:border-[#7C3AED]/40 neon-green:border-[#00E676]/40 text-xs font-semibold text-[#E2E8F0] cream:text-[#5B21B6] neon-green:text-[#00E676] inline-flex items-center justify-center gap-1.5 transition-colors shrink-0"
+                    >
+                      <DatabaseBackup className="w-3.5 h-3.5 shrink-0" />
+                      <span>Tam Yedek / Geri Yükle</span>
+                    </button>
+                  )}
+                </div>
+
+                {quickBackupNotice && (
+                  <p className="text-[11px] text-emerald-300 cream:text-emerald-700 neon-green:text-[#00E676]">
+                    {quickBackupNotice}
+                  </p>
+                )}
+              </div>
 
               <PWAInstallButton variant="card" />
 

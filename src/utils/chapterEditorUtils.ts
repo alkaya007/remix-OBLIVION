@@ -457,5 +457,5 @@ export function triggerJsonDownload(payload: string | Blob, filename: string): v
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  window.setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
