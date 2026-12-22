@@ -21,6 +21,7 @@ import {
   getBookGlossary,
   GLOSSARY_CATEGORY_LABELS,
   saveBookGlossary,
+  subscribeBookGlossary,
   updateGlossaryEntry,
   upsertGlossaryEntries,
   type BookGlossary,
@@ -107,20 +108,63 @@ export function AutoGlossaryModal({
   const [manualCategory, setManualCategory] = useState<GlossaryCategory>('character');
 
   const scanAbortRef = useRef<AbortController | null>(null);
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   const totalChapters = chapters.length;
 
+  // Subscribe to background glossary updates while modal is open
   useEffect(() => {
     if (!open) return;
     setGlossary(getBookGlossary(bookId));
+    return subscribeBookGlossary((changedBookId) => {
+      if (!changedBookId || changedBookId === bookId) {
+        setGlossary(getBookGlossary(bookId));
+      }
+    });
+  }, [open, bookId]);
+
+  // Reset book-scoped inputs & staged preview terms whenever switching books
+  useEffect(() => {
+    setGlossary(getBookGlossary(bookId));
+    setPreviewTerms([]);
+    setSearchQuery('');
+    setCategoryFilter('all');
+    setManualOriginal('');
+    setManualTranslated('');
+    setManualCategory('character');
+    setEditingId(null);
+    setEditOriginal('');
+    setEditTranslated('');
+    setEditCategory('character');
+    setScanError(null);
+    setScanNote(null);
+    setCustomStart('1');
+  }, [bookId]);
+
+  // Clear transient notices and active edit when opening the modal (independent of totalChapters)
+  useEffect(() => {
+    if (!open) return;
     setScanError(null);
     setScanNote(null);
     setEditingId(null);
-    if (totalChapters > 0) {
-      setCustomEnd(String(Math.min(5, totalChapters)));
-    }
-  }, [open, bookId, totalChapters]);
+  }, [open, bookId]);
 
+  // Keep customEnd clamped to totalChapters without ever disturbing editingId or active edits
+  useEffect(() => {
+    if (!open || totalChapters <= 0) return;
+    setCustomEnd((prev) => {
+      const parsed = Number.parseInt(prev, 10);
+      if (!Number.isFinite(parsed) || parsed <= 0 || parsed > totalChapters) {
+        return String(Math.min(5, totalChapters));
+      }
+      return prev;
+    });
+  }, [open, totalChapters]);
+
+  // Abort active scan ONLY when modal closes, bookId changes, or component unmounts
   useEffect(() => {
     if (!open) {
       scanAbortRef.current?.abort();
@@ -130,29 +174,40 @@ export function AutoGlossaryModal({
       return;
     }
 
+    return () => {
+      scanAbortRef.current?.abort();
+      scanAbortRef.current = null;
+      setScanning(false);
+      setScanProgress(null);
+    };
+  }, [open, bookId]);
+
+  // Escape key handler using stable onCloseRef (never tears down scan on parent re-renders)
+  useEffect(() => {
+    if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
-      scanAbortRef.current?.abort();
-      scanAbortRef.current = null;
     };
-  }, [open, onClose]);
+  }, [open]);
 
   const handleToggleEnabled = () => {
-    const next: BookGlossary = { ...glossary, enabled: !glossary.enabled };
+    const fresh = getBookGlossary(bookId);
+    const next: BookGlossary = { ...fresh, enabled: !fresh.enabled };
     saveBookGlossary(bookId, next);
     setGlossary(next);
   };
 
   const handleToggleAutoExtract = () => {
+    const fresh = getBookGlossary(bookId);
     const next: BookGlossary = {
-      ...glossary,
-      autoExtractAfterTranslate: !glossary.autoExtractAfterTranslate
+      ...fresh,
+      autoExtractAfterTranslate: !fresh.autoExtractAfterTranslate
     };
     saveBookGlossary(bookId, next);
     setGlossary(next);
@@ -210,7 +265,8 @@ export function AutoGlossaryModal({
     scanAbortRef.current = controller;
     setScanning(true);
 
-    const existingKeys = new Set(glossary.entries.map((e) => e.original.toLowerCase()));
+    const freshGlossary = getBookGlossary(bookId);
+    const existingKeys = new Set(freshGlossary.entries.map((e) => e.original.toLowerCase()));
     const discoveredMap = new Map<string, PreviewCandidate>();
     // Preserve any already-staged preview terms not yet added
     previewTerms.forEach((t) => discoveredMap.set(t.key, t));
@@ -250,7 +306,7 @@ export function AutoGlossaryModal({
           const found = await extractGlossaryFromChapter({
             originalContent,
             translatedContent,
-            existingEntries: glossary.entries,
+            existingEntries: freshGlossary.entries,
             signal: controller.signal,
             throwOnError: true
           });

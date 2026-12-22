@@ -210,30 +210,65 @@ function orientIncomingChronologically<T extends { chapterNumber: number | null 
   return items;
 }
 
-async function inlineEmbeddedImagesForIncomingChapters(
+const INTERNAL_IMAGE_REF_RE = /(?:oblivion-img|fenrir-img):\/\/([a-zA-Z0-9._-]+)/g;
+
+function prepareEmbeddedImagesForIncomingChapters(
+  targetBookId: string,
   chapters: IncomingMergeChapter[],
   embeddedImages?: Array<{ id: string; blob: Blob; mimeType: string }>
-): Promise<IncomingMergeChapter[]> {
-  if (!embeddedImages || embeddedImages.length === 0) return chapters;
+): {
+  chapters: IncomingMergeChapter[];
+  preparedAssetsByNewId: Map<string, { id: string; blob: Blob; mimeType: string }>;
+} {
+  const preparedAssetsByNewId = new Map<string, { id: string; blob: Blob; mimeType: string }>();
+  if (!embeddedImages || embeddedImages.length === 0) {
+    return { chapters, preparedAssetsByNewId };
+  }
 
-  const dataUrlMap = new Map<string, string>();
+  const incomingById = new Map<string, { id: string; blob: Blob; mimeType: string }>();
   for (const img of embeddedImages) {
-    try {
-      const dataUrl = await FenrirDB.blobToDataUrl(img.blob);
-      if (dataUrl) dataUrlMap.set(img.id, dataUrl);
-    } catch {
-      // Ignore single image conversion errors
+    if (img?.id && img.blob) {
+      incomingById.set(img.id, img);
     }
   }
-  if (dataUrlMap.size === 0) return chapters;
+  if (incomingById.size === 0) {
+    return { chapters, preparedAssetsByNewId };
+  }
 
-  return chapters.map((ch) => {
-    if (!ch.content || !ch.content.includes('fenrir-img://')) return ch;
-    const replaced = ch.content.replace(/fenrir-img:\/\/([a-zA-Z0-9._-]+)/g, (full, id) => {
-      return dataUrlMap.get(id) || full;
+  const safeBookPrefix = targetBookId.replace(/[^a-zA-Z0-9_-]/g, '_') || 'book';
+  const mergeStamp = Date.now().toString(36);
+  const oldToNewId = new Map<string, string>();
+  let seq = 0;
+
+  const rewrittenChapters = chapters.map((ch) => {
+    if (
+      !ch.content ||
+      (!ch.content.includes('oblivion-img://') && !ch.content.includes('fenrir-img://'))
+    ) {
+      return ch;
+    }
+
+    const replaced = ch.content.replace(INTERNAL_IMAGE_REF_RE, (full, rawId: string) => {
+      const asset = incomingById.get(rawId);
+      if (!asset) return full;
+
+      let newId = oldToNewId.get(rawId);
+      if (!newId) {
+        newId = `${safeBookPrefix}_merge_${mergeStamp}_${seq++}`;
+        oldToNewId.set(rawId, newId);
+        preparedAssetsByNewId.set(newId, {
+          id: newId,
+          blob: asset.blob,
+          mimeType: asset.mimeType || asset.blob.type || 'image/jpeg'
+        });
+      }
+      return `oblivion-img://${newId}`;
     });
-    return { ...ch, content: replaced };
+
+    return replaced === ch.content ? ch : { ...ch, content: replaced };
   });
+
+  return { chapters: rewrittenChapters, preparedAssetsByNewId };
 }
 
 /**
@@ -248,7 +283,7 @@ async function inlineEmbeddedImagesForIncomingChapters(
  *    - Unnumbered chapter: inserted right after its immediate neighbor from the incoming batch if present,
  *      otherwise appended at the end.
  * 4. Atomically commits via `FenrirDB.replaceBookChapters`, remapping `currentChapterIndex`,
- *    `readingProgress`, `readChapters`, and `highlights` cleanly.
+ *    `readingProgress`, `readChapters`, and `highlights` cleanly while persisting incoming embedded images.
  */
 export async function smartMergeChaptersIntoBook(params: {
   bookId: string;
@@ -263,10 +298,8 @@ export async function smartMergeChaptersIntoBook(params: {
     throw new Error('Seçilen hedef kitap kütüphanede bulunamadı.');
   }
 
-  const preparedIncoming = await inlineEmbeddedImagesForIncomingChapters(
-    params.incomingChapters,
-    embeddedImages
-  );
+  const { chapters: preparedIncoming, preparedAssetsByNewId } =
+    prepareEmbeddedImagesForIncomingChapters(bookId, params.incomingChapters, embeddedImages);
 
   let skippedCount = 0;
 
@@ -510,14 +543,34 @@ export async function smartMergeChaptersIntoBook(params: {
     };
   }
 
-  // Step 4: Atomically commit chapters (remapping currentChapterIndex, readChapters, highlights, translations)
+  // Only persist incoming embedded images actually referenced in the accepted/repaired merged chapters
+  const imagesToPersist: Array<{ id: string; blob: Blob; mimeType: string }> = [];
+  if (preparedAssetsByNewId.size > 0) {
+    const referencedNewIds = new Set<string>();
+    for (const slot of mergedSlots) {
+      if (!slot.content || !slot.content.includes('oblivion-img://')) continue;
+      slot.content.replace(/oblivion-img:\/\/([a-zA-Z0-9_-]+)/g, (_m, id: string) => {
+        if (preparedAssetsByNewId.has(id)) {
+          referencedNewIds.add(id);
+        }
+        return _m;
+      });
+    }
+    for (const id of referencedNewIds) {
+      const asset = preparedAssetsByNewId.get(id);
+      if (asset) imagesToPersist.push(asset);
+    }
+  }
+
+  // Step 4: Atomically commit chapters + referenced embedded images (remapping currentChapterIndex, readChapters, highlights, translations)
   const replacedBook = await FenrirDB.replaceBookChapters(
     bookId,
     mergedSlots.map((slot) => ({
       title: slot.title,
       content: slot.content,
       previousIndex: slot.previousIndex
-    }))
+    })),
+    imagesToPersist.length > 0 ? { embeddedImages: imagesToPersist } : undefined
   );
 
   // Step 5: Stamp sourceUrl metadata onto newly inserted chapters at their exact indices

@@ -300,14 +300,17 @@ function restoreUserSettings(raw: unknown): boolean {
   return applied;
 }
 
-function restoreSharedBackupExtras(meta: {
-  settings?: unknown;
-  pronunciationRules?: unknown;
-  romanNumeralsEnabled?: unknown;
-  readingStats?: unknown;
-  autoGlossaries?: unknown;
-  autoGlossary?: unknown;
-}): {
+function restoreSharedBackupExtras(
+  meta: {
+    settings?: unknown;
+    pronunciationRules?: unknown;
+    romanNumeralsEnabled?: unknown;
+    readingStats?: unknown;
+    autoGlossaries?: unknown;
+    autoGlossary?: unknown;
+  },
+  idRemap?: Map<string, string>
+): {
   restoredStatsDays: number;
   restoredGlossaryBooks: number;
   restoredSettings: boolean;
@@ -319,9 +322,29 @@ function restoreSharedBackupExtras(meta: {
     const byId = new Map<string, PronunciationRule>();
     for (const r of existingRules) byId.set(r.id, r);
     for (const rawRule of meta.pronunciationRules) {
-      const r = rawRule as PronunciationRule | null;
-      if (r && r.id && r.pattern && !byId.has(r.id)) {
-        byId.set(r.id, r);
+      const r = rawRule as Partial<PronunciationRule> | null;
+      if (
+        r &&
+        typeof r.id === 'string' &&
+        r.id &&
+        typeof r.pattern === 'string' &&
+        r.pattern &&
+        typeof r.spokenAs === 'string' &&
+        !byId.has(r.id)
+      ) {
+        const mappedBookId =
+          typeof r.bookId === 'string' && r.bookId && idRemap?.has(r.bookId)
+            ? idRemap.get(r.bookId)!
+            : r.bookId;
+        byId.set(r.id, {
+          id: r.id,
+          pattern: r.pattern,
+          spokenAs: r.spokenAs,
+          matchCase: Boolean(r.matchCase),
+          wholeWord: r.wholeWord !== false,
+          enabled: r.enabled !== false,
+          bookId: mappedBookId ?? null
+        });
       }
     }
     savePronunciationRules(Array.from(byId.values()));
@@ -338,15 +361,38 @@ function restoreSharedBackupExtras(meta: {
   }
 
   let restoredGlossaryBooks = 0;
-  const glossaryPayload =
+  const rawGlossaryPayload =
     meta.autoGlossaries && typeof meta.autoGlossaries === 'object' && !Array.isArray(meta.autoGlossaries)
       ? (meta.autoGlossaries as Record<string, BookGlossary>)
       : meta.autoGlossary && typeof meta.autoGlossary === 'object' && !Array.isArray(meta.autoGlossary)
       ? (meta.autoGlossary as Record<string, BookGlossary>)
       : null;
 
-  if (glossaryPayload) {
-    const glossaryRes = importAllBookGlossaries(glossaryPayload);
+  if (rawGlossaryPayload) {
+    let effectiveGlossaryPayload = rawGlossaryPayload;
+    if (idRemap && idRemap.size > 0) {
+      const remapped: Record<string, BookGlossary> = {};
+      for (const [rawBookId, glossaryVal] of Object.entries(rawGlossaryPayload)) {
+        if (!glossaryVal || typeof glossaryVal !== 'object') continue;
+        const targetId = idRemap.get(rawBookId) || rawBookId;
+        const prev = remapped[targetId];
+        if (!prev) {
+          remapped[targetId] = glossaryVal;
+        } else {
+          remapped[targetId] = {
+            enabled: prev.enabled || glossaryVal.enabled,
+            autoExtractAfterTranslate:
+              prev.autoExtractAfterTranslate || glossaryVal.autoExtractAfterTranslate,
+            entries: [
+              ...(Array.isArray(prev.entries) ? prev.entries : []),
+              ...(Array.isArray(glossaryVal.entries) ? glossaryVal.entries : [])
+            ]
+          };
+        }
+      }
+      effectiveGlossaryPayload = remapped;
+    }
+    const glossaryRes = importAllBookGlossaries(effectiveGlossaryPayload);
     restoredGlossaryBooks = glossaryRes.restoredBooks;
   }
 
@@ -787,14 +833,18 @@ export async function exportLibraryBackupBlob(
 
       const coverBase64 =
         coverDataUrl && coverDataUrl.startsWith('data:') ? coverDataUrl : null;
+      const nonDataCoverUrl =
+        coverDataUrl && !coverDataUrl.startsWith('data:') ? coverDataUrl : null;
 
       const exportBook: Book & { coverBase64?: string | null; chapters?: never[] } = {
         ...book,
         totalChapters: metas.length || book.totalChapters || 0,
-        cover: coverDataUrl,
-        coverBase64,
+        cover: nonDataCoverUrl,
         chapters: []
       };
+      // Store Base64 cover ONLY once in top-level entry.coverBase64 (never duplicate inside book)
+      delete exportBook.coverImage;
+      delete exportBook.coverBase64;
 
       // Book metadata line (zero chapter bodies embedded)
       await emitNdjsonLine({
@@ -1266,6 +1316,7 @@ export async function applyBackupRestoreFromFile(
     let updatedCount = 0;
     let skippedCount = 0;
     const totalBooks = payload.books.length;
+    const idRemap = new Map<string, string>();
 
     for (let i = 0; i < totalBooks; i++) {
       const item = payload.books[i];
@@ -1276,6 +1327,10 @@ export async function applyBackupRestoreFromFile(
       if (!existing) {
         skippedCount += 1;
         continue;
+      }
+
+      if (existing.id !== item.id) {
+        idRemap.set(item.id, existing.id);
       }
 
       await FenrirDB.applyQuickProgressRestoreForBook({
@@ -1305,7 +1360,7 @@ export async function applyBackupRestoreFromFile(
       });
     }
 
-    const extras = restoreSharedBackupExtras(payload);
+    const extras = restoreSharedBackupExtras(payload, idRemap);
     return {
       kind: 'quick-progress',
       addedCount: 0,
@@ -1331,6 +1386,8 @@ export async function applyBackupRestoreFromFile(
 
     const progressByBookId = new Map<string, ReadingProgressRecord>();
     const historyByBookId = new Map<string, ProgressHistoryEntry[]>();
+    const idRemap = new Map<string, string>();
+    let pendingMetaExtras: Record<string, unknown> | null = null;
 
     let activeBook: {
       sourceBookId: string;
@@ -1423,7 +1480,8 @@ export async function applyBackupRestoreFromFile(
         for (const h of normalizeParsedProgressHistory(record.progressHistory)) {
           historyByBookId.set(h.bookId, h.entries);
         }
-        extrasResult = restoreSharedBackupExtras(record);
+        // Defer glossary/pronunciation restore until all books are processed so idRemap is complete
+        pendingMetaExtras = record;
         return;
       }
 
@@ -1451,6 +1509,10 @@ export async function applyBackupRestoreFromFile(
           match ? match.id : undefined,
           { coverBase64: sanitized.coverBase64 }
         );
+
+        if (handle.effectiveId !== sanitized.book.id) {
+          idRemap.set(sanitized.book.id, handle.effectiveId);
+        }
 
         if (handle.outcome === 'updated') {
           updatedCount += 1;
@@ -1493,6 +1555,10 @@ export async function applyBackupRestoreFromFile(
     });
 
     await finishActiveBook();
+
+    if (pendingMetaExtras) {
+      extrasResult = restoreSharedBackupExtras(pendingMetaExtras, idRemap);
+    }
 
     return {
       kind: 'ndjson-stream',
@@ -1613,7 +1679,16 @@ export async function parseLibraryBackupFile(file: File): Promise<ParsedLibraryB
     readingProgress: normalizeParsedReadingProgress(obj.readingProgress),
     progressHistory: normalizeParsedProgressHistory(obj.progressHistory),
     pronunciationRules: Array.isArray(obj.pronunciationRules)
-      ? (obj.pronunciationRules as PronunciationRule[])
+      ? (obj.pronunciationRules as unknown[]).filter(
+          (r): r is PronunciationRule =>
+            Boolean(
+              r &&
+                typeof r === 'object' &&
+                typeof (r as Partial<PronunciationRule>).id === 'string' &&
+                typeof (r as Partial<PronunciationRule>).pattern === 'string' &&
+                typeof (r as Partial<PronunciationRule>).spokenAs === 'string'
+            )
+        )
       : undefined,
     romanNumeralsEnabled:
       typeof obj.romanNumeralsEnabled === 'boolean' ? obj.romanNumeralsEnabled : undefined,
@@ -1626,6 +1701,10 @@ export async function parseLibraryBackupFile(file: File): Promise<ParsedLibraryB
       typeof obj.autoGlossaries === 'object' &&
       !Array.isArray(obj.autoGlossaries)
         ? (obj.autoGlossaries as Record<string, BookGlossary>)
+        : obj.autoGlossary &&
+          typeof obj.autoGlossary === 'object' &&
+          !Array.isArray(obj.autoGlossary)
+        ? (obj.autoGlossary as Record<string, BookGlossary>)
         : undefined,
     encryptedCredentials: isEncryptedCredentialsEnvelope(obj.encryptedCredentials)
       ? obj.encryptedCredentials
@@ -1766,15 +1845,26 @@ export async function applyLibraryBackupRestore(
     if (h?.bookId && Array.isArray(h.entries)) historyByBookId.set(h.bookId, h.entries);
   }
 
+  const idRemap = new Map<string, string>();
+
   for (const item of workItems) {
     const { entry, targetBookId, isExisting } = item;
-    const entryCoverBase64 = entry.coverBase64 ?? entry.book.coverBase64 ?? null;
+    const entryCoverBase64 =
+      entry.coverBase64 ??
+      entry.book.coverBase64 ??
+      (typeof entry.book.cover === 'string' && entry.book.cover.startsWith('data:')
+        ? entry.book.cover
+        : null);
     const sortedChapters = [...entry.chapters].sort((a, b) => a.index - b.index);
 
     // Use batched IndexedDB writes so even huge legacy .json backups never blow IDB memory
     const handle = await FenrirDB.beginStreamingBookRestore(entry.book, targetBookId, {
       coverBase64: entryCoverBase64
     });
+
+    if (handle.effectiveId !== entry.book.id) {
+      idRemap.set(entry.book.id, handle.effectiveId);
+    }
 
     let imgSeq = 0;
     for (let offset = 0; offset < sortedChapters.length; offset += IMPORT_CHAPTER_BATCH_SIZE) {
@@ -1811,7 +1901,7 @@ export async function applyLibraryBackupRestore(
     onProgress?.(done, Math.max(1, totalWork), restoredChaptersCount, totalChaptersToWrite);
   }
 
-  const extras = restoreSharedBackupExtras(backup);
+  const extras = restoreSharedBackupExtras(backup, idRemap);
 
   return {
     addedCount,

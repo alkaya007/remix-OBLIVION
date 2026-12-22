@@ -147,17 +147,20 @@ export function LibraryBackupModal({
     return true;
   };
 
-  const handleSelectBackupFolder = async (): Promise<FileSystemDirectoryHandleLike | null> => {
+  const handleSelectBackupFolder = async (): Promise<{
+    handle: FileSystemDirectoryHandleLike | null;
+    fallbackToDownload: boolean;
+  }> => {
     try {
       const handle = await pickBackupDirectoryHandle();
       const folderName = handle.name || 'Yedek Klasörü';
       await FenrirDB.saveBackupDirectoryHandle(handle, folderName);
       setSavedFolder({ handle, folderName });
       setFolderRuntimeUnsupported(false);
-      return handle;
+      return { handle, fallbackToDownload: false };
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
-        return null;
+        return { handle: null, fallbackToDownload: false };
       }
       if (err instanceof DOMException && err.name === 'SecurityError') {
         setFolderRuntimeUnsupported(true);
@@ -165,13 +168,13 @@ export function LibraryBackupModal({
           'Tarayıcı güvenlik kısıtlaması nedeniyle klasör seçici kullanılamadı; klasik indirme modu etkinleştirildi.',
           true
         );
-        return null;
+        return { handle: null, fallbackToDownload: true };
       }
       onShowToast(
         err instanceof Error ? err.message : 'Yedekleme klasörü seçilemedi.',
         true
       );
-      return null;
+      return { handle: null, fallbackToDownload: false };
     }
   };
 
@@ -212,12 +215,17 @@ export function LibraryBackupModal({
     if (!validateEncryptionOptions()) return;
 
     let targetHandle = savedFolder?.handle || null;
+    let shouldFallbackToDownload = !fsSupported || folderRuntimeUnsupported;
     if (!targetHandle && fsSupported && !folderRuntimeUnsupported) {
-      targetHandle = await handleSelectBackupFolder();
+      const selection = await handleSelectBackupFolder();
+      targetHandle = selection.handle;
       if (!targetHandle) {
-        if (!folderRuntimeUnsupported) return;
+        if (!selection.fallbackToDownload) return;
+        shouldFallbackToDownload = true;
       }
     }
+
+    const writeToFolder = Boolean(targetHandle && fsSupported && !shouldFallbackToDownload);
 
     setExporting(true);
     setExportProgress({
@@ -237,11 +245,11 @@ export function LibraryBackupModal({
         {
           includeEncryptedKeys,
           encryptionPassword,
-          filenameOverride: SMART_BACKUP_FILENAME
+          filenameOverride: writeToFolder ? SMART_BACKUP_FILENAME : undefined
         }
       );
 
-      if (targetHandle && fsSupported && !folderRuntimeUnsupported) {
+      if (writeToFolder && targetHandle) {
         await writeVerifiedBackupToDirectory(targetHandle, result.blob, SMART_BACKUP_FILENAME);
         onShowToast(
           `${result.bookCount} kitap (${result.chapterCount.toLocaleString('tr-TR')} bölüm · ${formatCompactSize(result.blob.size)}) "${savedFolder?.folderName || targetHandle.name}/${SMART_BACKUP_FILENAME}" üzerine yazıldı.`

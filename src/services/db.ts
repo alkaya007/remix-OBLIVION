@@ -3454,19 +3454,24 @@ export async function getAllBookChapters(bookId: string): Promise<ChapterContent
 
 export async function replaceBookChapters(
   bookId: string,
-  chapters: Array<{ title: string; content: string; previousIndex?: number }>
+  chapters: Array<{ title: string; content: string; previousIndex?: number }>,
+  options?: {
+    embeddedImages?: EmbeddedImageAsset[];
+  }
 ): Promise<Book | null> {
   if (!Array.isArray(chapters) || chapters.length === 0) {
     throw new Error('Kitapta en az bir bölüm kalmalıdır.');
   }
 
+  const preparedEmbedded = await prepareEmbeddedImagesWithBytes(options?.embeddedImages);
+  const now = Date.now();
   let mirrorProgressToWrite: ReadingProgressRecord | null = null;
 
   const result = await runWithDbRetry(
     (db) =>
       new Promise<Book | null>((resolve, reject) => {
         const tx = db.transaction(
-          ['books', 'chapterMeta', 'chapterBodies', 'chapterOriginals', 'readingProgress'],
+          ['books', 'chapterMeta', 'chapterBodies', 'chapterOriginals', 'readingProgress', 'images'],
           'readwrite'
         );
         const bookStore = tx.objectStore('books');
@@ -3474,6 +3479,7 @@ export async function replaceBookChapters(
         const bodyStore = tx.objectStore('chapterBodies');
         const origStore = tx.objectStore('chapterOriginals');
         const progStore = tx.objectStore('readingProgress');
+        const imgStore = tx.objectStore('images');
 
         let updatedBook: Book | null = null;
         let nextProgressRecord: ReadingProgressRecord | null = null;
@@ -3501,6 +3507,17 @@ export async function replaceBookChapters(
           const finishReplace = () => {
             readsDone++;
             if (readsDone < 6) return;
+
+            for (const asset of preparedEmbedded) {
+              imgStore.put({
+                id: asset.id,
+                bookId,
+                kind: 'epub_image',
+                bytes: asset.bytes,
+                mimeType: asset.mimeType,
+                createdAt: now
+              } satisfies ImageRecord);
+            }
 
             const oldMetaByIndex = new Map<number, ChapterMeta>();
             for (const m of oldMetas) {

@@ -92,10 +92,9 @@ export function replaceTermInPlainText(
   if (!regex || !text) return { text, count: 0 };
 
   let count = 0;
-  const safeReplacement = replaceWith.replace(/\$/g, '$$$$');
   const next = text.replace(regex, () => {
     count++;
-    return safeReplacement;
+    return replaceWith;
   });
   return { text: next, count };
 }
@@ -111,10 +110,9 @@ export function replaceTermInHtml(
 
   if (typeof DOMParser === 'undefined') {
     let count = 0;
-    const safeReplacement = replaceWith.replace(/\$/g, '$$$$');
     const next = html.replace(regex, () => {
       count++;
-      return safeReplacement;
+      return replaceWith;
     });
     return { html: next, count };
   }
@@ -128,7 +126,6 @@ export function replaceTermInHtml(
   }
 
   let totalCount = 0;
-  const safeReplacement = replaceWith.replace(/\$/g, '$$$$');
 
   for (const node of textNodes) {
     const original = node.nodeValue || '';
@@ -138,7 +135,7 @@ export function replaceTermInHtml(
     regex.lastIndex = 0;
     node.nodeValue = original.replace(regex, () => {
       totalCount++;
-      return safeReplacement;
+      return replaceWith;
     });
   }
 
