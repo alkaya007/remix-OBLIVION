@@ -82,6 +82,14 @@ export interface OfflineVoiceSettings {
   dialogueVoiceURI: string;
 }
 
+export interface AutoCacheNext3Status {
+  active: boolean;
+  currentChapterTitle: string | null;
+  doneCount: number;
+  targetCount: number;
+  readyAheadCount: number;
+}
+
 export interface OfflineDownloadProgress {
   running: boolean;
   bookId: string | null;
@@ -704,8 +712,10 @@ export function subscribeOfflineAudioCache(listener: () => void): () => void {
 
 async function resolveChapterParagraphsForOffline(
   bookId: string,
-  chapterData: ChapterContent
-): Promise<string[]> {
+  chapterData: ChapterContent,
+  options?: { strictInstantTranslate?: boolean; signal?: AbortSignal }
+): Promise<string[] | null> {
+  const strictInstant = Boolean(options?.strictInstantTranslate);
   try {
     const forcedOriginal = isChapterForcedOriginalMode(bookId, chapterData.index);
     const shouldUseInstant =
@@ -722,13 +732,21 @@ async function resolveChapterParagraphsForOffline(
     }
 
     const instant = await getInstantTranslationForChapter(bookId, chapterData, {
-      forceFromOriginal: forcedOriginal
+      forceFromOriginal: forcedOriginal,
+      signal: options?.signal
     });
     if (instant.translatedParagraphs.length > 0) {
       return instant.translatedParagraphs;
     }
-    return extractParagraphsFromChapterHtml(instant.translatedHtml || chapterData.content);
+    if (instant.translatedHtml) {
+      const extracted = extractParagraphsFromChapterHtml(instant.translatedHtml);
+      if (extracted.length > 0) return extracted;
+    }
+    return strictInstant ? null : extractParagraphsFromChapterHtml(chapterData.content);
   } catch {
+    if (strictInstant) {
+      return null;
+    }
     return extractParagraphsFromChapterHtml(chapterData.content);
   }
 }
@@ -998,7 +1016,8 @@ export async function downloadChaptersAudio(
       continue;
     }
 
-    const paragraphs = await resolveChapterParagraphsForOffline(bookId, chapterData);
+    const paragraphs =
+      (await resolveChapterParagraphsForOffline(bookId, chapterData, { signal })) ?? [];
     if (signal?.aborted) break;
 
     // Share tts.ts's exact canonical batch planner (100% identical sentence splitting,
@@ -1193,4 +1212,283 @@ export function startOfflineChaptersDownload(
       activeAbortController = null;
     }
   });
+}
+
+// ---------------------------------------------------------------------------
+// Low-priority silent auto-caching helpers for upcoming chapters while listening
+// Shares the exact same Cache API keys, batch planner, and enqueueMetaMutation mutex.
+// ---------------------------------------------------------------------------
+
+export type AutoCacheChapterOutcome =
+  | 'cached'
+  | 'already_cached'
+  | 'skipped'
+  | 'stopped_quota_or_error'
+  | 'aborted';
+
+async function isChapterFullyCachedPassive(
+  bookId: string,
+  chapterMeta: ChapterMeta,
+  voiceSettings: OfflineVoiceSettings,
+  cache: Cache,
+  signal?: AbortSignal
+): Promise<boolean> {
+  if (signal?.aborted) return false;
+  let chapterData: ChapterContent | null = null;
+  try {
+    chapterData = (await FenrirDB.getChapter(bookId, chapterMeta.index)) ?? null;
+  } catch {
+    return false;
+  }
+  if (!chapterData || signal?.aborted) return false;
+
+  const forcedOriginal = isChapterForcedOriginalMode(bookId, chapterData.index);
+  const shouldUseInstant =
+    forcedOriginal ||
+    (isInstantTranslateEnabled() && !isChapterPermanentlyTranslated(chapterData));
+
+  let paragraphs: string[];
+  if (shouldUseInstant) {
+    const cachedInstant = getCachedInstantTranslationForChapter(
+      bookId,
+      chapterData.index,
+      forcedOriginal
+    );
+    if (!cachedInstant || cachedInstant.translatedParagraphs.length === 0) {
+      return false;
+    }
+    paragraphs = cachedInstant.translatedParagraphs;
+  } else {
+    paragraphs = extractParagraphsFromChapterHtml(chapterData.content);
+  }
+
+  const batches = planCanonicalChapterBatches(paragraphs, {
+    bookId,
+    voiceURI: voiceSettings.voiceURI,
+    pitchProfile: voiceSettings.pitchProfile,
+    dialogueSeparationEnabled: voiceSettings.dialogueSeparation,
+    dialogueVoiceURI: voiceSettings.dialogueVoiceURI
+  });
+
+  if (batches.length === 0) return true;
+
+  for (let c = 0; c < batches.length; c++) {
+    if (signal?.aborted) return false;
+    const batch = batches[c];
+    const exactCacheUrl = buildAudioCacheKey({
+      voice: batch.voiceName,
+      pitch: batch.voiceName === FREE_CLOUD_VOICE_ID ? '' : voiceSettings.pitchProfile,
+      text: batch.spokenText
+    });
+    const match = await cache.match(exactCacheUrl).catch(() => undefined);
+    if (!match) return false;
+  }
+
+  return true;
+}
+
+/**
+ * Passively inspects which upcoming chapters (zero network requests) already have all chunks
+ * cached for the exact current voice, pitch, dialogue, and instant-translation settings.
+ */
+export async function inspectAheadChaptersCacheReadiness(params: {
+  bookId: string;
+  chapters: ChapterMeta[];
+  voiceSettings: OfflineVoiceSettings;
+  signal?: AbortSignal;
+}): Promise<{ readyIndices: Set<number>; readyCount: number; targetCount: number }> {
+  const readyIndices = new Set<number>();
+  const targetCount = params.chapters.length;
+  if (
+    targetCount === 0 ||
+    !isOfflineAudioCacheSupported() ||
+    !isCloudVoiceForOfflineCache(params.voiceSettings.voiceURI) ||
+    params.signal?.aborted
+  ) {
+    return { readyIndices, readyCount: 0, targetCount };
+  }
+
+  let cache: Cache;
+  try {
+    cache = await window.caches.open(OFFLINE_AUDIO_CACHE_NAME);
+  } catch {
+    return { readyIndices, readyCount: 0, targetCount };
+  }
+
+  for (const chMeta of params.chapters) {
+    if (params.signal?.aborted) break;
+    const isReady = await isChapterFullyCachedPassive(
+      params.bookId,
+      chMeta,
+      params.voiceSettings,
+      cache,
+      params.signal
+    );
+    if (isReady) {
+      readyIndices.add(chMeta.index);
+    }
+  }
+
+  return {
+    readyIndices,
+    readyCount: readyIndices.size,
+    targetCount
+  };
+}
+
+/**
+ * Silently caches a single upcoming chapter sequentially (concurrency=1) with polite inter-chunk pacing.
+ * - Immediately yields ('aborted') if manual download starts or signal aborts.
+ * - Strictly refuses to cache untranslated foreign original text if Instant Translate is enabled and fails.
+ * - Respects the 250 MB quota limit and stops silently on 429/network errors without affecting active playback.
+ */
+export async function autoCacheSingleChapterSilent(params: {
+  bookId: string;
+  chapterMeta: ChapterMeta;
+  voiceSettings: OfflineVoiceSettings;
+  interChunkDelayMs?: number;
+  signal: AbortSignal;
+}): Promise<AutoCacheChapterOutcome> {
+  const { bookId, chapterMeta, voiceSettings, signal } = params;
+  const interChunkDelayMs = params.interChunkDelayMs ?? 700;
+
+  const isAbortedOrSuperseded = () => signal.aborted || downloadSnapshot.running;
+
+  if (
+    isAbortedOrSuperseded() ||
+    !isOfflineAudioCacheSupported() ||
+    !isCloudVoiceForOfflineCache(voiceSettings.voiceURI)
+  ) {
+    return 'aborted';
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return 'stopped_quota_or_error';
+  }
+
+  let chapterData: ChapterContent | null = null;
+  try {
+    chapterData = (await FenrirDB.getChapter(bookId, chapterMeta.index)) ?? null;
+  } catch {
+    chapterData = null;
+  }
+
+  if (isAbortedOrSuperseded()) return 'aborted';
+  if (!chapterData) return 'skipped';
+
+  const paragraphs = await resolveChapterParagraphsForOffline(bookId, chapterData, {
+    strictInstantTranslate: true,
+    signal
+  });
+
+  if (isAbortedOrSuperseded()) return 'aborted';
+  if (!paragraphs) {
+    // Instant translation was required and failed — never cache foreign original text with Turkish TTS
+    return 'skipped';
+  }
+
+  const batches = planCanonicalChapterBatches(paragraphs, {
+    bookId,
+    voiceURI: voiceSettings.voiceURI,
+    pitchProfile: voiceSettings.pitchProfile,
+    dialogueSeparationEnabled: voiceSettings.dialogueSeparation,
+    dialogueVoiceURI: voiceSettings.dialogueVoiceURI
+  });
+
+  if (batches.length === 0) {
+    return 'already_cached';
+  }
+
+  const chapterKeys: string[] = [];
+  const chapterFallbackPairs: Array<{ fallbackUrl: string; exactUrl: string }> = [];
+  let chapterBytes = 0;
+  let downloadedAny = false;
+
+  for (let c = 0; c < batches.length; c++) {
+    if (isAbortedOrSuperseded()) return 'aborted';
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return 'stopped_quota_or_error';
+    }
+
+    const batch = batches[c];
+    const exactCacheUrl = buildAudioCacheKey({
+      voice: batch.voiceName,
+      pitch: batch.voiceName === FREE_CLOUD_VOICE_ID ? '' : voiceSettings.pitchProfile,
+      text: batch.spokenText
+    });
+    const fallbackCacheUrl = buildTextFallbackAudioCacheKey(batch.spokenText);
+
+    const existingBlob = await getCachedAudioBlob(exactCacheUrl);
+    if (isAbortedOrSuperseded()) return 'aborted';
+
+    if (existingBlob && existingBlob.size > 0) {
+      chapterKeys.push(exactCacheUrl);
+      chapterFallbackPairs.push({ fallbackUrl: fallbackCacheUrl, exactUrl: exactCacheUrl });
+      chapterBytes += existingBlob.size;
+      continue;
+    }
+
+    // Respect the 250 MB cap strictly in silent mode so auto-cache never evicts manual downloads
+    if (calculateStoreTotalBytes(readMetaStore()) >= OFFLINE_AUDIO_MAX_BYTES) {
+      return 'stopped_quota_or_error';
+    }
+
+    let blob: Blob;
+    try {
+      blob = await fetchCloudAudioBlobOnce(
+        batch.spokenText,
+        batch.voiceName,
+        voiceSettings.pitchProfile,
+        signal
+      );
+    } catch {
+      if (isAbortedOrSuperseded()) return 'aborted';
+      return 'stopped_quota_or_error';
+    }
+
+    if (isAbortedOrSuperseded()) return 'aborted';
+
+    if (calculateStoreTotalBytes(readMetaStore()) + blob.size > OFFLINE_AUDIO_MAX_BYTES) {
+      return 'stopped_quota_or_error';
+    }
+
+    const stored = await putCachedAudioBlob(exactCacheUrl, blob, {
+      trackAsLoose: true,
+      fallbackUrl: fallbackCacheUrl
+    });
+
+    if (isAbortedOrSuperseded()) return 'aborted';
+    if (!stored) {
+      return 'stopped_quota_or_error';
+    }
+
+    downloadedAny = true;
+    chapterKeys.push(exactCacheUrl);
+    chapterFallbackPairs.push({ fallbackUrl: fallbackCacheUrl, exactUrl: exactCacheUrl });
+    chapterBytes += blob.size;
+
+    if (c + 1 < batches.length) {
+      await abortableDelay(interChunkDelayMs, signal);
+      if (isAbortedOrSuperseded()) return 'aborted';
+    }
+  }
+
+  if (isAbortedOrSuperseded()) return 'aborted';
+
+  if (chapterKeys.length === batches.length) {
+    await recordCachedChapterMeta(
+      {
+        bookId,
+        chapterId: `${bookId}:${chapterMeta.index}`,
+        chapterIndex: chapterMeta.index,
+        chapterTitle: chapterMeta.title || `Bölüm ${chapterMeta.index + 1}`,
+        keys: chapterKeys,
+        byteSize: chapterBytes,
+        updatedAt: Date.now()
+      },
+      chapterFallbackPairs
+    );
+  }
+
+  return downloadedAny ? 'cached' : 'already_cached';
 }

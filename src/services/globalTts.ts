@@ -23,6 +23,18 @@ import {
   syncNotificationPanel
 } from './notificationPanel';
 import {
+  autoCacheSingleChapterSilent,
+  getOfflineDownloadSnapshot,
+  inspectAheadChaptersCacheReadiness,
+  isCloudVoiceForOfflineCache,
+  isOfflineAudioCacheSupported,
+  subscribeOfflineAudioCache,
+  subscribeOfflineDownload,
+  type AutoCacheNext3Status,
+  type OfflineVoiceSettings
+} from './offlineAudioCache';
+import { addListeningSeconds } from './readingStats';
+import {
   getShakeSettings,
   startShakeListener,
   stopShakeListener,
@@ -35,10 +47,17 @@ import {
   type SpeechSentence
 } from './tts';
 
+export type { AutoCacheNext3Status };
+
 const CHAPTER_END_SLEEP_CHECK_KEY = 'oblivion_tts_chapter_end_sleep_check';
 const CHAPTER_END_CHIME_KEY = 'oblivion_tts_chapter_end_chime';
+const AUTO_CACHE_NEXT3_KEY = 'oblivion_tts_auto_cache_next3';
 const WAKE_CHECK_DURATION_MS = 20_000;
 const DEFAULT_WORD_SEEK_STEP = 12;
+const LISTENING_FLUSH_INTERVAL_SEC = 30;
+const MAX_LISTENING_FLUSH_SEC = 600;
+const AUTO_CACHE_START_DELAY_MS = 4000;
+const AUTO_CACHE_INTER_CHUNK_DELAY_MS = 700;
 
 export interface TtsSession {
   bookId: string;
@@ -79,6 +98,8 @@ export interface GlobalTtsSnapshot {
   wakeCheckActive: boolean;
   wakeCheckRemainingSec: number;
   wakeCheckNextChapterTitle: string | null;
+  autoCacheNext3Enabled: boolean;
+  autoCacheStatus: AutoCacheNext3Status;
   elapsedSec: number;
   totalSec: number;
 }
@@ -118,6 +139,29 @@ function loadChapterEndChimeEnabled(): boolean {
   } catch {
     return true;
   }
+}
+
+function loadAutoCacheNext3Enabled(): boolean {
+  try {
+    return localStorage.getItem(AUTO_CACHE_NEXT3_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function waitAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      resolve();
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 let previewChimeAudioCtx: AudioContext | null = null;
@@ -192,6 +236,20 @@ class GlobalTtsController {
   private notificationPanelEnabled = isNotificationPanelEnabled();
   private readonly notificationApiSupported = isNotificationApiSupported();
 
+  private lastListeningFlushAt: number | null = null;
+  private autoCacheNext3Enabled = loadAutoCacheNext3Enabled();
+  private autoCacheStatus: AutoCacheNext3Status = {
+    active: false,
+    currentChapterTitle: null,
+    doneCount: 0,
+    targetCount: 0,
+    readyAheadCount: 0
+  };
+  private autoCacheAbortController: AbortController | null = null;
+  private autoCacheRunId = 0;
+  private autoCacheLastContextKey: string | null = null;
+  private autoCachePassiveCheckId = 0;
+
   private static readonly PROGRESS_SYNC_THROTTLE_MS = 2500;
   private listeners = new Set<() => void>();
   private chapterAdvanceListeners = new Set<ChapterAdvanceListener>();
@@ -234,6 +292,8 @@ class GlobalTtsController {
       wakeCheckActive: this.wakeCheckActive,
       wakeCheckRemainingSec: this.wakeCheckRemainingSec,
       wakeCheckNextChapterTitle: this.wakeCheckNextChapterTitle,
+      autoCacheNext3Enabled: this.autoCacheNext3Enabled,
+      autoCacheStatus: { ...this.autoCacheStatus },
       elapsedSec: timing.elapsedSec,
       totalSec: timing.totalSec
     };
@@ -270,14 +330,25 @@ class GlobalTtsController {
         this.emit();
       },
       onStateChange: (status) => {
+        if (status !== 'playing') {
+          this.flushListeningDuration({ minSeconds: 1, keepTracking: false });
+        }
         if (this.session) {
           this.session = { ...this.session, status };
         }
+        this.syncListeningTimerState();
+        this.scheduleAutoCacheEvaluation();
         this.emit();
       },
       onSentenceChange: (sentenceIdx, paragraphIdx, isBatchTransition) => {
         if (this.checkSleepDeadlineExpired()) return;
         if (!this.session) return;
+        if (this.isActivelyListeningForStats()) {
+          this.flushListeningDuration({
+            minSeconds: LISTENING_FLUSH_INTERVAL_SEC,
+            keepTracking: true
+          });
+        }
 
         this.session = {
           ...this.session,
@@ -352,6 +423,8 @@ class GlobalTtsController {
         this.lastPauseCommandAt = now;
         this.playbackEpoch++;
         this.chapterLoadCounter++;
+        this.flushListeningDuration({ minSeconds: 1, keepTracking: false });
+        this.cancelAutoCacheNext3({ resetStatus: false, silentEmit: true });
         if (this.session) {
           this.session = { ...this.session, status: 'paused' };
           this.updateMediaSessionMetadata(this.session);
@@ -368,8 +441,10 @@ class GlobalTtsController {
         if (!this.session) return;
         if (FenrirTTS.isEffectivelyPlaying()) {
           this.session = { ...this.session, status: 'playing' };
+          this.syncListeningTimerState();
           this.updateMediaSessionMetadata(this.session);
           FenrirMediaSession.setPlaybackState('playing');
+          this.scheduleAutoCacheEvaluation();
           this.emit();
           return;
         }
@@ -380,6 +455,12 @@ class GlobalTtsController {
     FenrirMediaSession.addKeepAliveTickListener(() => {
       if (this.checkSleepDeadlineExpired()) return;
       this.checkWakeCheckWallClockExpired();
+      if (this.isActivelyListeningForStats()) {
+        this.flushListeningDuration({
+          minSeconds: LISTENING_FLUSH_INTERVAL_SEC,
+          keepTracking: true
+        });
+      }
     });
 
     FenrirMediaSession.setHandlers({
@@ -495,6 +576,7 @@ class GlobalTtsController {
 
     subscribeInstantTranslate(() => {
       void this.refreshActiveChapterLanguage(false);
+      this.scheduleAutoCacheEvaluation({ forceRestart: true });
     });
 
     subscribeForcedOriginalMode((event) => {
@@ -505,6 +587,31 @@ class GlobalTtsController {
       ) {
         void this.refreshActiveChapterLanguage(false);
       }
+      if (this.session && this.session.bookId === event.bookId) {
+        this.scheduleAutoCacheEvaluation({ forceRestart: true });
+      }
+    });
+
+    subscribeOfflineDownload(() => {
+      if (getOfflineDownloadSnapshot().running) {
+        this.cancelAutoCacheNext3({ resetStatus: false });
+      } else {
+        this.scheduleAutoCacheEvaluation();
+      }
+    });
+
+    subscribeOfflineAudioCache(() => {
+      if (this.autoCacheNext3Enabled && this.session && !this.autoCacheStatus.active) {
+        void this.refreshAutoCacheReadinessPassive();
+      }
+    });
+
+    window.addEventListener('offline', () => {
+      this.cancelAutoCacheNext3({ resetStatus: false });
+    });
+
+    window.addEventListener('online', () => {
+      this.scheduleAutoCacheEvaluation({ forceRestart: true });
     });
 
     subscribeShakeSettings(() => {
@@ -539,14 +646,23 @@ class GlobalTtsController {
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'hidden') {
+          if (this.isActivelyListeningForStats()) {
+            this.flushListeningDuration({ minSeconds: 1, keepTracking: true });
+          }
           if (this.session && this.session.status === 'playing') {
             this.persistCurrentSessionProgress();
           }
           return;
         }
-        // Screen turned back on: enforce any elapsed sleep/wake-check deadlines, flush progress, and sync UI once
+        // Screen turned back on: enforce any elapsed sleep/wake-check deadlines, flush progress & listening time, and sync UI once
         if (this.checkSleepDeadlineExpired()) return;
         if (this.checkWakeCheckWallClockExpired()) return;
+        if (this.isActivelyListeningForStats()) {
+          this.flushListeningDuration({
+            minSeconds: LISTENING_FLUSH_INTERVAL_SEC,
+            keepTracking: true
+          });
+        }
         if (this.session) {
           if (Date.now() - this.lastIdbSaveAt > 500) {
             this.persistCurrentSessionProgress();
@@ -556,10 +672,385 @@ class GlobalTtsController {
       });
     }
     window.addEventListener('pagehide', () => {
+      this.flushListeningDuration({
+        minSeconds: 1,
+        keepTracking: this.isActivelyListeningForStats()
+      });
       if (this.session && this.session.status !== 'stopped') {
         this.persistCurrentSessionProgress();
       }
     });
+    window.addEventListener('beforeunload', () => {
+      this.flushListeningDuration({
+        minSeconds: 1,
+        keepTracking: this.isActivelyListeningForStats()
+      });
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Wall-clock listening duration tracker (works across all screens & lock screen)
+  // -------------------------------------------------------------------------
+
+  private isActivelyListeningForStats(): boolean {
+    return Boolean(this.session && this.session.status === 'playing' && !this.wakeCheckActive);
+  }
+
+  private flushListeningDuration(options?: {
+    minSeconds?: number;
+    keepTracking?: boolean;
+  }): void {
+    const keepTracking = options?.keepTracking ?? false;
+    const minSeconds = options?.minSeconds ?? 1;
+
+    if (this.lastListeningFlushAt === null) {
+      if (keepTracking && this.isActivelyListeningForStats()) {
+        this.lastListeningFlushAt = Date.now();
+      }
+      return;
+    }
+
+    const now = Date.now();
+    const elapsedMs = Math.max(0, now - this.lastListeningFlushAt);
+    const wholeSeconds = Math.floor(elapsedMs / 1000);
+
+    if (wholeSeconds >= minSeconds) {
+      addListeningSeconds(Math.min(wholeSeconds, MAX_LISTENING_FLUSH_SEC));
+      if (keepTracking && this.isActivelyListeningForStats()) {
+        this.lastListeningFlushAt =
+          wholeSeconds > MAX_LISTENING_FLUSH_SEC
+            ? now
+            : this.lastListeningFlushAt + wholeSeconds * 1000;
+      } else {
+        this.lastListeningFlushAt = null;
+      }
+    } else if (!keepTracking || !this.isActivelyListeningForStats()) {
+      this.lastListeningFlushAt = null;
+    }
+  }
+
+  private syncListeningTimerState(): void {
+    if (this.isActivelyListeningForStats()) {
+      if (this.lastListeningFlushAt === null) {
+        this.lastListeningFlushAt = Date.now();
+      }
+    } else {
+      this.flushListeningDuration({ minSeconds: 1, keepTracking: false });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Auto-cache next 3 chapters while listening (low-priority, silent, conflict-free)
+  // -------------------------------------------------------------------------
+
+  private getCurrentOfflineVoiceSettings(): OfflineVoiceSettings {
+    return {
+      voiceURI: FenrirTTS.getVoiceURI(),
+      pitchProfile: FenrirTTS.getPitchProfile(),
+      dialogueSeparation: FenrirTTS.getDialogueSeparationEnabled(),
+      dialogueVoiceURI: FenrirTTS.getDialogueVoiceURI()
+    };
+  }
+
+  private getNextThreeChapters(session: TtsSession | null): ChapterMeta[] {
+    if (!session || !Array.isArray(session.chaptersList) || session.chaptersList.length === 0) {
+      return [];
+    }
+    const start = session.chapterIndex + 1;
+    if (start >= session.chaptersList.length) return [];
+    return session.chaptersList.slice(start, start + 3);
+  }
+
+  private getAutoCacheContextKey(): string | null {
+    if (!this.session) return null;
+    const voice = this.getCurrentOfflineVoiceSettings();
+    return [
+      this.session.bookId,
+      this.session.chapterIndex,
+      this.session.chaptersList.length,
+      voice.voiceURI,
+      voice.pitchProfile,
+      voice.dialogueSeparation ? '1' : '0',
+      voice.dialogueVoiceURI,
+      isInstantTranslateEnabled() ? '1' : '0'
+    ].join('|');
+  }
+
+  private canRunAutoCacheNow(): boolean {
+    if (!this.autoCacheNext3Enabled) return false;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+    if (!isOfflineAudioCacheSupported()) return false;
+    if (!isCloudVoiceForOfflineCache(FenrirTTS.getVoiceURI())) return false;
+    if (!this.session || this.session.status !== 'playing' || this.wakeCheckActive) return false;
+    if (getOfflineDownloadSnapshot().running) return false;
+    return this.getNextThreeChapters(this.session).length > 0;
+  }
+
+  private updateAutoCacheStatus(next: AutoCacheNext3Status, silentEmit = false): void {
+    const prev = this.autoCacheStatus;
+    if (
+      prev.active === next.active &&
+      prev.currentChapterTitle === next.currentChapterTitle &&
+      prev.doneCount === next.doneCount &&
+      prev.targetCount === next.targetCount &&
+      prev.readyAheadCount === next.readyAheadCount
+    ) {
+      return;
+    }
+    this.autoCacheStatus = next;
+    if (!silentEmit) {
+      this.emit({ throttleNotification: true });
+    }
+  }
+
+  private cancelAutoCacheNext3(options?: {
+    resetStatus?: boolean;
+    silentEmit?: boolean;
+  }): void {
+    this.autoCacheRunId++;
+    if (this.autoCacheAbortController) {
+      try {
+        this.autoCacheAbortController.abort();
+      } catch {
+        // Ignore abort errors
+      }
+      this.autoCacheAbortController = null;
+    }
+    if (options?.resetStatus) {
+      this.autoCacheLastContextKey = null;
+      this.updateAutoCacheStatus(
+        {
+          active: false,
+          currentChapterTitle: null,
+          doneCount: 0,
+          targetCount: 0,
+          readyAheadCount: 0
+        },
+        Boolean(options.silentEmit)
+      );
+    } else if (this.autoCacheStatus.active || this.autoCacheStatus.currentChapterTitle !== null) {
+      this.updateAutoCacheStatus(
+        {
+          ...this.autoCacheStatus,
+          active: false,
+          currentChapterTitle: null
+        },
+        Boolean(options?.silentEmit)
+      );
+    }
+  }
+
+  private async refreshAutoCacheReadinessPassive(): Promise<void> {
+    if (!this.autoCacheNext3Enabled || !this.session) return;
+    const voiceSettings = this.getCurrentOfflineVoiceSettings();
+    if (!isCloudVoiceForOfflineCache(voiceSettings.voiceURI)) {
+      this.updateAutoCacheStatus({
+        active: false,
+        currentChapterTitle: null,
+        doneCount: 0,
+        targetCount: 0,
+        readyAheadCount: 0
+      });
+      return;
+    }
+    const nextChapters = this.getNextThreeChapters(this.session);
+    const contextKey = this.getAutoCacheContextKey();
+    const checkId = ++this.autoCachePassiveCheckId;
+    const bookId = this.session.bookId;
+
+    const readiness = await inspectAheadChaptersCacheReadiness({
+      bookId,
+      chapters: nextChapters,
+      voiceSettings
+    });
+
+    if (
+      checkId !== this.autoCachePassiveCheckId ||
+      this.autoCacheStatus.active ||
+      !this.autoCacheNext3Enabled ||
+      this.getAutoCacheContextKey() !== contextKey
+    ) {
+      return;
+    }
+
+    this.autoCacheLastContextKey = contextKey;
+    this.updateAutoCacheStatus({
+      active: false,
+      currentChapterTitle: null,
+      doneCount: readiness.readyCount,
+      targetCount: readiness.targetCount,
+      readyAheadCount: readiness.readyCount
+    });
+  }
+
+  private scheduleAutoCacheEvaluation(options?: {
+    forceRestart?: boolean;
+    skipStartDelay?: boolean;
+  }): void {
+    const contextKey = this.getAutoCacheContextKey();
+
+    if (
+      !this.autoCacheNext3Enabled ||
+      !this.session ||
+      !isOfflineAudioCacheSupported() ||
+      !isCloudVoiceForOfflineCache(FenrirTTS.getVoiceURI())
+    ) {
+      this.cancelAutoCacheNext3({ resetStatus: true });
+      return;
+    }
+
+    const nextChapters = this.getNextThreeChapters(this.session);
+    if (nextChapters.length === 0) {
+      this.cancelAutoCacheNext3({ resetStatus: true });
+      return;
+    }
+
+    if (!this.canRunAutoCacheNow()) {
+      const contextChanged = contextKey !== this.autoCacheLastContextKey;
+      this.cancelAutoCacheNext3({ resetStatus: contextChanged });
+      if (contextChanged) {
+        void this.refreshAutoCacheReadinessPassive();
+      }
+      return;
+    }
+
+    if (
+      !options?.forceRestart &&
+      contextKey === this.autoCacheLastContextKey &&
+      this.autoCacheAbortController &&
+      !this.autoCacheAbortController.signal.aborted
+    ) {
+      return;
+    }
+
+    this.cancelAutoCacheNext3({
+      resetStatus: contextKey !== this.autoCacheLastContextKey,
+      silentEmit: true
+    });
+
+    const runId = ++this.autoCacheRunId;
+    const controller = new AbortController();
+    this.autoCacheAbortController = controller;
+    this.autoCacheLastContextKey = contextKey;
+
+    const bookId = this.session.bookId;
+    const voiceSettings = this.getCurrentOfflineVoiceSettings();
+
+    void this.runAutoCacheNext3Loop({
+      runId,
+      controller,
+      bookId,
+      nextChapters,
+      voiceSettings,
+      skipStartDelay: Boolean(options?.skipStartDelay)
+    });
+  }
+
+  private async runAutoCacheNext3Loop(params: {
+    runId: number;
+    controller: AbortController;
+    bookId: string;
+    nextChapters: ChapterMeta[];
+    voiceSettings: OfflineVoiceSettings;
+    skipStartDelay: boolean;
+  }): Promise<void> {
+    const { runId, controller, bookId, nextChapters, voiceSettings, skipStartDelay } = params;
+    const { signal } = controller;
+
+    const isStillValid = () =>
+      runId === this.autoCacheRunId && !signal.aborted && this.canRunAutoCacheNow();
+
+    let readyCount = 0;
+    let doneCount = 0;
+    const targetCount = nextChapters.length;
+
+    try {
+      const readiness = await inspectAheadChaptersCacheReadiness({
+        bookId,
+        chapters: nextChapters,
+        voiceSettings,
+        signal
+      });
+      if (!isStillValid()) return;
+
+      readyCount = readiness.readyCount;
+      doneCount = readiness.readyCount;
+      this.updateAutoCacheStatus({
+        active: false,
+        currentChapterTitle: null,
+        doneCount,
+        targetCount,
+        readyAheadCount: readyCount
+      });
+
+      const missingChapters = nextChapters.filter((ch) => !readiness.readyIndices.has(ch.index));
+      if (missingChapters.length === 0) {
+        return;
+      }
+
+      if (!skipStartDelay) {
+        await waitAbortable(AUTO_CACHE_START_DELAY_MS, signal);
+        if (!isStillValid()) return;
+      }
+
+      for (const chMeta of missingChapters) {
+        if (!isStillValid()) break;
+
+        const chapterTitle = chMeta.title || `Bölüm ${chMeta.index + 1}`;
+        this.updateAutoCacheStatus({
+          active: true,
+          currentChapterTitle: chapterTitle,
+          doneCount,
+          targetCount,
+          readyAheadCount: readyCount
+        });
+
+        const outcome = await autoCacheSingleChapterSilent({
+          bookId,
+          chapterMeta: chMeta,
+          voiceSettings,
+          interChunkDelayMs: AUTO_CACHE_INTER_CHUNK_DELAY_MS,
+          signal
+        });
+
+        if (runId !== this.autoCacheRunId || signal.aborted) {
+          break;
+        }
+
+        if (outcome === 'cached' || outcome === 'already_cached') {
+          readyCount = Math.min(targetCount, readyCount + 1);
+          doneCount = Math.min(targetCount, doneCount + 1);
+          this.updateAutoCacheStatus({
+            active: true,
+            currentChapterTitle: chapterTitle,
+            doneCount,
+            targetCount,
+            readyAheadCount: readyCount
+          });
+        } else if (outcome === 'skipped') {
+          // Instant translation failed or empty chapter — silently skip without caching foreign text
+          continue;
+        } else {
+          // 'stopped_quota_or_error' or 'aborted' — silently stop without affecting live playback
+          break;
+        }
+      }
+    } catch {
+      // Background auto-cache must NEVER disrupt live TTS or surface noisy errors
+    } finally {
+      if (this.autoCacheAbortController === controller) {
+        this.autoCacheAbortController = null;
+      }
+      if (runId === this.autoCacheRunId) {
+        this.updateAutoCacheStatus({
+          active: false,
+          currentChapterTitle: null,
+          doneCount,
+          targetCount,
+          readyAheadCount: readyCount
+        });
+      }
+    }
   }
 
   setUiHooks(hooks: GlobalTtsUiHooks): void {
@@ -902,11 +1393,15 @@ class GlobalTtsController {
       }
     }
 
+    this.syncListeningTimerState();
+    this.scheduleAutoCacheEvaluation({ forceRestart: true });
     this.emit();
   }
 
   async openOrStartBookChapter(params: StartTtsChapterParams): Promise<void> {
     this.ensureInitialized();
+    this.flushListeningDuration({ minSeconds: 1, keepTracking: false });
+    this.cancelAutoCacheNext3({ resetStatus: true, silentEmit: true });
     const shouldAutoPlay = params.autoPlay !== false;
     const epoch = ++this.playbackEpoch;
     if (shouldAutoPlay) {
@@ -1067,6 +1562,8 @@ class GlobalTtsController {
       }
     }
 
+    this.syncListeningTimerState();
+    this.scheduleAutoCacheEvaluation({ forceRestart: true });
     this.emit();
   }
 
@@ -1080,6 +1577,9 @@ class GlobalTtsController {
     if (targetChapterIndex < 0 || targetChapterIndex >= chaptersList.length) {
       return false;
     }
+
+    this.flushListeningDuration({ minSeconds: 1, keepTracking: autoPlay });
+    this.cancelAutoCacheNext3({ resetStatus: true, silentEmit: true });
 
     const loadToken = ++this.chapterLoadCounter;
     const epoch = this.playbackEpoch;
@@ -1127,6 +1627,7 @@ class GlobalTtsController {
       if (autoPlay) {
         FenrirTTS.pause();
       }
+      this.flushListeningDuration({ minSeconds: 1, keepTracking: false });
       this.session = {
         ...this.session,
         status: autoPlay ? 'paused' : 'stopped'
@@ -1205,12 +1706,15 @@ class GlobalTtsController {
       FenrirTTS.playFromSentence(0);
     }
 
+    this.syncListeningTimerState();
+    this.scheduleAutoCacheEvaluation({ forceRestart: true });
     this.emit();
     return true;
   }
 
   private async handleEngineChapterEnd(): Promise<void> {
     if (!this.session) return;
+    this.flushListeningDuration({ minSeconds: 1, keepTracking: true });
     const active = this.session;
     const epoch = this.playbackEpoch;
 
@@ -1233,6 +1737,8 @@ class GlobalTtsController {
     if (this.sleepTimerMode === 'chapter') {
       this.playbackEpoch++;
       this.chapterLoadCounter++;
+      this.flushListeningDuration({ minSeconds: 1, keepTracking: false });
+      this.cancelAutoCacheNext3({ resetStatus: false, silentEmit: true });
       this.clearWakeCheckState();
       FenrirTTS.stop();
       this.sleepTimerMode = 'off';
@@ -1248,6 +1754,8 @@ class GlobalTtsController {
 
     const nextIdx = active.chapterIndex + 1;
     if (nextIdx >= active.totalChapters) {
+      this.flushListeningDuration({ minSeconds: 1, keepTracking: false });
+      this.cancelAutoCacheNext3({ resetStatus: false, silentEmit: true });
       FenrirTTS.stop();
       this.persistCurrentSessionProgress(1);
       this.uiHooks.onShowToast?.('Kitabın sonuna ulaşıldı.');
@@ -1345,6 +1853,9 @@ class GlobalTtsController {
 
   private beginEndOfChapterWakeCheck(nextChapterIndex: number): void {
     if (!this.session) return;
+    // Flush trailing listening seconds BEFORE entering wake-check countdown (wake-check never counts)
+    this.flushListeningDuration({ minSeconds: 1, keepTracking: false });
+    this.cancelAutoCacheNext3({ resetStatus: false, silentEmit: true });
     this.clearWakeCheckState();
 
     const activeSession = this.session;
@@ -1545,8 +2056,10 @@ class GlobalTtsController {
       ...this.session,
       status: 'playing'
     };
+    this.syncListeningTimerState();
     this.updateMediaSessionMetadata(this.session);
     FenrirMediaSession.setPlaybackState('playing');
+    this.scheduleAutoCacheEvaluation();
     this.emit();
   }
 
@@ -1566,6 +2079,8 @@ class GlobalTtsController {
     this.lastPauseCommandAt = now;
     this.playbackEpoch++;
     this.chapterLoadCounter++;
+    this.flushListeningDuration({ minSeconds: 1, keepTracking: false });
+    this.cancelAutoCacheNext3({ resetStatus: false, silentEmit: true });
     this.clearWakeCheckState();
 
     FenrirTTS.pause();
@@ -1599,6 +2114,8 @@ class GlobalTtsController {
     this.playbackEpoch++;
     this.chapterLoadCounter++;
     this.lastPauseCommandAt = Date.now();
+    this.flushListeningDuration({ minSeconds: 1, keepTracking: false });
+    this.cancelAutoCacheNext3({ resetStatus: false, silentEmit: true });
     this.clearWakeCheckState();
     this.stopManagedShakeListener();
     this.persistCurrentSessionProgress();
@@ -1614,6 +2131,7 @@ class GlobalTtsController {
   stopIfBookMatches(bookId: string): void {
     if (this.session && this.session.bookId === bookId) {
       this.stop();
+      this.cancelAutoCacheNext3({ resetStatus: true, silentEmit: true });
       this.session = null;
       this.playerVisible = false;
       this.playerExpanded = false;
@@ -1731,6 +2249,7 @@ class GlobalTtsController {
 
     const epoch = ++this.playbackEpoch;
     const keepPlaying = this.session.status === 'playing';
+    this.flushListeningDuration({ minSeconds: 1, keepTracking: keepPlaying });
     if (keepPlaying) {
       FenrirTTS.keepAliveBridgeForTransition();
       FenrirMediaSession.beginChapterTransition();
@@ -1835,6 +2354,7 @@ class GlobalTtsController {
       translationMode: params.translationMode ?? 'default'
     };
     this.updateMediaSessionMetadata(this.session);
+    this.scheduleAutoCacheEvaluation();
     this.emit();
   }
 
@@ -1846,12 +2366,14 @@ class GlobalTtsController {
 
   setPitchProfile(pitch: PitchProfileId): PitchProfileId {
     const next = FenrirTTS.setPitchProfile(pitch);
+    this.scheduleAutoCacheEvaluation({ forceRestart: true });
     this.emit();
     return next;
   }
 
   setVoice(uri: string): string {
     const next = FenrirTTS.setVoice(uri);
+    this.scheduleAutoCacheEvaluation({ forceRestart: true });
     this.emit();
     return next;
   }
@@ -1863,12 +2385,31 @@ class GlobalTtsController {
     this.uiHooks.onShowToast?.(
       next ? 'Diyalog sesi ayrımı açıldı.' : 'Diyalog sesi ayrımı kapatıldı.'
     );
+    this.scheduleAutoCacheEvaluation({ forceRestart: true });
     this.emit();
     return next;
   }
 
   setDialogueVoiceURI(uri: string): string {
     const next = FenrirTTS.setDialogueVoiceURI(uri);
+    this.scheduleAutoCacheEvaluation({ forceRestart: true });
+    this.emit();
+    return next;
+  }
+
+  toggleAutoCacheNext3(): boolean {
+    const next = !this.autoCacheNext3Enabled;
+    this.autoCacheNext3Enabled = next;
+    try {
+      localStorage.setItem(AUTO_CACHE_NEXT3_KEY, next ? 'true' : 'false');
+    } catch {
+      // Ignore storage write errors
+    }
+    if (next) {
+      this.scheduleAutoCacheEvaluation({ forceRestart: true, skipStartDelay: true });
+    } else {
+      this.cancelAutoCacheNext3({ resetStatus: true, silentEmit: true });
+    }
     this.emit();
     return next;
   }
@@ -1977,6 +2518,8 @@ class GlobalTtsController {
     const remainingMs = this.sleepDeadline - Date.now();
     if (remainingMs <= 0) {
       const wasWakeCheckActive = this.wakeCheckActive;
+      this.flushListeningDuration({ minSeconds: 1, keepTracking: false });
+      this.cancelAutoCacheNext3({ resetStatus: false, silentEmit: true });
       this.sleepTimerMode = 'off';
       this.sleepDeadline = null;
       this.sleepRemainingSec = 0;

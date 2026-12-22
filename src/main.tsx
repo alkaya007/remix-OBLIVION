@@ -15,6 +15,7 @@ import App from './App.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { requestPersistentStorage } from './services/db';
 import './utils/theme';
+import './utils/readerTypography';
 import './index.css';
 
 if (typeof window !== 'undefined') {

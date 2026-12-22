@@ -205,6 +205,8 @@ const GlobalTtsHost = memo(function GlobalTtsHost({
           wakeCheckActive={ttsSnapshot.wakeCheckActive}
           wakeCheckRemainingSec={ttsSnapshot.wakeCheckRemainingSec}
           wakeCheckNextChapterTitle={ttsSnapshot.wakeCheckNextChapterTitle}
+          autoCacheNext3Enabled={ttsSnapshot.autoCacheNext3Enabled}
+          autoCacheStatus={ttsSnapshot.autoCacheStatus}
           canPrevChapter={activeTtsSession.chapterIndex > 0}
           canNextChapter={activeTtsSession.chapterIndex < activeTtsSession.totalChapters - 1}
           canOpenActiveBook={
@@ -237,6 +239,7 @@ const GlobalTtsHost = memo(function GlobalTtsHost({
           onChangeSleepTimer={(mode) => GlobalTts.setSleepTimerMode(mode)}
           onToggleChapterEndSleepCheck={() => GlobalTts.toggleChapterEndSleepCheck()}
           onToggleChapterEndChime={() => GlobalTts.toggleChapterEndChime()}
+          onToggleAutoCacheNext3={() => GlobalTts.toggleAutoCacheNext3()}
           onConfirmWakeCheck={() => GlobalTts.confirmWakeCheckAndContinue()}
           onCancelWakeCheck={() => GlobalTts.cancelWakeCheckAndStop()}
           onOpenActiveBook={() => {

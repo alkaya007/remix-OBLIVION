@@ -1,7 +1,9 @@
 import { clearAllLocalGeminiKeys } from '../services/localKeyPool';
+import { resetReaderTypography } from './readerTypography';
 
 const SETTINGS_STORAGE_KEYS = [
   'oblivion_reader_theme',
+  'oblivion_reader_typography_v1',
   'fenrir_reader_font_family',
   'fenrir_reader_font_size',
   'oblivion_recap_enabled',
@@ -21,6 +23,7 @@ const SETTINGS_STORAGE_KEYS = [
   'oblivion_tts_notification_panel',
   'oblivion_tts_chapter_end_sleep_check',
   'oblivion_tts_chapter_end_chime',
+  'oblivion_tts_auto_cache_next3',
   'oblivion_tts_shake_settings_v1',
   'fenrir_pronunciation_roman_v1',
   'oblivion_instant_translate_enabled',
@@ -44,6 +47,8 @@ export function resetAllAppSettings(options?: { clearApiKeys?: boolean }): void 
       // Ignore storage removal errors
     }
   }
+
+  resetReaderTypography();
 
   try {
     if (options?.clearApiKeys) {

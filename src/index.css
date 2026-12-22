@@ -5,8 +5,9 @@
 
 :root {
   --reader-font-size: 18px;
-  --reader-line-height: 1.82;
+  --reader-line-height: 1.8;
   --reader-paragraph-gap: 1.35rem;
+  --reader-text-align: left;
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --oblivion-bg: #09080e;
@@ -210,6 +211,12 @@ html[data-theme="neon-green"] .reader-content {
 .reader-content p {
   margin-bottom: var(--reader-paragraph-gap);
   text-indent: 1.25rem;
+  text-align: var(--reader-text-align, left);
+}
+
+.reader-content[data-align="justify"] p {
+  hyphens: auto;
+  -webkit-hyphens: auto;
 }
 
 .reader-content img,

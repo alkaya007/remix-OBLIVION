@@ -10,6 +10,7 @@ import {
   CloudDownload,
   HardDrive,
   Headphones,
+  Loader2,
   Moon,
   MoreHorizontal,
   Pause,
@@ -38,6 +39,7 @@ import {
   stopOfflineChaptersDownload,
   subscribeOfflineAudioCache,
   subscribeOfflineDownload,
+  type AutoCacheNext3Status,
   type CachedChaptersListResult,
   type OfflineAudioStats,
   type OfflineDownloadProgress
@@ -92,6 +94,8 @@ interface TtsPlayerSheetProps {
   wakeCheckActive: boolean;
   wakeCheckRemainingSec: number;
   wakeCheckNextChapterTitle: string | null;
+  autoCacheNext3Enabled: boolean;
+  autoCacheStatus: AutoCacheNext3Status;
   canPrevChapter: boolean;
   canNextChapter: boolean;
   canOpenActiveBook?: boolean;
@@ -116,6 +120,7 @@ interface TtsPlayerSheetProps {
   onChangeSleepTimer: (mode: SleepTimerMode) => void;
   onToggleChapterEndSleepCheck: () => void;
   onToggleChapterEndChime: () => void;
+  onToggleAutoCacheNext3: () => void;
   onConfirmWakeCheck: () => void;
   onCancelWakeCheck: () => void;
   onOpenActiveBook?: () => void;
@@ -164,6 +169,8 @@ export function TtsPlayerSheet({
   wakeCheckActive,
   wakeCheckRemainingSec,
   wakeCheckNextChapterTitle,
+  autoCacheNext3Enabled,
+  autoCacheStatus,
   canPrevChapter,
   canNextChapter,
   canOpenActiveBook = false,
@@ -188,6 +195,7 @@ export function TtsPlayerSheet({
   onChangeSleepTimer,
   onToggleChapterEndSleepCheck,
   onToggleChapterEndChime,
+  onToggleAutoCacheNext3,
   onConfirmWakeCheck,
   onCancelWakeCheck,
   onOpenActiveBook,
@@ -1657,6 +1665,74 @@ export function TtsPlayerSheet({
                       Diğer kitaplardan {cachedChaptersList.otherBooksCount} bölüm önbellekte
                     </div>
                   )}
+
+                  {/* Auto-Cache Next 3 Chapters While Listening */}
+                  <div className="space-y-1.5 pt-1.5 border-t border-[#2A2442]/60 cream:border-[#E2D8C8] neon-green:border-[#00E676]/20">
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={autoCacheNext3Enabled && isCloudVoiceSelected}
+                      disabled={!isCloudVoiceSelected}
+                      onClick={onToggleAutoCacheNext3}
+                      className={`w-full px-3 py-2 rounded-xl border text-left flex items-center justify-between gap-2.5 transition-colors disabled:opacity-55 disabled:cursor-not-allowed ${
+                        autoCacheNext3Enabled && isCloudVoiceSelected
+                          ? 'bg-[#8B5CF6]/15 border-[#8B5CF6]/45 text-[#E2E8F0] cream:bg-[#7C3AED]/10 cream:border-[#7C3AED]/40 cream:text-[#241E1A] neon-green:bg-[#00E676]/12 neon-green:border-[#00E676]/45 neon-green:text-[#E8F3EC]'
+                          : 'bg-[#12101E] border-[#2A2442] text-[#CBD5E1] cream:bg-[#FFFFFF] cream:border-[#E2D8C8] cream:text-[#241E1A] neon-green:bg-[#0E1713] neon-green:border-[#00E676]/20 neon-green:text-[#C8E6D5]'
+                      }`}
+                    >
+                      <span className="min-w-0">
+                        <span className="block text-[11px] font-semibold leading-snug">
+                          Dinlerken Sonraki 3 Bölümü Otomatik Hazırla
+                        </span>
+                        <span className="block text-[10px] leading-snug mt-0.5 text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696]">
+                          Bulut/YZ sesi çalarken sıradaki 3 bölümü internet kesintisine karşı sessizce
+                          önbelleğe alır.
+                        </span>
+                      </span>
+                      <span
+                        className={`w-9 h-5 rounded-full p-0.5 transition-colors shrink-0 ${
+                          autoCacheNext3Enabled && isCloudVoiceSelected
+                            ? 'bg-[#8B5CF6] cream:bg-[#7C3AED] neon-green:bg-[#00E676]'
+                            : 'bg-[#2A2442] cream:bg-[#D6CAB8] neon-green:bg-[#1C3026]'
+                        }`}
+                      >
+                        <span
+                          className={`block w-4 h-4 rounded-full bg-white transition-transform ${
+                            autoCacheNext3Enabled && isCloudVoiceSelected
+                              ? 'translate-x-4 neon-green:bg-[#04130B]'
+                              : 'translate-x-0'
+                          }`}
+                        />
+                      </span>
+                    </button>
+
+                    {!isCloudVoiceSelected ? (
+                      <div className="text-[10px] leading-snug text-[#FCD34D] cream:text-[#92400E] neon-green:text-[#FDE68A]">
+                        Otomatik önbellek için Bulut veya Yapay Zeka sesi seçili olmalıdır.
+                      </div>
+                    ) : autoCacheNext3Enabled && autoCacheStatus.active ? (
+                      <div className="px-2.5 py-1.5 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 bg-[#12101E] border-[#8B5CF6]/40 text-[#C4B5FD] cream:bg-[#FFFFFF] cream:border-[#7C3AED]/35 cream:text-[#6D28D9] neon-green:bg-[#0E1713] neon-green:border-[#00E676]/40 neon-green:text-[#00E676]">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                        <span className="truncate">
+                          Arka planda hazırlanıyor ·{' '}
+                          {autoCacheStatus.currentChapterTitle || 'Sonraki bölüm'} (
+                          {Math.min(autoCacheStatus.targetCount, autoCacheStatus.doneCount + 1)}/
+                          {autoCacheStatus.targetCount})
+                        </span>
+                      </div>
+                    ) : autoCacheNext3Enabled &&
+                      autoCacheStatus.targetCount > 0 &&
+                      autoCacheStatus.readyAheadCount >= autoCacheStatus.targetCount ? (
+                      <div className="px-2.5 py-1.5 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 bg-[#0D231B] border-[#34D399]/35 text-[#6EE7B7] cream:bg-[#ECFDF5] cream:border-[#16A34A]/35 cream:text-[#15803D] neon-green:bg-[#0B2016] neon-green:border-[#00E676]/45 neon-green:text-[#00E676]">
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">
+                          {autoCacheStatus.targetCount === 3
+                            ? 'Sonraki 3 bölüm çevrimdışı hazır'
+                            : `Sonraki ${autoCacheStatus.targetCount} bölüm çevrimdışı hazır`}
+                        </span>
+                      </div>
+                    ) : null}
+                  </div>
 
                   {/* Chapter Count Selector (5 / 10 / 25) */}
                   <div className="space-y-1.5 pt-1 border-t border-[#2A2442]/60 cream:border-[#E2D8C8] neon-green:border-[#00E676]/20">

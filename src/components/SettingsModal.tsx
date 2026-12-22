@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  AlignJustify,
+  AlignLeft,
   Bell,
   CheckCircle2,
   Database,
@@ -10,6 +12,7 @@ import {
   KeyRound,
   Languages,
   Loader2,
+  Minus,
   Moon,
   Play,
   Plus,
@@ -70,6 +73,20 @@ import {
 import { apiFetch, buildApiHeaders } from '../utils/apiAuth';
 import { triggerJsonDownload } from '../utils/chapterEditorUtils';
 import { exportQuickProgressBackupBlob, isNativeGzipSupported } from '../services/libraryBackup';
+import {
+  formatTypographyDecimalTr,
+  isDefaultReaderTypography,
+  READER_LINE_HEIGHT_MAX,
+  READER_LINE_HEIGHT_MIN,
+  READER_LINE_HEIGHT_STEP,
+  READER_PARAGRAPH_GAP_MAX,
+  READER_PARAGRAPH_GAP_MIN,
+  READER_PARAGRAPH_GAP_STEP,
+  resetReaderTypography,
+  updateReaderTypography,
+  useReaderTypography,
+  type ReaderMarginPreset
+} from '../utils/readerTypography';
 import { useAppTheme, type AppTheme } from '../utils/theme';
 import { PWAInstallButton } from './PWAInstallButton';
 import type { StorageOverview } from '../types';
@@ -247,6 +264,8 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>('general');
   const [readerTheme, setAppTheme] = useAppTheme();
+  const typography = useReaderTypography();
+  const isTypographyDefault = isDefaultReaderTypography(typography);
   const pagerViewportRef = useRef<HTMLDivElement>(null);
   const pagerTrackRef = useRef<HTMLDivElement>(null);
   const activeTabRef = useRef<SettingsTab>(activeTab);
@@ -1287,6 +1306,262 @@ export function SettingsModal({
                   >
                     <span>Düz</span>
                   </button>
+                </div>
+              </div>
+
+              {/* Reader Typography & Layout Controls */}
+              <div
+                data-swipe-ignore="true"
+                className="rounded-xl bg-[#0D0B16]/85 cream:bg-[#F3EDE2] neon-green:bg-[#0A110E] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/25 p-3.5 space-y-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]">
+                    Tipografi ve Düzen
+                  </span>
+                  <button
+                    type="button"
+                    data-swipe-ignore="true"
+                    disabled={isTypographyDefault}
+                    onClick={() => resetReaderTypography()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors disabled:opacity-40 disabled:cursor-not-allowed bg-[#12101E] hover:bg-[#1A172B] border-[#2A2442] text-[#C4B5FD] cream:bg-[#FFFFFF] cream:hover:bg-[#EAE0D0] cream:border-[#E2D8C8] cream:text-[#6D28D9] neon-green:bg-[#0E1713] neon-green:hover:bg-[#14231C] neon-green:border-[#00E676]/30 neon-green:text-[#00E676]"
+                  >
+                    <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                    <span>Varsayılan</span>
+                  </button>
+                </div>
+
+                {/* Line Height & Paragraph Gap Grid */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {/* Satır Aralığı */}
+                  <div className="rounded-xl bg-[#12101E] cream:bg-[#FFFFFF] neon-green:bg-[#0E1713] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 p-2.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-[#CBD5E1] cream:text-[#3A3028] neon-green:text-[#D6E9DD]">
+                        Satır Aralığı
+                      </span>
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          data-swipe-ignore="true"
+                          aria-label="Satır aralığını azalt"
+                          disabled={typography.lineHeight <= READER_LINE_HEIGHT_MIN}
+                          onClick={() =>
+                            updateReaderTypography({
+                              lineHeight:
+                                Math.round((typography.lineHeight - READER_LINE_HEIGHT_STEP) * 10) /
+                                10
+                            })
+                          }
+                          className="w-7 h-7 rounded-lg inline-flex items-center justify-center bg-[#09080E] hover:bg-[#1A172B] cream:bg-[#F3EDE2] cream:hover:bg-[#E7DDD0] neon-green:bg-[#0A110E] neon-green:hover:bg-[#14231C] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/25 text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] disabled:opacity-40 transition-colors"
+                        >
+                          <Minus className="w-3 h-3" aria-hidden="true" />
+                        </button>
+                        <span className="min-w-[34px] text-center text-xs font-semibold tabular-nums text-[#C4B5FD] cream:text-[#6D28D9] neon-green:text-[#00E676]">
+                          {formatTypographyDecimalTr(typography.lineHeight)}
+                        </span>
+                        <button
+                          type="button"
+                          data-swipe-ignore="true"
+                          aria-label="Satır aralığını artır"
+                          disabled={typography.lineHeight >= READER_LINE_HEIGHT_MAX}
+                          onClick={() =>
+                            updateReaderTypography({
+                              lineHeight:
+                                Math.round((typography.lineHeight + READER_LINE_HEIGHT_STEP) * 10) /
+                                10
+                            })
+                          }
+                          className="w-7 h-7 rounded-lg inline-flex items-center justify-center bg-[#09080E] hover:bg-[#1A172B] cream:bg-[#F3EDE2] cream:hover:bg-[#E7DDD0] neon-green:bg-[#0A110E] neon-green:hover:bg-[#14231C] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/25 text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] disabled:opacity-40 transition-colors"
+                        >
+                          <Plus className="w-3 h-3" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      min={READER_LINE_HEIGHT_MIN}
+                      max={READER_LINE_HEIGHT_MAX}
+                      step={READER_LINE_HEIGHT_STEP}
+                      value={typography.lineHeight}
+                      aria-label="Satır aralığı"
+                      data-swipe-ignore="true"
+                      onChange={(e) =>
+                        updateReaderTypography({ lineHeight: parseFloat(e.target.value) })
+                      }
+                      className="w-full h-1.5 rounded-full appearance-none cursor-pointer bg-[#231E3A] cream:bg-[#DDD0BC] neon-green:bg-[#172A21] accent-[#8B5CF6] cream:accent-[#7C3AED] neon-green:accent-[#00E676]"
+                    />
+                  </div>
+
+                  {/* Paragraf Boşluğu */}
+                  <div className="rounded-xl bg-[#12101E] cream:bg-[#FFFFFF] neon-green:bg-[#0E1713] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 p-2.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-[#CBD5E1] cream:text-[#3A3028] neon-green:text-[#D6E9DD]">
+                        Paragraf Boşluğu
+                      </span>
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          data-swipe-ignore="true"
+                          aria-label="Paragraf boşluğunu azalt"
+                          disabled={typography.paragraphGapRem <= READER_PARAGRAPH_GAP_MIN}
+                          onClick={() =>
+                            updateReaderTypography({
+                              paragraphGapRem:
+                                Math.round(
+                                  (typography.paragraphGapRem - READER_PARAGRAPH_GAP_STEP) * 5
+                                ) / 5
+                            })
+                          }
+                          className="w-7 h-7 rounded-lg inline-flex items-center justify-center bg-[#09080E] hover:bg-[#1A172B] cream:bg-[#F3EDE2] cream:hover:bg-[#E7DDD0] neon-green:bg-[#0A110E] neon-green:hover:bg-[#14231C] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/25 text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] disabled:opacity-40 transition-colors"
+                        >
+                          <Minus className="w-3 h-3" aria-hidden="true" />
+                        </button>
+                        <span className="min-w-[34px] text-center text-xs font-semibold tabular-nums text-[#C4B5FD] cream:text-[#6D28D9] neon-green:text-[#00E676]">
+                          {formatTypographyDecimalTr(typography.paragraphGapRem)}
+                        </span>
+                        <button
+                          type="button"
+                          data-swipe-ignore="true"
+                          aria-label="Paragraf boşluğunu artır"
+                          disabled={typography.paragraphGapRem >= READER_PARAGRAPH_GAP_MAX}
+                          onClick={() =>
+                            updateReaderTypography({
+                              paragraphGapRem:
+                                Math.round(
+                                  (typography.paragraphGapRem + READER_PARAGRAPH_GAP_STEP) * 5
+                                ) / 5
+                            })
+                          }
+                          className="w-7 h-7 rounded-lg inline-flex items-center justify-center bg-[#09080E] hover:bg-[#1A172B] cream:bg-[#F3EDE2] cream:hover:bg-[#E7DDD0] neon-green:bg-[#0A110E] neon-green:hover:bg-[#14231C] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/25 text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] disabled:opacity-40 transition-colors"
+                        >
+                          <Plus className="w-3 h-3" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      min={READER_PARAGRAPH_GAP_MIN}
+                      max={READER_PARAGRAPH_GAP_MAX}
+                      step={READER_PARAGRAPH_GAP_STEP}
+                      value={typography.paragraphGapRem}
+                      aria-label="Paragraf boşluğu"
+                      data-swipe-ignore="true"
+                      onChange={(e) =>
+                        updateReaderTypography({ paragraphGapRem: parseFloat(e.target.value) })
+                      }
+                      className="w-full h-1.5 rounded-full appearance-none cursor-pointer bg-[#231E3A] cream:bg-[#DDD0BC] neon-green:bg-[#172A21] accent-[#8B5CF6] cream:accent-[#7C3AED] neon-green:accent-[#00E676]"
+                    />
+                  </div>
+                </div>
+
+                {/* Margin & Alignment Row */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {/* Kenar Boşluğu */}
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-medium text-[#94A3B8] cream:text-[#6B5F55] neon-green:text-[#8AA696]">
+                      Kenar Boşluğu
+                    </div>
+                    <div className="grid grid-cols-3 gap-1 rounded-xl bg-[#12101E] cream:bg-[#FFFFFF] neon-green:bg-[#0E1713] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 p-1">
+                      {(
+                        [
+                          { id: 'narrow', label: 'Dar' },
+                          { id: 'normal', label: 'Normal' },
+                          { id: 'wide', label: 'Geniş' }
+                        ] as Array<{ id: ReaderMarginPreset; label: string }>
+                      ).map((opt) => {
+                        const active = typography.marginPreset === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            data-swipe-ignore="true"
+                            aria-pressed={active}
+                            onClick={() => updateReaderTypography({ marginPreset: opt.id })}
+                            className={`min-h-[34px] px-2 py-1 rounded-lg text-[11px] font-semibold transition-colors ${
+                              active
+                                ? 'bg-[#8B5CF6]/25 border border-[#8B5CF6]/55 text-[#F3E8FF] cream:bg-[#7C3AED]/15 cream:border-[#7C3AED]/55 cream:text-[#4C1D95] neon-green:bg-[#00E676]/20 neon-green:border-[#00E676]/55 neon-green:text-[#00E676]'
+                                : 'border border-transparent text-[#94A3B8] hover:text-[#E2E8F0] cream:text-[#6B5F55] cream:hover:text-[#241E1A] neon-green:text-[#8AA696] neon-green:hover:text-[#E8F3EC]'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Metin Hizalama */}
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-medium text-[#94A3B8] cream:text-[#6B5F55] neon-green:text-[#8AA696]">
+                      Metin Hizalama
+                    </div>
+                    <div className="grid grid-cols-2 gap-1 rounded-xl bg-[#12101E] cream:bg-[#FFFFFF] neon-green:bg-[#0E1713] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 p-1">
+                      <button
+                        type="button"
+                        data-swipe-ignore="true"
+                        aria-pressed={typography.textAlign === 'left'}
+                        onClick={() => updateReaderTypography({ textAlign: 'left' })}
+                        className={`min-h-[34px] px-2 py-1 rounded-lg text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 transition-colors ${
+                          typography.textAlign === 'left'
+                            ? 'bg-[#8B5CF6]/25 border border-[#8B5CF6]/55 text-[#F3E8FF] cream:bg-[#7C3AED]/15 cream:border-[#7C3AED]/55 cream:text-[#4C1D95] neon-green:bg-[#00E676]/20 neon-green:border-[#00E676]/55 neon-green:text-[#00E676]'
+                            : 'border border-transparent text-[#94A3B8] hover:text-[#E2E8F0] cream:text-[#6B5F55] cream:hover:text-[#241E1A] neon-green:text-[#8AA696] neon-green:hover:text-[#E8F3EC]'
+                        }`}
+                      >
+                        <AlignLeft className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span>Sola Yaslı</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-swipe-ignore="true"
+                        aria-pressed={typography.textAlign === 'justify'}
+                        onClick={() => updateReaderTypography({ textAlign: 'justify' })}
+                        className={`min-h-[34px] px-2 py-1 rounded-lg text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 transition-colors ${
+                          typography.textAlign === 'justify'
+                            ? 'bg-[#8B5CF6]/25 border border-[#8B5CF6]/55 text-[#F3E8FF] cream:bg-[#7C3AED]/15 cream:border-[#7C3AED]/55 cream:text-[#4C1D95] neon-green:bg-[#00E676]/20 neon-green:border-[#00E676]/55 neon-green:text-[#00E676]'
+                            : 'border border-transparent text-[#94A3B8] hover:text-[#E2E8F0] cream:text-[#6B5F55] cream:hover:text-[#241E1A] neon-green:text-[#8AA696] neon-green:hover:text-[#E8F3EC]'
+                        }`}
+                      >
+                        <AlignJustify className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span>İki Yana Yaslı</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Live Compact Typography Preview */}
+                <div
+                  lang="tr"
+                  className={`rounded-xl border py-2.5 transition-all bg-[#09080E] border-[#2A2442]/80 text-[#CBD5E1] cream:bg-[#FBF7F0] cream:border-[#E2D8C8] cream:text-[#241E1A] neon-green:bg-[#070C0A] neon-green:border-[#00E676]/20 neon-green:text-[#E8F3EC] ${
+                    useSerif ? 'font-reader-serif' : 'font-reader-sans'
+                  } ${
+                    typography.marginPreset === 'narrow'
+                      ? 'px-2.5'
+                      : typography.marginPreset === 'wide'
+                      ? 'px-7'
+                      : 'px-4'
+                  }`}
+                >
+                  <p
+                    className="text-xs indent-4"
+                    style={{
+                      lineHeight: typography.lineHeight,
+                      marginBottom: `${Math.min(typography.paragraphGapRem, 1.8) * 0.75}rem`,
+                      textAlign: typography.textAlign,
+                      hyphens: typography.textAlign === 'justify' ? 'auto' : 'manual'
+                    }}
+                  >
+                    Gece rüzgârı taş koridorlardan süzülürken eski sayfanın kenarları sessizce
+                    kımıldadı.
+                  </p>
+                  <p
+                    className="text-xs indent-4 mb-0"
+                    style={{
+                      lineHeight: typography.lineHeight,
+                      textAlign: typography.textAlign,
+                      hyphens: typography.textAlign === 'justify' ? 'auto' : 'manual'
+                    }}
+                  >
+                    Satır aralığı, paragraf boşluğu ve kenar düzeni okuma ekranına anında yansır.
+                  </p>
                 </div>
               </div>
 
