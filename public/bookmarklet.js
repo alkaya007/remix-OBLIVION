@@ -270,30 +270,70 @@
     '.cookie-banner'
   ].join(',');
 
-  // Strict SPA loading skeleton & site UI chrome detector
-  const LOADING_OR_CHROME_RE =
-    /(bölüm\s+yükleniyor|bolum\s+yukleniyor|yükleniyor\.{2,3}|yukleniyor\.{2,3}|loading\s+chapter|okuyucu\s+ayarları|okuyucu\s+ayarlari|okuma\s+deneyiminizi\s+özelleştirin|okuma\s+deneyiminizi\s+ozellestirin|yazı\s+tipi\s+ailesi|yazi\s+tipi\s+ailesi|kendi\s+hik[âa]yeni\s+burada\s+yay[ıi]nla|yorumu\s+bildir)/i;
+  // Only true loading-skeleton phrases indicate an unloaded SPA chapter
+  const STORY_LOADING_RE =
+    /(bölüm\s+yükleniyor|bolum\s+yukleniyor|loading\s+chapter|yükleniyor\.\.\.|yukleniyor\.\.\.)/i;
 
-  const BODY_LOADING_RE =
-    /(bölüm\s+yükleniyor|bolum\s+yukleniyor|loading\s+chapter|loading\.\.\.)/i;
-
+  // Fixed site chrome lines to REMOVE from extracted text (never reject a real chapter for these!)
   const CHROME_LINE_JUNK_RE =
-    /(yorumu\s+bildir|kendi\s+hik[âa]yeni\s+burada\s+yay[ıi]nla|özgün\s+novelini\s+yaz|ozgun\s+novelini\s+yaz|okuyucu\s+ayarları|okuyucu\s+ayarlari|okuma\s+deneyiminizi\s+özelleştirin|okuma\s+deneyiminizi\s+ozellestirin|yazı\s+tipi\s+ailesi|yazi\s+tipi\s+ailesi|yorum\s+yapmak\s+için|hakaret\/taciz|bu\s+site\s+çerez|bölüm\s+yükleniyor|bolum\s+yukleniyor|loading\s+chapter)/i;
+    /(kendi\s+hik[âa]yeni\s+burada\s+yay[ıi]nla|özgün\s+novelini\s+yaz|ozgun\s+novelini\s+yaz|okuyucu\s+ayarları|okuyucu\s+ayarlari|okuma\s+deneyiminizi\s+özelleştirin|okuma\s+deneyiminizi\s+ozellestirin|yazı\s+tipi\s+ailesi|yazi\s+tipi\s+ailesi|yorum\s+yapmak\s+için|hakaret\/taciz|bu\s+site\s+çerez|bölüm\s+yükleniyor|bolum\s+yukleniyor|loading\s+chapter|yorumu\s+bildir)/i;
 
+  // Comment block cut-off marker: chop everything from here downward so comments never pollute story text
+  const COMMENT_CUTOFF_RE =
+    /(?:yorumu\s+bildir|^\s*yorumlar(?:\s*\(\d+\)|\s*:\s*|\s+\d+)?\s*$|^\s*comments?(?:\s*\(\d+\)|\s*:\s*|\s+\d+)?\s*$)/i;
+
+  /**
+   * Cleans site UI chrome lines and truncates trailing comment sections instead of rejecting valid chapters.
+   */
+  const cleanExtractedText = (rawText) => {
+    const rawLines = String(rawText || '').split(/\n+/);
+    const kept = [];
+    for (let i = 0; i < rawLines.length; i++) {
+      const line = tx(rawLines[i]);
+      if (!line) continue;
+      if (COMMENT_CUTOFF_RE.test(line)) {
+        // Cut off trailing comment section once we reach "Yorumu Bildir" or "Yorumlar"
+        if (kept.length > 0 || /yorumu\s+bildir/i.test(line)) {
+          break;
+        }
+        continue;
+      }
+      if (NAV_LINE_JUNK_RE.test(line) || CHROME_LINE_JUNK_RE.test(line)) {
+        continue;
+      }
+      kept.push(line);
+    }
+    return kept.join('\n\n');
+  };
+
+  /**
+   * Only rejects genuinely unloaded/short text (< 250 chars or loading shell with < 800 chars).
+   * NEVER rejects a real chapter (>= 800 cleaned chars and >= 5 narrative paragraphs).
+   */
   const isLoadingOrChromeText = (text, minChars) => {
     const threshold = typeof minChars === 'number' ? minChars : 250;
     const raw = String(text || '').trim();
-    const clean = tx(raw);
-    if (!clean || clean.length < threshold) return true;
-    if (LOADING_OR_CHROME_RE.test(clean)) return true;
+    const cleaned = cleanExtractedText(raw);
+    const cleanedLen = cleaned.length;
 
-    const realParagraphs = raw
+    const narrativeParagraphs = cleaned
       .split(/\n+/)
       .map(tx)
-      .filter((line) => line.length >= 20).length;
-    const sentenceMatches = clean.match(/[.!?…]+(?:\s|$|["'”’)\]])/g);
+      .filter((line) => line.length >= 25).length;
+
+    // Real chapter safe-pass: >= 800 cleaned chars & >= 5 narrative paragraphs -> NEVER reject
+    if (cleanedLen >= 800 && narrativeParagraphs >= 5) {
+      return false;
+    }
+
+    if (!cleaned || cleanedLen < threshold) return true;
+
+    // If raw text still says "Bölüm yükleniyor" / "Loading chapter" and cleaned story is < 800 chars -> unloaded
+    if (STORY_LOADING_RE.test(raw) && cleanedLen < 800) return true;
+
+    const sentenceMatches = cleaned.match(/[.!?…]+(?:\s|$|["'”’)\]])/g);
     const sentenceCount = sentenceMatches ? sentenceMatches.length : 0;
-    if (realParagraphs < 3 && sentenceCount < 3) return true;
+    if (narrativeParagraphs < 3 && sentenceCount < 3) return true;
 
     return false;
   };
@@ -718,16 +758,9 @@
       }
     }
 
-    let joined = lines.join('\n\n');
+    let joined = cleanExtractedText(lines.join('\n\n'));
     if (joined.length < 180) {
-      const fallback = String(clone.textContent || '')
-        .split(/\n+/)
-        .map(tx)
-        .filter(
-          (line) =>
-            Boolean(line) && !NAV_LINE_JUNK_RE.test(line) && !CHROME_LINE_JUNK_RE.test(line)
-        )
-        .join('\n\n');
+      const fallback = cleanExtractedText(clone.textContent || '');
       if (fallback.length > joined.length) joined = fallback;
     }
 
@@ -793,10 +826,11 @@
     let bestRaw = '';
 
     const considerCandidate = (candidateText) => {
-      if (!candidateText) return;
-      if (candidateText.length > bestRaw.length) bestRaw = candidateText;
-      if (!isLoadingOrChromeText(candidateText, 250) && candidateText.length > bestValid.length) {
-        bestValid = candidateText;
+      const cleaned = cleanExtractedText(candidateText);
+      if (!cleaned) return;
+      if (cleaned.length > bestRaw.length) bestRaw = cleaned;
+      if (!isLoadingOrChromeText(cleaned, 250) && cleaned.length > bestValid.length) {
+        bestValid = cleaned;
       }
     };
 
@@ -804,7 +838,7 @@
     for (let i = 0; i < priorityEls.length; i++) {
       const candidateText = extractTextFromElement(priorityEls[i]);
       considerCandidate(candidateText);
-      if (bestValid.length >= 600) break;
+      if (bestValid.length >= 800) break;
     }
 
     if (bestValid.length < 400 && doc.body) {
@@ -1325,10 +1359,10 @@
   };
 
   /**
-   * Hidden same-origin <iframe> fallback for JS-rendered (SPA) chapters.
-   * Waits up to 12s (300ms interval) until "Bölüm yükleniyor" / "Loading..." disappears from
-   * iframeDoc.body.innerText AND extractChapter returns clean story text (>= 300 chars, !isLoadingOrChromeText).
-   * Always cleans up the iframe inside `finally` and safely handles X-Frame-Options / CSP blocks.
+   * In-viewport invisible same-origin <iframe> fallback for JS-rendered (SPA) chapters on mobile/desktop.
+   * Uses in-viewport opacity:0.005 so Android Chrome never background-throttles hydration.
+   * Waits up to 15s (300ms poll), exits immediately once clean text >= 800 chars without loading banner,
+   * and ALWAYS cleans up inside `finally`.
    */
   const fetchChapterViaIframe = async (item, effectiveBookTitle, shouldAbort) => {
     let targetUrl;
@@ -1341,12 +1375,12 @@
       (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') ||
       targetUrl.origin !== window.location.origin
     ) {
-      return { ok: false, reason: 'Farklı origin' };
+      return { ok: false, reason: 'Erişim/CSP engeli' };
     }
 
     const iframe = document.createElement('iframe');
     iframe.style.cssText =
-      'position:fixed;left:-9999px;top:0;width:1024px;height:800px;opacity:0;pointer-events:none;border:0;';
+      'position:fixed;top:0;left:0;width:390px;height:700px;opacity:0.005;pointer-events:none;z-index:-1;border:0;';
     iframe.setAttribute('aria-hidden', 'true');
     iframe.tabIndex = -1;
 
@@ -1368,13 +1402,14 @@
       mountHost.appendChild(iframe);
       iframe.src = targetUrl.href;
 
-      const MAX_WAIT_MS = 12000;
+      const MAX_WAIT_MS = 15000;
       const POLL_MS = 300;
       const deadline = Date.now() + MAX_WAIT_MS;
 
       let bestLen = 0;
+      let prevShortValidLen = 0;
       let lockedDetected = false;
-      let sawLoadingOrChrome = false;
+      let sawBodyLoading = false;
       let blockedTicksAfterLoad = 0;
 
       while (Date.now() < deadline) {
@@ -1382,7 +1417,7 @@
           return { ok: false, reason: 'Durduruldu' };
         }
         if (errored) {
-          return { ok: false, reason: 'Iframe hatası' };
+          return { ok: false, reason: 'Erişim/CSP engeli' };
         }
 
         let doc = null;
@@ -1399,7 +1434,7 @@
         if (accessBlocked || (loaded && !doc)) {
           blockedTicksAfterLoad++;
           if (blockedTicksAfterLoad >= 2) {
-            return { ok: false, reason: 'Iframe engelli' };
+            return { ok: false, reason: 'Erişim/CSP engeli' };
           }
           await wait(POLL_MS);
           continue;
@@ -1408,23 +1443,41 @@
         if (doc && doc.body && (loaded || (doc.URL && doc.URL !== 'about:blank'))) {
           try {
             const visibleBodyText = tx(doc.body.innerText || '');
-            const stillLoading = BODY_LOADING_RE.test(visibleBodyText);
-            if (stillLoading) {
-              sawLoadingOrChrome = true;
-            } else {
-              const extracted = extractChapter(doc, item.u, item.t, effectiveBookTitle);
-              const len = extracted.content ? extracted.content.length : 0;
-              const invalidChrome = isLoadingOrChromeText(extracted.content, 300);
-              if (invalidChrome) {
-                sawLoadingOrChrome = true;
-              } else {
+            const bodyStillLoading = STORY_LOADING_RE.test(visibleBodyText);
+            if (bodyStillLoading) sawBodyLoading = true;
+
+            const extracted = extractChapter(doc, item.u, item.t, effectiveBookTitle);
+            const cleanedText = cleanExtractedText(extracted.content || '');
+            const len = cleanedText.length;
+            if (len > bestLen) bestLen = len;
+
+            // Early exit: real chapter (>= 800 cleaned chars) ready immediately -> close iframe & return!
+            if (len >= 800 && !STORY_LOADING_RE.test(cleanedText)) {
+              return {
+                ok: true,
+                via: 'iframe',
+                chapter: buildResolvedChapterObj(item, {
+                  title: extracted.title,
+                  content: cleanedText
+                })
+              };
+            }
+
+            // Shorter valid chapter (250..799 chars): accept once loading banner is gone & text stabilized
+            if (!bodyStillLoading && !isLoadingOrChromeText(cleanedText, 250)) {
+              if (prevShortValidLen > 0 && len === prevShortValidLen) {
                 return {
                   ok: true,
                   via: 'iframe',
-                  chapter: buildResolvedChapterObj(item, extracted)
+                  chapter: buildResolvedChapterObj(item, {
+                    title: extracted.title,
+                    content: cleanedText
+                  })
                 };
               }
-              if (len > bestLen) bestLen = len;
+              prevShortValidLen = len;
+            } else {
+              prevShortValidLen = 0;
             }
 
             if (detectLockedDoc(doc)) {
@@ -1439,12 +1492,12 @@
       }
 
       if (lockedDetected) return { ok: false, reason: 'Kilitli/Ücretli' };
-      if (blockedTicksAfterLoad > 0) return { ok: false, reason: 'Iframe engelli' };
-      if (sawLoadingOrChrome) return { ok: false, reason: 'İçerik yüklenemedi / SPA' };
-      if (loaded) return { ok: false, reason: 'Boş: ' + bestLen + ' krk' };
+      if (blockedTicksAfterLoad > 0) return { ok: false, reason: 'Erişim/CSP engeli' };
+      if (sawBodyLoading && bestLen < 250) return { ok: false, reason: 'Yükleniyor ekranında kaldı' };
+      if (loaded) return { ok: false, reason: 'Çok kısa: ' + bestLen + ' krk' };
       return { ok: false, reason: 'Zaman aşımı' };
     } catch {
-      return { ok: false, reason: 'Iframe engelli' };
+      return { ok: false, reason: 'Erişim/CSP engeli' };
     } finally {
       iframe.removeEventListener('load', onLoad);
       iframe.removeEventListener('error', onError);
@@ -1469,7 +1522,7 @@
    * Fetches a single chapter with:
    * - Automatic preferIframe bypass once an SPA shell is detected in this session
    * - Adaptive backoff (429/503 -> 3000ms -> 6000ms + session throttle)
-   * - Strict rejection of loading/chrome shells via isLoadingOrChromeText -> immediate iframe fallback
+   * - Clean separation of UI chrome stripping vs genuinely unloaded SPA detection
    */
   const fetchChapterWithRetry = async (item, effectiveBookTitle, parser, opts) => {
     const onStatus = opts && opts.onStatus;
@@ -1481,8 +1534,7 @@
 
     if (preferIframe) {
       if (onStatus) onStatus('SPA modu · iframe bekleniyor');
-      const directIframeRes = await fetchChapterViaIframe(item, effectiveBookTitle, shouldAbort);
-      return directIframeRes;
+      return fetchChapterViaIframe(item, effectiveBookTitle, shouldAbort);
     }
 
     let lastFetchReason = 'Ağ hatası';
@@ -1538,17 +1590,18 @@
 
         const html = await resp.text();
         const parsedDoc = parser.parseFromString(html, 'text/html');
-        const rawBodyText = tx(parsedDoc.body ? parsedDoc.body.textContent : '');
         const extracted = extractChapter(parsedDoc, item.u, item.t, effectiveBookTitle);
-        const len = extracted.content ? extracted.content.length : 0;
-        const shellDetected =
-          BODY_LOADING_RE.test(rawBodyText) || isLoadingOrChromeText(extracted.content, 250);
+        const cleanedText = cleanExtractedText(extracted.content || '');
+        const len = cleanedText.length;
 
-        if (!shellDetected) {
+        if (!isLoadingOrChromeText(cleanedText, 250)) {
           return {
             ok: true,
             via: 'fetch',
-            chapter: buildResolvedChapterObj(item, extracted)
+            chapter: buildResolvedChapterObj(item, {
+              title: extracted.title,
+              content: cleanedText
+            })
           };
         }
 
@@ -1559,9 +1612,11 @@
           break;
         }
 
-        // SPA skeleton or UI chrome detected -> switch session to preferIframe & break immediately to iframe
+        // Unloaded SPA shell -> switch session to preferIframe & break immediately to iframe
         detectedSpaShell = true;
-        lastFetchReason = 'İçerik yüklenemedi / SPA';
+        lastFetchReason = STORY_LOADING_RE.test(tx(parsedDoc.body ? parsedDoc.body.textContent : ''))
+          ? 'Yükleniyor ekranında kaldı'
+          : 'Çok kısa: ' + len + ' krk';
         if (onPreferIframe) onPreferIframe();
         break;
       } catch (err) {
@@ -1580,7 +1635,7 @@
       return { ok: false, reason: 'Durduruldu' };
     }
 
-    // Fallback: hidden same-origin <iframe> (waits up to 12s for SPA hydration)
+    // Fallback: in-viewport invisible same-origin <iframe> (waits up to 15s for SPA hydration)
     if (onStatus) {
       onStatus(
         detectedSpaShell
@@ -1603,19 +1658,13 @@
     if (lastHttpStatus === 429 || lastHttpStatus === 503 || lastHttpStatus === 403) {
       return { ok: false, reason: 'HTTP ' + lastHttpStatus };
     }
-    if (iframeResult.reason === 'İçerik yüklenemedi / SPA' || detectedSpaShell) {
-      return { ok: false, reason: iframeResult.reason || 'İçerik yüklenemedi / SPA' };
-    }
-    if (iframeResult.reason === 'Zaman aşımı') {
-      return { ok: false, reason: 'Zaman aşımı' };
-    }
-    if (iframeResult.reason && iframeResult.reason.indexOf('Boş:') === 0) {
+    if (iframeResult.reason) {
       return { ok: false, reason: iframeResult.reason };
     }
     if (lastShortLen >= 0) {
-      return { ok: false, reason: 'Boş: ' + lastShortLen + ' krk' };
+      return { ok: false, reason: 'Çok kısa: ' + lastShortLen + ' krk' };
     }
-    return { ok: false, reason: lastFetchReason || iframeResult.reason || 'Hata' };
+    return { ok: false, reason: lastFetchReason || 'Hata' };
   };
 
   // Build clean OBLIVION overlay UI (zero innerHTML)
@@ -2263,7 +2312,13 @@
           slot.reason = result.reason;
         }
 
-        if (i < activeBatchSlots.length - 1 && !stopped) await wait(sessionDelayMs);
+        // Leave at least 600ms breathing room between consecutive iframe openings to avoid 429
+        if (i < activeBatchSlots.length - 1 && !stopped) {
+          const gapMs = preferIframe || result.via === 'iframe'
+            ? Math.max(sessionDelayMs, 600)
+            : sessionDelayMs;
+          await wait(gapMs);
+        }
       }
 
       running = false;
