@@ -210,7 +210,6 @@
     '.reading-content',
     '.prose',
     '.chapter-body',
-    '.text-left',
     '.entry-content',
     '.epcontent',
     '.post-content',
@@ -238,7 +237,8 @@
     'textarea'
   ].join(',');
 
-  // Broad UI/chrome selectors: NEVER delete a matched element if it holds >1200 chars or >6 <p> tags
+  // Broad UI/chrome selectors: NEVER delete a matched element if it holds >1200 chars or >6 <p> tags.
+  // Avoids substring traps like [class*="ad-"] / [class*="ads"] which match "read-", "head-", "reads", etc.
   const BROAD_JUNK_SELECTORS = [
     '[role="dialog"]',
     '[aria-modal="true"]',
@@ -261,9 +261,12 @@
     '[class*="toast"]',
     '[class*="popup"]',
     '.ads',
-    '[class*="ads"]',
-    '[id*="ads"]',
-    '[class*="ad-"]',
+    '.ad-box',
+    '.ad-slot',
+    '.ad-container',
+    '.ad-wrapper',
+    '.adsbygoogle',
+    '[id^="google_ads"]',
     '[class*="advert"]',
     '.chapter-nav',
     '.nav-links',
@@ -307,24 +310,29 @@
   const cleanExtractedText = (rawText) => {
     const rawLines = String(rawText || '').split(/\n+/);
 
-    // Pass 1: filter obvious junk lines while marking candidate comment-section lines
+    // Pass 1: filter obvious short UI/chrome lines while marking candidate comment-section boundaries
     const filtered = [];
     let totalKeptChars = 0;
     for (let i = 0; i < rawLines.length; i++) {
       const line = tx(rawLines[i]);
       if (!line) continue;
       const isCommentBoundary = COMMENT_CUTOFF_RE.test(line);
-      if (!isCommentBoundary && (NAV_LINE_JUNK_RE.test(line) || CHROME_LINE_JUNK_RE.test(line))) {
+      if (
+        !isCommentBoundary &&
+        line.length < 300 &&
+        (NAV_LINE_JUNK_RE.test(line) || CHROME_LINE_JUNK_RE.test(line))
+      ) {
         continue;
       }
       filtered.push({ line, isCommentBoundary });
       if (!isCommentBoundary) totalKeptChars += line.length + 2;
     }
 
-    // Pass 2: cut at comment boundary ONLY if we are >= 800 chars in AND past the first 50% of text
+    // Pass 2: cut at comment boundary ONLY after >= 800 chars (and past first 50%, capped at 2500
+    // so long comment sections below a chapter don't push the 50% threshold past the story end)
     const kept = [];
     let charsSoFar = 0;
-    const minCutOffset = Math.max(800, Math.floor(totalKeptChars * 0.5));
+    const minCutOffset = Math.max(800, Math.min(2500, Math.floor(totalKeptChars * 0.5)));
     for (let i = 0; i < filtered.length; i++) {
       const entry = filtered[i];
       if (entry.isCommentBoundary) {
@@ -714,7 +722,36 @@
     return 'Bölüm';
   };
 
-  // Uses live doc.defaultView.getComputedStyle pruning + strict >1200-char / >6-<p> container protection
+  // Losslessly preserves block/line boundaries (<br>, <p>, <div>, headings, etc.) on a cloned DOM node
+  const extractLinesWithBlockBoundaries = (clone) => {
+    const cloneDoc = clone.ownerDocument || document;
+
+    const brs = clone.querySelectorAll('br');
+    for (let i = 0; i < brs.length; i++) {
+      const br = brs[i];
+      if (br.parentNode) {
+        br.parentNode.replaceChild(cloneDoc.createTextNode('\n'), br);
+      }
+    }
+
+    const blockTags = clone.querySelectorAll(
+      'p,div,h1,h2,h3,h4,h5,h6,blockquote,li,section,article,tr,hr'
+    );
+    for (let i = 0; i < blockTags.length; i++) {
+      const b = blockTags[i];
+      if (!b.parentNode) continue;
+      b.parentNode.insertBefore(cloneDoc.createTextNode('\n'), b);
+      if (b.nextSibling) {
+        b.parentNode.insertBefore(cloneDoc.createTextNode('\n'), b.nextSibling);
+      } else {
+        b.parentNode.appendChild(cloneDoc.createTextNode('\n'));
+      }
+    }
+
+    return String(clone.textContent || '');
+  };
+
+  // Uses live display/visibility pruning (NEVER opacity:0 so fade-in paragraphs survive) + >1200-char protection
   const extractTextFromElement = (sourceEl) => {
     const ownerDoc = sourceEl.ownerDocument;
     const liveWin = ownerDoc && ownerDoc.defaultView ? ownerDoc.defaultView : null;
@@ -722,11 +759,7 @@
     if (liveWin && !isProtectedMainContainer(sourceEl)) {
       try {
         const rootStyle = liveWin.getComputedStyle(sourceEl);
-        if (
-          rootStyle.display === 'none' ||
-          rootStyle.visibility === 'hidden' ||
-          Number(rootStyle.opacity) === 0
-        ) {
+        if (rootStyle.display === 'none' || rootStyle.visibility === 'hidden') {
           return '';
         }
       } catch {
@@ -736,7 +769,8 @@
 
     const clone = sourceEl.cloneNode(true);
 
-    // Strip small hidden UI modals/drawers in live iframe/page DOM, NEVER touching >1200-char main containers
+    // Strip genuinely hidden (display:none / visibility:hidden) small UI modals/drawers in live DOM;
+    // NEVER prune opacity:0 (fade-in/scroll-reveal story paragraphs) and NEVER touch >1200-char containers
     if (liveWin) {
       try {
         const origNodes = sourceEl.querySelectorAll('*');
@@ -746,7 +780,7 @@
           const origEl = origNodes[i];
           if (isProtectedMainContainer(origEl)) continue;
           const st = liveWin.getComputedStyle(origEl);
-          if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) {
+          if (st.display === 'none' || st.visibility === 'hidden') {
             cloneNodes[i].setAttribute('data-obl-hidden', '1');
           }
         }
@@ -759,6 +793,12 @@
       } catch {
         // Fallback to selector-based cleanup only
       }
+    }
+
+    // Remove bookmarklet panel itself if ever cloned inside body/main
+    const ownPanels = clone.querySelectorAll('#obl_bm,#obl_bm_toast');
+    for (let i = 0; i < ownPanels.length; i++) {
+      if (ownPanels[i].parentNode) ownPanels[i].parentNode.removeChild(ownPanels[i]);
     }
 
     // 1. Always remove strictly non-content tags (script, style, nav, button, etc.)
@@ -776,45 +816,7 @@
       node.parentNode.removeChild(node);
     }
 
-    const brs = clone.querySelectorAll('br');
-    for (let i = 0; i < brs.length; i++) {
-      const br = brs[i];
-      if (br.parentNode) {
-        br.parentNode.replaceChild(clone.ownerDocument.createTextNode('\n'), br);
-      }
-    }
-
-    const lines = [];
-    const blocks = clone.querySelectorAll('p,div,h1,h2,h3,h4,blockquote,li');
-    for (let i = 0; i < blocks.length; i++) {
-      const node = blocks[i];
-      if (
-        node.tagName === 'DIV' &&
-        node.querySelector('p,div,blockquote,ul,ol,section,article')
-      ) {
-        continue;
-      }
-      const parts = String(node.textContent || '').split(/\n+/);
-      for (let j = 0; j < parts.length; j++) {
-        const cleaned = tx(parts[j]);
-        if (!cleaned) continue;
-        if (
-          !COMMENT_CUTOFF_RE.test(cleaned) &&
-          (NAV_LINE_JUNK_RE.test(cleaned) || CHROME_LINE_JUNK_RE.test(cleaned))
-        ) {
-          continue;
-        }
-        lines.push(cleaned);
-      }
-    }
-
-    let joined = cleanExtractedText(lines.join('\n\n'));
-    if (joined.length < 180) {
-      const fallback = cleanExtractedText(clone.textContent || '');
-      if (fallback.length > joined.length) joined = fallback;
-    }
-
-    return joined;
+    return cleanExtractedText(extractLinesWithBlockBoundaries(clone));
   };
 
   const extractNextDataText = (doc) => {
@@ -871,31 +873,159 @@
     }
   };
 
+  const getDomDepth = (el) => {
+    let depth = 0;
+    let curEl = el;
+    while (curEl && curEl.parentElement && depth < 40) {
+      depth++;
+      curEl = curEl.parentElement;
+    }
+    return depth;
+  };
+
+  const getElementLinkRatio = (el) => {
+    if (!el) return 0;
+    const totalLen = tx(el.textContent).length;
+    if (totalLen <= 0) return 1;
+    let linkLen = 0;
+    const links = el.querySelectorAll('a');
+    for (let i = 0; i < links.length; i++) {
+      linkLen += tx(links[i].textContent).length;
+    }
+    return Math.min(1, linkLen / totalLen);
+  };
+
+  const scoreExtractedNarrative = (el, cleanedText) => {
+    if (!cleanedText) return -1;
+    const lines = cleanedText.split(/\n+/).map(tx).filter(Boolean);
+    let narrativeLines = 0;
+    let narrativeChars = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      if (l.length >= 30 || (l.length >= 12 && /[.!?…"”'’»)]$/.test(l))) {
+        narrativeLines++;
+        narrativeChars += l.length;
+      }
+    }
+    const linkRatio = el ? getElementLinkRatio(el) : 0;
+    if (linkRatio > 0.45) return -1;
+    const depthBonus = el ? Math.min(getDomDepth(el), 24) * 18 : 0;
+    const narrativeRatio = narrativeChars / Math.max(cleanedText.length, 1);
+    return (
+      narrativeLines * 240 +
+      narrativeChars * 1.25 +
+      cleanedText.length * 0.2 * (1 - linkRatio) +
+      narrativeRatio * 1200 +
+      depthBonus -
+      linkRatio * 3500
+    );
+  };
+
+  const isStoryLikeLine = (line) => {
+    if (!line) return false;
+    if (line.length > 30) return true;
+    // Preserve short dialogue / narrative sentences ("Evet.", "— Bekle!", etc.)
+    if (line.length >= 8 && /^["'“”‘’«»—–\-]/.test(line)) return true;
+    if (line.length >= 12 && /[.!?…]["'”’»)]?$/.test(line)) return true;
+    return false;
+  };
+
+  /**
+   * Bulletproof last-resort body fallback: when doc.body has >= 2,000 raw chars yet selector/container
+   * extraction still returned < 600 chars, strips ONLY strict non-content tags (NO [class*="..."] deletion!),
+   * keeps story-like paragraphs (> 30 chars or dialogue/sentence lines), removes known fixed UI chrome,
+   * and truncates trailing comments after index >= 800.
+   */
+  const extractBulletproofBodyFallback = (doc) => {
+    if (!doc || !doc.body) return '';
+    try {
+      const bodyClone = doc.body.cloneNode(true);
+      const strictStrip = bodyClone.querySelectorAll(
+        '#obl_bm,#obl_bm_toast,script,style,noscript,svg,nav,header,footer,aside,form,button,iframe,template,input,select,textarea'
+      );
+      for (let i = 0; i < strictStrip.length; i++) {
+        if (strictStrip[i].parentNode) strictStrip[i].parentNode.removeChild(strictStrip[i]);
+      }
+
+      const rawLines = extractLinesWithBlockBoundaries(bodyClone).split(/\n+/);
+      const filtered = [];
+      let totalKeptChars = 0;
+
+      for (let i = 0; i < rawLines.length; i++) {
+        const line = tx(rawLines[i]);
+        if (!line) continue;
+        const isCommentBoundary = COMMENT_CUTOFF_RE.test(line);
+        if (isCommentBoundary) {
+          filtered.push({ line, isCommentBoundary: true });
+          continue;
+        }
+        if (line.length < 300 && (NAV_LINE_JUNK_RE.test(line) || CHROME_LINE_JUNK_RE.test(line))) {
+          continue;
+        }
+        if (/^\d+\s+(saniye|dakika|saat|gün|hafta|ay|yıl)\s+önce$/i.test(line)) {
+          continue;
+        }
+        if (!isStoryLikeLine(line)) continue;
+        filtered.push({ line, isCommentBoundary: false });
+        totalKeptChars += line.length + 2;
+      }
+
+      const kept = [];
+      let charsSoFar = 0;
+      const minCutOffset = Math.max(800, Math.min(2500, Math.floor(totalKeptChars * 0.5)));
+      for (let i = 0; i < filtered.length; i++) {
+        const entry = filtered[i];
+        if (entry.isCommentBoundary) {
+          if (charsSoFar >= minCutOffset) break;
+          continue;
+        }
+        kept.push(entry.line);
+        charsSoFar += entry.line.length + 2;
+      }
+
+      return kept.join('\n\n');
+    } catch {
+      return '';
+    }
+  };
+
   const extractChapter = (doc, pageUrl, fallbackTitle, bookTitle) => {
     let bestValid = '';
+    let bestValidScore = -1;
     let bestRaw = '';
 
-    const considerCandidate = (candidateText) => {
+    const considerCandidate = (candidateText, sourceEl, minAcceptChars) => {
       const cleaned = cleanExtractedText(candidateText);
       if (!cleaned) return;
       if (cleaned.length > bestRaw.length) bestRaw = cleaned;
-      if (!isLoadingOrChromeText(cleaned, 250) && cleaned.length > bestValid.length) {
+      const minChars = typeof minAcceptChars === 'number' ? minAcceptChars : 250;
+      if (cleaned.length < minChars) return;
+      if (isLoadingOrChromeText(cleaned, minChars)) return;
+      const score = scoreExtractedNarrative(sourceEl, cleaned);
+      if (score > bestValidScore) {
+        bestValidScore = score;
         bestValid = cleaned;
       }
     };
 
+    // Stage 1: Scan ALL priority selector candidates (never stop at first match!);
+    // accept ONLY candidates with >= 800 cleaned chars and highest narrative score.
     const priorityEls = doc.querySelectorAll(PRIORITY_SELECTORS);
     for (let i = 0; i < priorityEls.length; i++) {
-      const candidateText = extractTextFromElement(priorityEls[i]);
-      considerCandidate(candidateText);
-      if (bestValid.length >= 800) break;
+      const el = priorityEls[i];
+      if (el.closest('#obl_bm,[role="dialog"],[aria-modal="true"],header,footer,nav,aside')) {
+        continue;
+      }
+      const candidateText = extractTextFromElement(el);
+      considerCandidate(candidateText, el, 800);
     }
 
-    if (bestValid.length < 400 && doc.body) {
+    // Stage 2: Deepest narrative container scoring (<p> + <div> + <br> text blocks)
+    if (bestValid.length < 800 && doc.body) {
       const liveWin = doc.defaultView || null;
-      let bestEl = null;
-      let bestScore = 0;
+      const scoredContainers = [];
       const containers = doc.body.querySelectorAll('div,section,article,main');
+
       for (let i = 0; i < containers.length; i++) {
         const el = containers[i];
         if (el.closest('#obl_bm,[role="dialog"],[aria-modal="true"],header,footer,nav,aside')) {
@@ -904,7 +1034,7 @@
         const idClass = (el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '');
         if (
           !isProtectedMainContainer(el) &&
-          /(comment|sidebar|footer|header|navbar|menu|modal|drawer|setting|popup|cookie|ads|banner|promo|related|recommend|toast)/i.test(
+          /(?:^|[\s_-])(comment|comments|sidebar|footer|header|navbar|menu|modal|drawer|setting|settings|popup|cookie|ad-box|ad-slot|advert|banner|promo|related|recommend|toast)(?:$|[\s_-])/i.test(
             idClass
           )
         ) {
@@ -913,7 +1043,7 @@
         if (liveWin && !isProtectedMainContainer(el)) {
           try {
             const st = liveWin.getComputedStyle(el);
-            if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) {
+            if (st.display === 'none' || st.visibility === 'hidden') {
               continue;
             }
           } catch {
@@ -924,55 +1054,109 @@
         const totalLen = tx(el.textContent).length;
         if (totalLen < 200) continue;
 
-        let linkLen = 0;
-        const linksInEl = el.querySelectorAll('a');
-        for (let j = 0; j < linksInEl.length; j++) {
-          linkLen += tx(linksInEl[j].textContent).length;
-        }
-        const linkRatio = totalLen > 0 ? linkLen / totalLen : 1;
+        const linkRatio = getElementLinkRatio(el);
         if (linkRatio > 0.35) continue;
 
-        // Narrative paragraph density scoring: prioritize real story <p> (>40 chars, low link ratio, non-chrome)
-        const pNodes = el.querySelectorAll('p');
-        let narrativePCount = 0;
+        // Count BOTH <p> paragraphs AND leaf / direct-text <div> blocks
+        let narrativeBlockCount = 0;
         let narrativeChars = 0;
+
+        const pNodes = el.querySelectorAll('p');
         for (let p = 0; p < pNodes.length; p++) {
           const pNode = pNodes[p];
           const junkParent = pNode.closest(
             '[class*="comment"],[id*="comment"],[class*="modal"],[class*="setting"]'
           );
-          if (junkParent && !isProtectedMainContainer(junkParent)) {
-            continue;
-          }
+          if (junkParent && !isProtectedMainContainer(junkParent)) continue;
           const pText = tx(pNode.textContent);
-          if (pText.length <= 40) continue;
-          if (CHROME_LINE_JUNK_RE.test(pText)) continue;
+          if (pText.length <= 30) continue;
+          if (pText.length < 300 && CHROME_LINE_JUNK_RE.test(pText)) continue;
           if (/^\d+\s+(saniye|dakika|saat|gün|hafta|ay|yıl)\s+önce$/i.test(pText)) continue;
-          const pLinks = pNode.querySelectorAll('a');
-          let pLinkLen = 0;
-          for (let k = 0; k < pLinks.length; k++) pLinkLen += tx(pLinks[k].textContent).length;
-          if (pLinkLen / pText.length > 0.35) continue;
-          narrativePCount++;
+          if (getElementLinkRatio(pNode) > 0.35) continue;
+          narrativeBlockCount++;
           narrativeChars += pText.length;
         }
 
-        const score =
-          narrativePCount * 360 +
-          narrativeChars * 1.25 +
-          Math.min(totalLen, 25000) * 0.2 * (1 - linkRatio);
-        if (score > bestScore) {
-          bestScore = score;
-          bestEl = el;
+        // Also inspect <div> blocks (sites using <div> or <br>-separated text instead of <p>)
+        const divNodes = el.querySelectorAll('div');
+        for (let d = 0; d < divNodes.length; d++) {
+          const dNode = divNodes[d];
+          const hasBlockChild = Boolean(dNode.querySelector('p,div,blockquote,ul,ol,section,article'));
+          if (hasBlockChild) {
+            // Still count substantial direct text nodes inside this <div> (e.g. text + <br> + child div)
+            let directLen = 0;
+            for (let c = 0; c < dNode.childNodes.length; c++) {
+              if (dNode.childNodes[c].nodeType === 3) {
+                directLen += tx(dNode.childNodes[c].nodeValue).length;
+              }
+            }
+            if (directLen >= 60) {
+              narrativeBlockCount += Math.max(1, Math.min(8, Math.floor(directLen / 160)));
+              narrativeChars += directLen;
+            }
+            continue;
+          }
+          const dText = tx(dNode.textContent);
+          if (dText.length <= 35) continue;
+          if (dText.length < 300 && CHROME_LINE_JUNK_RE.test(dText)) continue;
+          if (/^\d+\s+(saniye|dakika|saat|gün|hafta|ay|yıl)\s+önce$/i.test(dText)) continue;
+          if (getElementLinkRatio(dNode) > 0.35) continue;
+          narrativeBlockCount++;
+          narrativeChars += dText.length;
         }
+
+        // Also count direct text nodes directly on `el` itself (e.g. <div class="chapter">text<br>text</div>)
+        let ownDirectLen = 0;
+        for (let c = 0; c < el.childNodes.length; c++) {
+          if (el.childNodes[c].nodeType === 3) {
+            ownDirectLen += tx(el.childNodes[c].nodeValue).length;
+          }
+        }
+        if (ownDirectLen >= 80) {
+          const brCount = el.querySelectorAll('br').length;
+          narrativeBlockCount += Math.max(1, Math.min(brCount + 1, Math.floor(ownDirectLen / 120)));
+          narrativeChars += ownDirectLen;
+        }
+
+        if (narrativeBlockCount === 0 && totalLen < 800) continue;
+
+        const narrativeRatio = Math.min(1, narrativeChars / Math.max(totalLen, 1));
+        const depthBonus = Math.min(getDomDepth(el), 24) * 35;
+        const score =
+          narrativeBlockCount * 320 +
+          narrativeChars * 1.2 +
+          narrativeRatio * 1400 +
+          Math.min(totalLen, 25000) * 0.15 * (1 - linkRatio) +
+          depthBonus;
+
+        scoredContainers.push({ el, score });
       }
-      if (bestEl) {
-        considerCandidate(extractTextFromElement(bestEl));
+
+      scoredContainers.sort((a, b) => b.score - a.score);
+      const topLimit = Math.min(3, scoredContainers.length);
+      for (let i = 0; i < topLimit; i++) {
+        const el = scoredContainers[i].el;
+        const extractedText = extractTextFromElement(el);
+        considerCandidate(extractedText, el, 250);
       }
     }
 
-    if (bestValid.length < 300) {
+    // Stage 3: __NEXT_DATA__ embedded JSON fallback
+    if (bestValid.length < 600) {
       const nextText = extractNextDataText(doc);
-      considerCandidate(nextText);
+      considerCandidate(nextText, null, 250);
+    }
+
+    // Stage 4: Bulletproof doc.body fallback — 2,000+ char rendered body must NEVER drop to < 600 chars!
+    if (doc.body && bestValid.length < 600) {
+      const rawBodyLen = tx(doc.body.innerText || doc.body.textContent || '').length;
+      if (rawBodyLen >= 2000) {
+        const rescuedText = extractBulletproofBodyFallback(doc);
+        if (rescuedText.length > bestRaw.length) bestRaw = rescuedText;
+        if (rescuedText.length >= 600 && !isLoadingOrChromeText(rescuedText, 250)) {
+          bestValid = rescuedText;
+        }
+      }
     }
 
     return {
