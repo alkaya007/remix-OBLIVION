@@ -2,11 +2,17 @@ import * as FenrirDB from './db';
 import { parseEpubFile } from './parsers/epubParser';
 import { parseTxtFile } from './parsers/txtParser';
 import type { ExtractedDomChapter } from './bookmarkletGenerator';
+import {
+  compareChaptersByNumber,
+  extractChapterNumber,
+  smartMergeChaptersIntoBook
+} from '../utils/chapterNumbering';
 import type { Book } from '../types';
 
 export interface BookmarkletPackageChapter {
   title: string;
   content: string;
+  chapterNumber?: number | null;
   sourceUrl?: string;
 }
 
@@ -32,6 +38,7 @@ export interface StagedImportChapter {
   index: number;
   title: string;
   content: string;
+  chapterNumber: number | null;
   sourceUrl?: string | null;
   plainTextPreview: string;
   wordCount: number;
@@ -174,15 +181,18 @@ function computeStagedChapterMetrics(
   index: number,
   title: string,
   cleanHtml: string,
-  sourceUrl?: string | null
+  sourceUrl?: string | null,
+  explicitChapterNumber?: number | null
 ): StagedImportChapter {
   const plain = htmlToPlainText(cleanHtml);
   const charCount = plain.length;
   const wordCount = plain ? plain.split(/\s+/).filter(Boolean).length : 0;
+  const cleanTitle = title.trim() || `Bölüm ${index + 1}`;
   return {
     index,
-    title: title.trim() || `Bölüm ${index + 1}`,
+    title: cleanTitle,
     content: cleanHtml,
+    chapterNumber: extractChapterNumber(cleanTitle, sourceUrl, explicitChapterNumber),
     sourceUrl: sourceUrl || null,
     plainTextPreview: plain.slice(0, 260),
     wordCount,
@@ -377,8 +387,12 @@ export function parseBookmarkletPayloadObject(
     const cleanHtml = sanitizeChapterHtmlClient(rawContent);
     const chUrl = sanitizeOptionalExternalUrl(item.sourceUrl || item.url);
     if (chUrl) lastScrapedChapterUrl = chUrl;
+    const rawNum =
+      typeof item.chapterNumber === 'number' && Number.isFinite(item.chapterNumber)
+        ? item.chapterNumber
+        : null;
 
-    chapters.push(computeStagedChapterMetrics(chapters.length, rawTitle, cleanHtml, chUrl));
+    chapters.push(computeStagedChapterMetrics(chapters.length, rawTitle, cleanHtml, chUrl, rawNum));
   }
 
   if (chapters.length === 0) {
@@ -565,8 +579,12 @@ export async function commitStagedImportToLibrary(params: {
         : ch.title || `Bölüm ${idx + 1}`
   }));
 
-  // Case 1: Create new book
+  // Case 1: Create new book (deduplicate & sort naturally by chapterNumber)
   if (!targetBookId) {
+    const sortedForNewBook = effectiveChapters
+      .map((ch, idx) => ({ ...ch, order: idx }))
+      .sort(compareChaptersByNumber);
+
     const now = Date.now();
     const bookId = `book_${now}_${Math.random().toString(36).slice(2, 8)}`;
     const book: Book = {
@@ -577,7 +595,7 @@ export async function commitStagedImportToLibrary(params: {
       cover: staged.coverUrl,
       rating: 0,
       notes: staged.sourceUrl ? `Kaynak: ${staged.sourceUrl}` : '',
-      totalChapters: effectiveChapters.length,
+      totalChapters: sortedForNewBook.length,
       currentChapterIndex: 0,
       scrollProgress: 0,
       readChapters: [],
@@ -586,13 +604,14 @@ export async function commitStagedImportToLibrary(params: {
       lastActivityAt: now,
       createdAt: now,
       sourceUrl: staged.sourceUrl,
-      lastScrapedChapterUrl: staged.lastScrapedChapterUrl,
+      lastScrapedChapterUrl:
+        sortedForNewBook[sortedForNewBook.length - 1]?.sourceUrl || staged.lastScrapedChapterUrl,
       termDictionary: []
     };
 
     const savedId = await FenrirDB.saveBook(
       book,
-      effectiveChapters.map((ch, idx) => ({
+      sortedForNewBook.map((ch, idx) => ({
         index: idx,
         title: ch.title,
         content: ch.content,
@@ -608,14 +627,14 @@ export async function commitStagedImportToLibrary(params: {
       bookId: savedId,
       title: cleanBookTitle,
       isNewBook: true,
-      addedCount: effectiveChapters.length,
+      addedCount: sortedForNewBook.length,
       updatedCount: 0,
       skippedCount: 0,
-      totalChapters: effectiveChapters.length
+      totalChapters: sortedForNewBook.length
     };
   }
 
-  // Case 2: Append / merge into existing library book without touching db.ts
+  // Case 2: Smart sorted merge & deduplication into existing book (preserves currentChapterIndex, readChapters, translations)
   const existingBook = await FenrirDB.getBook(targetBookId);
   if (!existingBook) {
     throw new Error('Seçilen hedef kitap kütüphanede bulunamadı.');
@@ -627,104 +646,27 @@ export async function commitStagedImportToLibrary(params: {
     finalTitle = cleanBookTitle;
   }
 
-  const audit = await FenrirDB.getBookChapterAuditList(targetBookId);
-  const existingChapters = audit.chapters;
-  const emptyIndices = audit.emptyIndices;
-
-  const byUrl = new Map<string, (typeof existingChapters)[number]>();
-  const byTitle = new Map<string, (typeof existingChapters)[number]>();
-  let maxExistingIndex = -1;
-
-  for (const ex of existingChapters) {
-    if (ex.index > maxExistingIndex) maxExistingIndex = ex.index;
-    const normUrl = normalizeUrlForCompare(ex.sourceUrl);
-    if (normUrl) byUrl.set(normUrl, ex);
-    const normTitle = normalizeTitleForMatch(ex.title);
-    if (normTitle) byTitle.set(normTitle, ex);
-  }
-
-  const toAppend: Array<{
-    chapterIndex: number;
-    title: string;
-    content: string;
-    sourceUrl?: string | null;
-  }> = [];
-  let updatedCount = 0;
-  let skippedCount = 0;
-  let nextIndex = maxExistingIndex + 1;
-
-  for (const ch of effectiveChapters) {
-    const normUrl = normalizeUrlForCompare(ch.sourceUrl);
-    const normTitle = normalizeTitleForMatch(ch.title);
-    const matched =
-      (normUrl ? byUrl.get(normUrl) : undefined) ||
-      (normTitle ? byTitle.get(normTitle) : undefined);
-
-    if (matched) {
-      const existingWords = matched.wordCount || 0;
-      const isExistingEmptyOrPartial =
-        emptyIndices.has(matched.index) ||
-        existingWords < 40 ||
-        (ch.wordCount >= 120 && existingWords < Math.floor(ch.wordCount * 0.35));
-
-      if (isExistingEmptyOrPartial) {
-        await FenrirDB.upsertScrapedChapterAtIndex({
-          bookId: targetBookId,
-          chapterIndex: matched.index,
-          title: ch.title,
-          content: ch.content,
-          sourceUrl: ch.sourceUrl || matched.sourceUrl || null
-        });
-        updatedCount++;
-      } else {
-        skippedCount++;
-      }
-    } else {
-      toAppend.push({
-        chapterIndex: nextIndex,
-        title: ch.title,
-        content: ch.content,
-        sourceUrl: ch.sourceUrl || null
-      });
-      nextIndex++;
-    }
-  }
-
-  let totalChapters = Math.max(existingBook.totalChapters || 0, existingChapters.length);
-  if (toAppend.length > 0) {
-    if (staged.embeddedImages && staged.embeddedImages.length > 0) {
-      const appended = await FenrirDB.appendChaptersToBook(
-        targetBookId,
-        toAppend.map((c) => ({ title: c.title, content: c.content })),
-        {
-          lastScrapedChapterUrl: staged.lastScrapedChapterUrl,
-          embeddedImages: staged.embeddedImages
-        }
-      );
-      if (appended) totalChapters = appended.totalChapters;
-    } else {
-      const batchRes = await FenrirDB.upsertScrapedChaptersBatch({
-        bookId: targetBookId,
-        chapters: toAppend
-      });
-      if (batchRes) totalChapters = batchRes.totalChapters;
-    }
-  }
-
-  if (staged.sourceUrl && !existingBook.sourceUrl) {
-    await FenrirDB.updateBookPartial(targetBookId, {
-      sourceUrl: staged.sourceUrl
-    });
-  }
+  const merged = await smartMergeChaptersIntoBook({
+    bookId: targetBookId,
+    incomingChapters: effectiveChapters.map((ch) => ({
+      title: ch.title,
+      content: ch.content,
+      sourceUrl: ch.sourceUrl || null,
+      chapterNumber: ch.chapterNumber
+    })),
+    embeddedImages: staged.embeddedImages,
+    lastScrapedChapterUrl: staged.lastScrapedChapterUrl,
+    bookSourceUrl: staged.sourceUrl
+  });
 
   return {
     bookId: targetBookId,
     title: finalTitle,
     isNewBook: false,
-    addedCount: toAppend.length,
-    updatedCount,
-    skippedCount,
-    totalChapters
+    addedCount: merged.addedCount,
+    updatedCount: merged.updatedCount,
+    skippedCount: merged.skippedCount,
+    totalChapters: merged.totalChapters
   };
 }
 

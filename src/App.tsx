@@ -96,6 +96,7 @@ import { PronunciationRulesModal } from './components/PronunciationRulesModal';
 import { resolveAccessPinPrompt, subscribeAccessPinPrompt } from './utils/apiAuth';
 import { useBackHistory } from './utils/backHistory';
 import { consumeShareTargetFromLocation } from './utils/shareTarget';
+import { smartMergeChaptersIntoBook } from './utils/chapterNumbering';
 import { useAppTheme } from './utils/theme';
 
 const FONT_SIZE_KEY = 'fenrir_reader_font_size';
@@ -990,9 +991,9 @@ export default function App() {
           showToast(`"${result.title}" (${result.addedCount} bölüm) kütüphaneye eklendi.`);
         } else {
           const msgParts: string[] = [];
-          if (result.addedCount > 0) msgParts.push(`${result.addedCount} yeni bölüm eklendi`);
-          if (result.updatedCount > 0) msgParts.push(`${result.updatedCount} eksik bölüm onarıldı`);
-          if (result.skippedCount > 0) msgParts.push(`${result.skippedCount} mükerrer atlandı`);
+          if (result.addedCount > 0) msgParts.push(`${result.addedCount} yeni bölüm sırayla eklendi`);
+          if (result.updatedCount > 0) msgParts.push(`${result.updatedCount} boş bölüm onarıldı`);
+          if (result.skippedCount > 0) msgParts.push(`${result.skippedCount} mükerrer bölüm atlandı`);
           showToast(
             msgParts.length > 0
               ? `"${result.title}": ${msgParts.join(', ')}.`
@@ -1160,7 +1161,12 @@ export default function App() {
   const executeAppendChapters = useCallback(
     async (
       bookId: string,
-      chaptersToAppend: Array<{ title: string; content: string }>,
+      chaptersToAppend: Array<{
+        title: string;
+        content: string;
+        sourceUrl?: string | null;
+        chapterNumber?: number | null;
+      }>,
       embeddedImages?: Array<{ id: string; blob: Blob; mimeType: string }>,
       lastScrapedChapterUrl?: string | null
     ) => {
@@ -1168,25 +1174,26 @@ export default function App() {
         showToast('Eklenecek yeni bölüm bulunamadı.');
         return;
       }
-      setLoadingMessage('Bölümler ekleniyor...');
+      setLoadingMessage('Bölümler sırayla birleştiriliyor...');
       try {
-        const res = await FenrirDB.appendChaptersToBook(bookId, chaptersToAppend, {
+        const res = await smartMergeChaptersIntoBook({
+          bookId,
+          incomingChapters: chaptersToAppend,
           embeddedImages,
-          ...(lastScrapedChapterUrl ? { lastScrapedChapterUrl } : {})
+          lastScrapedChapterUrl
         });
-        if (res) {
-          setDetailBook((prev) =>
-            prev && prev.id === bookId
-              ? {
-                  ...prev,
-                  totalChapters: res.totalChapters,
-                  ...(lastScrapedChapterUrl ? { lastScrapedChapterUrl } : {})
-                }
-              : prev
-          );
-          void loadLibrary();
-          showToast(`${res.addedCount} yeni bölüm eklendi.`);
-        }
+        setDetailBook((prev) => (prev && prev.id === bookId ? res.book : prev));
+        void loadLibrary();
+
+        const msgParts: string[] = [];
+        if (res.addedCount > 0) msgParts.push(`${res.addedCount} yeni bölüm sırayla eklendi`);
+        if (res.updatedCount > 0) msgParts.push(`${res.updatedCount} boş bölüm onarıldı`);
+        if (res.skippedCount > 0) msgParts.push(`${res.skippedCount} mükerrer bölüm atlandı`);
+        showToast(
+          msgParts.length > 0
+            ? `${msgParts.join(', ')}.`
+            : 'Tüm bölümler zaten kitapta mevcut.'
+        );
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Bölümler eklenemedi.', true);
       } finally {
@@ -1202,44 +1209,47 @@ export default function App() {
       const ext = file.name.split('.').pop()?.toLowerCase() || '';
       setLoadingMessage('Yeni bölümler ayrıştırılıyor...');
       try {
-        let parsed: ParsedBookResult;
+        let incomingChapters: Array<{
+          title: string;
+          content: string;
+          sourceUrl?: string | null;
+          chapterNumber?: number | null;
+        }> = [];
+        let embeddedImages: Array<{ id: string; blob: Blob; mimeType: string }> | undefined;
+        let lastScrapedChapterUrl: string | null = null;
+
         if (ext === 'epub') {
-          parsed = await parseEpubFile(file);
+          const parsed = await parseEpubFile(file);
+          incomingChapters = parsed.chapters;
+          embeddedImages = parsed.embeddedImages;
+          lastScrapedChapterUrl = parsed.book.lastScrapedChapterUrl || null;
         } else if (ext === 'txt') {
-          parsed = await parseTxtFile(file);
+          const parsed = await parseTxtFile(file);
+          incomingChapters = parsed.chapters;
+          lastScrapedChapterUrl = parsed.book.lastScrapedChapterUrl || null;
         } else if (ext === 'json' || file.type === 'application/json') {
-          const pkg = await parseBookmarkletJsonPackage(file);
-          parsed = {
-            book: pkg.book,
-            chapters: pkg.chapters
-          };
+          const staged = await parseFileToStagedImport(file);
+          incomingChapters = staged.chapters.map((ch) => ({
+            title: ch.title,
+            content: ch.content,
+            sourceUrl: ch.sourceUrl || null,
+            chapterNumber: ch.chapterNumber
+          }));
+          lastScrapedChapterUrl = staged.lastScrapedChapterUrl || null;
         } else {
           throw new Error(
             `Desteklenmeyen dosya biçimi: .${ext || '?'} (.epub, .txt veya .json seçin)`
           );
         }
 
-        if (!parsed.chapters || parsed.chapters.length === 0) {
+        if (!incomingChapters || incomingChapters.length === 0) {
           throw new Error('Dosyada eklenecek bölüm bulunamadı.');
-        }
-
-        const lastScrapedChapterUrl = parsed.book.lastScrapedChapterUrl || null;
-        const existingCount = detailBook.totalChapters || 0;
-        if (parsed.chapters.length > existingCount) {
-          setLoadingMessage(null);
-          setAppendPrompt({
-            book: detailBook,
-            chapters: parsed.chapters,
-            embeddedImages: parsed.embeddedImages,
-            lastScrapedChapterUrl
-          });
-          return;
         }
 
         await executeAppendChapters(
           detailBook.id,
-          parsed.chapters,
-          parsed.embeddedImages,
+          incomingChapters,
+          embeddedImages,
           lastScrapedChapterUrl
         );
       } catch (err) {

@@ -67,6 +67,98 @@
     return el;
   };
 
+  const parseNumToken = (raw) => {
+    if (!raw) return null;
+    const n = Number(String(raw).replace(',', '.').trim());
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  };
+
+  /**
+   * Shared chapter number extractor (matches src/utils/chapterNumbering.ts):
+   * 1. Explicit full label in title (`Bölüm 824`, `Chapter 12.5`, `15. Bölüm`) — beats `BLM 829`
+   * 2. Abbreviated label (`Ch. 824`, `Blm 824`, `Ep. 12`, `Part 5`, `Kısım 5`, `#824`)
+   * 3. Leading number (`824 - Başlık`, `824: Başlık`, `824. Başlık`)
+   * 4. Prologue / Intro (`Önsöz`, `Prologue`, `Giriş` -> 0)
+   * 5. Source URL slug (`/bolum-824`, `/chapter-824`, `/ch-824`)
+   */
+  const extractChapterNumber = (title, sourceUrl) => {
+    const clean = tx(title);
+    if (clean) {
+      const m1 = clean.match(
+        /(?:^|[\s([\-–—:|/])(?:bölüm|bolum|chapter|episode)\s*#?\s*(\d+(?:[.,]\d+)?)\b/i
+      );
+      if (m1 && m1[1]) {
+        const v = parseNumToken(m1[1]);
+        if (v !== null) return v;
+      }
+
+      const m1b = clean.match(
+        /(?:^|[\s([\-–—:|/])(\d+(?:[.,]\d+)?)\s*\.\s*(?:bölüm|bolum|chapter)\b/i
+      );
+      if (m1b && m1b[1]) {
+        const v = parseNumToken(m1b[1]);
+        if (v !== null) return v;
+      }
+
+      const m1c = clean.match(
+        /(?:^|[\s([\-–—:|/])(?:ch\.?|ep\.?|blm\.?|part|kısım|kisim)\s*#?\s*(\d+(?:[.,]\d+)?)\b/i
+      );
+      if (m1c && m1c[1]) {
+        const v = parseNumToken(m1c[1]);
+        if (v !== null) return v;
+      }
+
+      const m1d = clean.match(/(?:^|[\s([\-–—:])#\s*(\d+(?:[.,]\d+)?)\b/);
+      if (m1d && m1d[1]) {
+        const v = parseNumToken(m1d[1]);
+        if (v !== null) return v;
+      }
+
+      const m2 = clean.match(/^(\d+(?:[.,]\d+)?)(?:\s*(?:[-–—:.|)]|\s+(?=\S))|\s*$)/);
+      if (m2 && m2[1]) {
+        const v = parseNumToken(m2[1]);
+        if (v !== null) return v;
+      }
+
+      if (
+        /(?:^|[\s\-–—:|/])(önsöz|onsoz|prologue|prolog|giriş|giris|introduction)(?:$|[\s\-–—:|/])/i.test(
+          clean
+        )
+      ) {
+        return 0;
+      }
+    }
+
+    const rawUrl = String(sourceUrl || '').trim();
+    if (rawUrl) {
+      let urlPath = rawUrl;
+      try {
+        urlPath = decodeURIComponent(new URL(rawUrl).pathname);
+      } catch {
+        urlPath = rawUrl;
+      }
+      const mUrl = urlPath.match(
+        /(?:^|[/\-_])(?:bölüm|bolum|chapter|ch|ep|episode|part|blm)[/\-_]?(\d+(?:[.,]\d+)?)(?:$|[/\-_.?#])/i
+      );
+      if (mUrl && mUrl[1]) {
+        const v = parseNumToken(mUrl[1]);
+        if (v !== null) return v;
+      }
+    }
+    return null;
+  };
+
+  const sortChapterLinksAscending = (arr) =>
+    arr.slice().sort((a, b) => {
+      if (a.n !== null && b.n !== null) {
+        if (a.n !== b.n) return a.n - b.n;
+        return a.order - b.order;
+      }
+      if (a.n !== null) return -1;
+      if (b.n !== null) return 1;
+      return a.order - b.order;
+    });
+
   const PRIORITY_SELECTORS = [
     '#chapter-content',
     '.chapter-content',
@@ -115,7 +207,7 @@
     '.cookie-banner'
   ].join(',');
 
-  const BOOK_TITLE_SELECTORS = [
+  const PRIMARY_BOOK_TITLE_SELECTORS = [
     '.novel-title',
     '.book-title',
     '.series-title',
@@ -123,6 +215,12 @@
     '.novel-name',
     '.book-name',
     '.post-title h1',
+    'main h1',
+    'article h1',
+    'h1'
+  ].join(',');
+
+  const BREADCRUMB_BOOK_SELECTORS = [
     'nav[aria-label*="breadcrumb"] a',
     '.breadcrumb a',
     '.breadcrumbs a',
@@ -135,11 +233,12 @@
     'a[href*="/manga/"]'
   ].join(',');
 
-  const GENERIC_NAV_RE =
-    /^(ana sayfa|anasayfa|home|novels?|books?|romanlar|kitaplar|bölümler|bolumler|chapters?|index|kütüphane|library|all novels|tüm romanlar|series|seri|seriler|liste|menu|menü)$/i;
+  // Generic category / site navigation labels that must NEVER become the book title or chapter links
+  const GENERIC_CATEGORY_RE =
+    /^(ana sayfa|anasayfa|home|novels?|noveller|books?|romanlar|kitaplar|bölümler|bolumler|chapters?|index|kütüphane|kitaplık|kitaplik|library|all novels|tüm romanlar|series|seri|seriler|liste|menu|menü|keşfet|kesfet|explore|sıralama|siralama|ranking|rankings|bildirim|bildirimler|notifications?|profil|profile|giriş|giris|giriş yap|login|kayıt|kayit|kayıt ol|register|ara|arama|search|manga|mangalar|manhwa|webtoon|webtoons|favoriler|favorites|yer imleri|bookmarks?|duyurular|announcements?|son eklenenler|latest|popüler|popular|türler|genres?|discord|destek|bağış|donate)$/i;
 
   const PURE_CHAPTER_RE =
-    /^(bölüm|bolum|chapter|ch\.?|episode|ep\.?|part|kısım|cilt)\s*#?\d+(\s*[:.\-–—]\s*.*)?$/i;
+    /^(bölüm|bolum|chapter|ch\.?|blm\.?|episode|ep\.?|part|kısım|cilt)\s*#?\d+(\s*[:.\-–—]\s*.*)?$/i;
 
   const NAV_LINE_JUNK_RE =
     /^(önceki(\s+bölüm)?|sonraki(\s+bölüm)?|prev(ious)?(\s+chapter)?|next(\s+chapter)?|içindekiler|table of contents|yorumlar|yorum yaz|comments?|bölüm listesi|chapter list|ana sayfa|home|paylaş|share|rapor et|report)$/i;
@@ -147,12 +246,20 @@
   const cleanBookTitleSuffix = (raw) =>
     tx(raw)
       .replace(
-        /\s*[-|–—:]\s*(NovelBin|FreeWebNovel|WebNovel|WuxiaWorld|LightNovelWorld|ReadNovelFull|NovelFull|NovelUpdates|BoxNovel|Ranobes|ScribbleHub|RoyalRoad|Türkçe Novel|Novel Oku|Read Online|Free Online|Online Oku|Web Novel|Light Novel).*$/i,
+        /\s*[-|–—:]\s*(NovelBin|FreeWebNovel|WebNovel|WuxiaWorld|LightNovelWorld|ReadNovelFull|NovelFull|NovelUpdates|BoxNovel|Ranobes|ScribbleHub|RoyalRoad|FenrirScans|Fenrir\s*Scans|Türkçe Novel|Novel Oku|Read Online|Free Online|Online Oku|Web Novel|Light Novel).*$/i,
         ''
       )
       .replace(/\s*[-|–—:]?\s*(bölüm|bolum|chapter|ch\.?|episode|ep\.?)\s*#?\d+.*$/i, '')
       .replace(/\s*\|\s*[^|]{2,40}$/i, '')
       .trim();
+
+  const isUsableBookTitle = (text) => {
+    const clean = tx(text);
+    if (!clean || clean.length < 2 || clean.length > 140) return false;
+    if (GENERIC_CATEGORY_RE.test(clean)) return false;
+    if (PURE_CHAPTER_RE.test(clean)) return false;
+    return true;
+  };
 
   const extractTitleFromSlug = (pageUrl) => {
     try {
@@ -162,19 +269,19 @@
         const seg = decodeURIComponent(segs[i] || '').trim();
         if (!seg || /^\d+$/.test(seg)) continue;
         if (
-          /^(novel|novels|book|books|series|roman|kitap|manga|chapters?|bolum|bölüm|read|oku|b|n|tr|en)$/i.test(
+          /^(novel|novels|noveller|book|books|series|seriler|roman|romanlar|kitap|kitaplar|manga|chapters?|bolum|bölüm|read|oku|b|n|tr|en|kesfet|siralama|kitaplik)$/i.test(
             seg
           )
         ) {
           continue;
         }
-        if (/^(bolum|bölüm|chapter|ch|ep|episode|part)[-_]?\d+/i.test(seg)) continue;
+        if (/^(bolum|bölüm|chapter|ch|ep|episode|part|blm)[-_]?\d+/i.test(seg)) continue;
         const pretty = seg
           .replace(/\.(html?|php|aspx?)$/i, '')
           .replace(/[-_]+/g, ' ')
           .replace(/\s+/g, ' ')
           .trim();
-        if (pretty.length >= 2) {
+        if (pretty.length >= 2 && !GENERIC_CATEGORY_RE.test(pretty)) {
           return pretty.replace(/\b\w/g, (m) => m.toUpperCase());
         }
       }
@@ -192,12 +299,27 @@
       currentPath = '';
     }
 
-    const candidates = doc.querySelectorAll(BOOK_TITLE_SELECTORS);
-    for (let i = 0; i < candidates.length; i++) {
-      const el = candidates[i];
+    const isChapterPageUrl = /(?:^|[/\-_])(bolum|bölüm|chapter|ch|ep|episode|blm)[/\-_]?\d+/i.test(
+      currentPath
+    );
+
+    // 1. On TOC / novel detail pages, prefer real H1 / novel-title first (avoids picking "Noveller" breadcrumb!)
+    if (!isChapterPageUrl) {
+      const primaryEls = doc.querySelectorAll(PRIMARY_BOOK_TITLE_SELECTORS);
+      for (let i = 0; i < primaryEls.length; i++) {
+        const el = primaryEls[i];
+        if (el.closest('header,nav,footer,.menu,.navbar,.sidebar')) continue;
+        const cleaned = cleanBookTitleSuffix(el.textContent || '') || tx(el.textContent);
+        if (isUsableBookTitle(cleaned)) return cleaned;
+      }
+    }
+
+    // 2. Check breadcrumbs / novel-title links (strictly ignoring generic categories like "Noveller", "Romanlar", "Home")
+    const crumbEls = doc.querySelectorAll(BREADCRUMB_BOOK_SELECTORS);
+    for (let i = 0; i < crumbEls.length; i++) {
+      const el = crumbEls[i];
       const text = tx(el.textContent);
-      if (!text || text.length < 2 || text.length > 140) continue;
-      if (GENERIC_NAV_RE.test(text) || PURE_CHAPTER_RE.test(text)) continue;
+      if (!isUsableBookTitle(text)) continue;
 
       if (el.tagName === 'A') {
         const href = (el.getAttribute('href') || '').trim();
@@ -217,6 +339,9 @@
             ) {
               continue;
             }
+            if (/^\/?(novels?|noveller|romanlar|seriler|books?|kitaplar|manga|kesfet|siralama|kitaplik)?$/i.test(linkPath)) {
+              continue;
+            }
           } catch {
             // Ignore malformed href
           }
@@ -224,31 +349,30 @@
       }
 
       const cleaned = cleanBookTitleSuffix(text) || text;
-      if (cleaned.length >= 2 && !GENERIC_NAV_RE.test(cleaned) && !PURE_CHAPTER_RE.test(cleaned)) {
-        return cleaned;
-      }
+      if (isUsableBookTitle(cleaned)) return cleaned;
     }
 
+    // 3. Dedicated novel-title elements even on chapter pages
+    const dedicatedEls = doc.querySelectorAll(
+      '.novel-title,.book-title,.series-title,.manga-title,.novel-name,.book-name'
+    );
+    for (let i = 0; i < dedicatedEls.length; i++) {
+      const cleaned = cleanBookTitleSuffix(dedicatedEls[i].textContent || '');
+      if (isUsableBookTitle(cleaned)) return cleaned;
+    }
+
+    // 4. Cleaned og:title & document.title
     const ogEl = doc.querySelector('meta[property="og:title"]');
     const cleanedOg = cleanBookTitleSuffix(ogEl ? ogEl.getAttribute('content') || '' : '');
-    if (cleanedOg.length >= 2 && !GENERIC_NAV_RE.test(cleanedOg) && !PURE_CHAPTER_RE.test(cleanedOg)) {
-      return cleanedOg;
-    }
+    if (isUsableBookTitle(cleanedOg)) return cleanedOg;
 
     const cleanedDocTitle = cleanBookTitleSuffix(doc.title || '');
-    if (
-      cleanedDocTitle.length >= 2 &&
-      !GENERIC_NAV_RE.test(cleanedDocTitle) &&
-      !PURE_CHAPTER_RE.test(cleanedDocTitle)
-    ) {
-      return cleanedDocTitle;
-    }
+    if (isUsableBookTitle(cleanedDocTitle)) return cleanedDocTitle;
 
+    // 5. H1 fallback
     const h1 = doc.querySelector('h1');
     const cleanedH1 = cleanBookTitleSuffix(h1 ? h1.textContent || '' : '');
-    if (cleanedH1.length >= 2 && !PURE_CHAPTER_RE.test(cleanedH1)) {
-      return cleanedH1;
-    }
+    if (isUsableBookTitle(cleanedH1)) return cleanedH1;
 
     return extractTitleFromSlug(pageUrl);
   };
@@ -459,18 +583,30 @@
   };
 
   const chapterTextRe =
-    /(^|\s)(bölüm|bolum|chapter|ch\.|cilt|kısım|part|episode|ep\.)(\s|$|\d)|^\d+(\s*[:.\-]|$)/i;
-  const chapterPathRe = /([/\-_])(bolum|chapter|ch|part|ep|episode)[/\-_]?\d+/i;
+    /(^|\s)(bölüm|bolum|chapter|ch\.?|blm\.?|cilt|kısım|part|episode|ep\.?|önsöz|prologue)(\s|$|\d)|^\d+(\s*[:.\-]|$)/i;
+  const chapterPathRe = /([/\-_])(bolum|bölüm|chapter|ch|part|ep|episode|blm)[/\-_]?\d+/i;
   const excludePathRe =
-    /\/(tag|tags|etiket|category|genre|author|yazar|login|register|feed|rss|search|contact|privacy|about|comments|share|library|facebook|twitter|instagram|discord)\b/i;
+    /\/(tag|tags|etiket|category|genre|genres|turler|author|yazar|login|giris|register|kayit|feed|rss|search|ara|arama|contact|iletisim|privacy|about|hakkimizda|comments|yorumlar|share|library|kitaplik|kesfet|explore|siralama|ranking|notifications|bildirim|profil|profile|facebook|twitter|instagram|discord|bookmarks)(\/|$)/i;
 
-  const discoverLinks = () => {
-    const baseUrl = new URL(location.href);
+  const isPaginationAnchor = (a, linkText) => {
+    if (a.closest('.pagination,.page-numbers,[class*="paginat"],[class*="pager"],[aria-label*="page" i]')) {
+      return true;
+    }
+    if (/^(«|»|‹|›|önceki|sonraki|prev(ious)?|next|ilk|son|first|last|\d{1,3})$/i.test(linkText)) {
+      return true;
+    }
+    return false;
+  };
+
+  const discoverLinksFromDoc = (doc, pageUrlStr) => {
+    const baseUrl = new URL(pageUrlStr);
     const seen = new Set();
     const res = [];
-    const anchors = document.querySelectorAll('a[href]');
+    const anchors = doc.querySelectorAll('a[href]');
+
     for (let i = 0; i < anchors.length; i++) {
       const a = anchors[i];
+      if (a.closest('#obl_bm')) continue;
       const href = (a.getAttribute('href') || '').trim();
       if (!href || href[0] === '#' || href.startsWith('javascript:') || href.startsWith('mailto:')) {
         continue;
@@ -492,37 +628,68 @@
       if (canonical === baseUrl.origin + baseUrl.pathname + baseUrl.search || seen.has(canonical)) {
         continue;
       }
+
       const linkText = tx(a.textContent || a.getAttribute('title') || '');
-      if (!linkText || linkText.length > 150 || excludePathRe.test(parsed.pathname)) continue;
-      if (
-        !a.closest('nav,footer,.menu,.sidebar,.social') &&
-        (chapterTextRe.test(linkText) ||
-          chapterPathRe.test(parsed.pathname) ||
-          (a.closest(
-            '.chapter-list,.list-chapter,.chapters-list,.wp-manga-chapter,[id="chapterlist"],.eplister,.chapter-item,main,article'
-          ) &&
-            linkText.length >= 2))
-      ) {
+      if (!linkText || linkText.length > 180) continue;
+      if (GENERIC_CATEGORY_RE.test(linkText)) continue;
+      if (excludePathRe.test(parsed.pathname.toLowerCase())) continue;
+      if (isPaginationAnchor(a, linkText)) continue;
+      if (a.closest('header,nav,footer,.menu,.navbar,.sidebar,.social,[role="navigation"]')) {
+        continue;
+      }
+
+      const inChapterContainer = Boolean(
+        a.closest(
+          '.chapter-list,.list-chapter,.chapters-list,.wp-manga-chapter,[id="chapterlist"],.eplister,.chapter-item,.chapters'
+        )
+      );
+      const looksLikeChapter =
+        chapterTextRe.test(linkText) ||
+        chapterPathRe.test(parsed.pathname) ||
+        (inChapterContainer && linkText.length >= 2);
+
+      if (looksLikeChapter) {
         seen.add(canonical);
-        const match = linkText.match(/\d+/) || parsed.pathname.match(/(\d+)/);
-        res.push({ u: canonical, t: linkText, n: match ? Number(match[0]) : null });
+        const chNum = extractChapterNumber(linkText, canonical);
+        res.push({
+          u: canonical,
+          t: linkText,
+          n: chNum,
+          order: res.length
+        });
       }
     }
 
-    const nums = res.map((x) => x.n).filter((n) => n !== null && !Number.isNaN(n));
-    if (nums.length >= 3) {
-      let desc = 0;
-      for (let i = 1; i < nums.length; i++) {
-        if (nums[i] < nums[i - 1]) desc++;
-      }
-      if (desc > nums.length * 0.65) res.reverse();
-    }
     return res;
   };
 
+  // Deduplicated Map-backed collector + ascending chapterNumber sort
+  let seqCounter = 0;
+  const collectedMap = new Map();
+  let links = [];
+
+  const mergeDiscoveredIntoCollector = (items) => {
+    let added = 0;
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (!collectedMap.has(it.u)) {
+        collectedMap.set(it.u, {
+          u: it.u,
+          t: it.t,
+          n: it.n,
+          order: seqCounter++
+        });
+        added++;
+      }
+    }
+    links = sortChapterLinksAscending(Array.from(collectedMap.values()));
+    return added;
+  };
+
+  mergeDiscoveredIntoCollector(discoverLinksFromDoc(document, location.href));
+
   const detectedBookTitle = extractBookTitle(document, location.href);
   const currentChapter = extractChapter(document, location.href, '', detectedBookTitle);
-  const links = discoverLinks();
   const currentWordCount = currentChapter.content
     ? currentChapter.content.split(/\s+/).filter(Boolean).length
     : 0;
@@ -586,6 +753,178 @@
     }, 4500);
   };
 
+  // Multi-page detection helpers (URL pagination, SPA button pagination, Load More)
+  const isElementVisibleAndEnabled = (el) => {
+    if (!el || el.closest('#obl_bm')) return false;
+    if (el.disabled) return false;
+    if (el.getAttribute('aria-disabled') === 'true') return false;
+    const cls = typeof el.className === 'string' ? el.className : '';
+    if (/\b(disabled|is-disabled|pointer-events-none)\b/i.test(cls)) return false;
+    try {
+      const style = window.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
+        return false;
+      }
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) return false;
+    } catch {
+      // Ignore layout check errors
+    }
+    return true;
+  };
+
+  const detectTotalPagesInDoc = (doc) => {
+    let maxPage = 0;
+    const candidates = doc.querySelectorAll(
+      '.pagination button,.pagination a,.page-numbers a,.page-numbers span,[class*="paginat"] button,[class*="paginat"] a,[class*="pager"] button,[class*="pager"] a,nav[aria-label*="page" i] button,nav[aria-label*="page" i] a'
+    );
+    for (let i = 0; i < candidates.length; i++) {
+      const el = candidates[i];
+      if (el.closest('#obl_bm')) continue;
+      const t = tx(el.textContent);
+      if (/^\d{1,3}$/.test(t)) {
+        const num = Number(t);
+        if (num > maxPage && num <= 500) maxPage = num;
+      }
+    }
+    if (maxPage === 0) {
+      const allBtns = doc.querySelectorAll('button,a');
+      let numericBtnCount = 0;
+      let localMax = 0;
+      for (let i = 0; i < allBtns.length; i++) {
+        const el = allBtns[i];
+        if (el.closest('#obl_bm,header,footer')) continue;
+        const t = tx(el.textContent);
+        if (/^\d{1,3}$/.test(t)) {
+          numericBtnCount++;
+          const num = Number(t);
+          if (num > localMax && num <= 500) localMax = num;
+        }
+      }
+      if (numericBtnCount >= 2) maxPage = localMax;
+    }
+    return maxPage;
+  };
+
+  const findNextUrlInDoc = (doc, currentUrlStr) => {
+    const base = new URL(currentUrlStr);
+    const currentCan = base.origin + base.pathname + base.search;
+
+    const relNext = doc.querySelector('a[rel="next"][href]');
+    if (relNext && !relNext.closest('#obl_bm')) {
+      try {
+        const u = new URL(relNext.getAttribute('href'), base);
+        u.hash = '';
+        if (u.origin === base.origin && u.href !== currentCan) return u.href;
+      } catch {
+        // Ignore invalid rel=next
+      }
+    }
+
+    const anchors = doc.querySelectorAll('a[href]');
+    for (let i = 0; i < anchors.length; i++) {
+      const a = anchors[i];
+      if (a.closest('#obl_bm')) continue;
+      const hr = (a.getAttribute('href') || '').trim();
+      if (!hr || hr[0] === '#' || hr.startsWith('javascript:')) continue;
+      const txt = tx(a.textContent);
+      const aria = tx(a.getAttribute('aria-label') || a.getAttribute('title') || '');
+      const isNextLabel =
+        /^(sonraki|next|ileri)(\s*[»›>])?$/i.test(txt) ||
+        /^[»›>]$/.test(txt) ||
+        /(sonraki|next page|next)/i.test(aria);
+      if (!isNextLabel) continue;
+      if (
+        a.getAttribute('aria-disabled') === 'true' ||
+        /\bdisabled\b/i.test(typeof a.className === 'string' ? a.className : '')
+      ) {
+        continue;
+      }
+      try {
+        const u = new URL(hr, base);
+        u.hash = '';
+        if (u.origin === base.origin && u.href !== currentCan) {
+          return u.href;
+        }
+      } catch {
+        // Ignore invalid href
+      }
+    }
+
+    return null;
+  };
+
+  const findSpaNextButton = () => {
+    const controls = document.querySelectorAll('button,a,[role="button"]');
+    let activePageNum = null;
+    const numericButtons = [];
+
+    for (let i = 0; i < controls.length; i++) {
+      const el = controls[i];
+      if (el.closest('#obl_bm,header,footer')) continue;
+      const txt = tx(el.textContent);
+      const aria = tx(el.getAttribute('aria-label') || el.getAttribute('title') || '');
+
+      const isNextText =
+        /^(sonraki|next|ileri)(\s*[»›>])?$/i.test(txt) ||
+        /^[»›>]$/.test(txt) ||
+        /(sonraki|next page)/i.test(aria);
+
+      if (isNextText && isElementVisibleAndEnabled(el)) {
+        return el;
+      }
+
+      if (/^\d{1,3}$/.test(txt)) {
+        const num = Number(txt);
+        const cls = typeof el.className === 'string' ? el.className : '';
+        const isCurrent =
+          el.getAttribute('aria-current') === 'page' ||
+          el.getAttribute('data-active') === 'true' ||
+          /\b(active|current|bg-purple|bg-violet|bg-primary)\b/i.test(cls) ||
+          (el.disabled && num >= 1);
+        if (isCurrent) activePageNum = num;
+        numericButtons.push({ el, num });
+      }
+    }
+
+    if (activePageNum !== null) {
+      const targetNum = activePageNum + 1;
+      for (let i = 0; i < numericButtons.length; i++) {
+        if (
+          numericButtons[i].num === targetNum &&
+          isElementVisibleAndEnabled(numericButtons[i].el)
+        ) {
+          return numericButtons[i].el;
+        }
+      }
+    }
+
+    return null;
+  };
+
+  const findLoadMoreButton = () => {
+    const controls = document.querySelectorAll('button,a,[role="button"]');
+    for (let i = 0; i < controls.length; i++) {
+      const el = controls[i];
+      if (!isElementVisibleAndEnabled(el)) continue;
+      if (el.closest('header,footer,nav')) continue;
+      const txt = tx(el.textContent);
+      if (
+        /^(daha fazla(\s+yükle|\s+göster)?|load more|show more|tümünü göster|view all(\s+chapters)?|devamını yükle|more chapters)$/i.test(
+          txt
+        )
+      ) {
+        return el;
+      }
+    }
+    return null;
+  };
+
+  const getCurrentPageChapterSignature = () => {
+    const currentList = discoverLinksFromDoc(document, location.href);
+    return currentList.map((x) => x.u).join('|');
+  };
+
   // Build clean OBLIVION overlay UI (zero innerHTML)
   const border = 'border:1px solid #383058;';
   const fg = '#e2e8f0';
@@ -610,7 +949,7 @@
   const header = mk('div', 'display:flex;justify-content:space-between;align-items:center;gap:8px', card);
   const titleBox = mk('div', '', header);
   mk('div', 'font-size:15px;font-weight:700', titleBox, 'OBLIVION Yer İmi İndirici');
-  mk(
+  const subtitleEl = mk(
     'div',
     'font-size:11px;color:#a78bfa',
     titleBox,
@@ -647,7 +986,7 @@
     currentChapter.content.length >= 100
       ? 'Hazır: ' + currentChapter.title + ' (~' + currentWordCount + ' kelime)'
       : links.length > 0
-        ? 'İçindekiler sayfası algılandı (' + links.length + ' bölüm).'
+        ? 'İçindekiler algılandı (' + links.length + ' bölüm · 1→N sıralı).'
         : 'Uyarı: Bölüm metni sayfada henüz yüklenmemiş, sayfa tam açıldıktan sonra tekrar deneyin.'
   );
 
@@ -681,6 +1020,7 @@
         {
           title: currentChapter.title,
           content: currentChapter.content,
+          chapterNumber: extractChapterNumber(currentChapter.title, location.href),
           sourceUrl: location.href
         }
       ]
@@ -695,18 +1035,36 @@
 
   let stopped = false;
   let running = false;
+  let scanningPages = false;
+  let stopScan = false;
+
   closeBtn.onclick = () => {
     stopped = true;
+    stopScan = true;
     if (root.parentNode) root.parentNode.removeChild(root);
   };
 
-  if (links.length > 0) {
-    mk(
+  if (links.length > 0 || findSpaNextButton() || findLoadMoreButton() || findNextUrlInDoc(document, location.href)) {
+    const batchHeaderRow = mk(
       'div',
-      'font-size:11px;color:#94a3b8;font-weight:600;padding-top:4px;border-top:1px solid #2a2442',
-      card,
+      'display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:6px;border-top:1px solid #2a2442',
+      card
+    );
+
+    const batchHeadingEl = mk(
+      'div',
+      'font-size:11px;color:#94a3b8;font-weight:600',
+      batchHeaderRow,
       'Toplu Bölüm İndir (' + links.length + ' link bulundu)'
     );
+
+    const scanAllBtn = mk(
+      'button',
+      'padding:5px 10px;border-radius:8px;border:1px solid #6d28d9;background:#2e1065;color:#e9d5ff;font-size:11px;font-weight:700;cursor:pointer;white-space:nowrap',
+      batchHeaderRow,
+      'Tüm Sayfaları Tara'
+    );
+    scanAllBtn.type = 'button';
 
     const grid = mk('div', 'display:grid;grid-template-columns:1fr 1fr;gap:8px', card);
     const startInput = mk(
@@ -722,7 +1080,7 @@
     startInput.type = 'number';
     endInput.type = 'number';
     startInput.value = '1';
-    endInput.value = String(links.length);
+    endInput.value = String(Math.max(1, links.length));
 
     const batchRow = mk('div', 'display:flex;gap:8px', card);
     const revBtn = mk(
@@ -741,16 +1099,187 @@
     );
     goBtn.type = 'button';
 
+    const syncLinkCountsUi = () => {
+      batchHeadingEl.textContent = 'Toplu Bölüm İndir (' + links.length + ' link bulundu)';
+      subtitleEl.textContent =
+        (currentChapter.content.length >= 100
+          ? 'Bu sayfa: ~' + currentWordCount + ' kelime'
+          : 'Bölüm metni kısa') +
+        ' · ' +
+        links.length +
+        ' bölüm linki';
+      endInput.value = String(Math.max(1, links.length));
+    };
+
+    const wait = (ms) => new Promise((resolve) => window.setTimeout(resolve, ms));
+
+    scanAllBtn.onclick = async () => {
+      if (running) return;
+      if (scanningPages) {
+        stopScan = true;
+        scanAllBtn.textContent = 'Durduruluyor...';
+        return;
+      }
+
+      scanningPages = true;
+      stopScan = false;
+      scanAllBtn.textContent = 'Durdur';
+      scanAllBtn.style.background = '#991b1b';
+      scanAllBtn.style.borderColor = '#ef4444';
+      scanAllBtn.style.color = '#fff';
+
+      const MAX_PAGES = 100;
+      let totalPagesHint = detectTotalPagesInDoc(document);
+      let pageNum = 1;
+      let emptyStreak = 0;
+
+      const updateScanProgress = (label) => {
+        const pageTag = totalPagesHint > 1 ? 'Sayfa ' + pageNum + '/' + totalPagesHint : 'Sayfa ' + pageNum;
+        statusEl.textContent = pageTag + ' · ' + links.length + ' bölüm' + (label ? ' (' + label + ')' : '');
+        syncLinkCountsUi();
+      };
+
+      try {
+        // Re-scan current page first
+        mergeDiscoveredIntoCollector(discoverLinksFromDoc(document, location.href));
+        updateScanProgress('taranıyor');
+
+        // Mode 1: URL-based pagination (fetch + DOMParser)
+        const firstNextUrl = findNextUrlInDoc(document, location.href);
+        if (firstNextUrl) {
+          const visitedUrls = new Set([location.href.split('#')[0]]);
+          let nextUrl = firstNextUrl;
+          const parser = new DOMParser();
+
+          while (nextUrl && !stopScan && pageNum < MAX_PAGES && emptyStreak < 2) {
+            if (visitedUrls.has(nextUrl)) break;
+            visitedUrls.add(nextUrl);
+            pageNum++;
+            updateScanProgress('URL taranıyor');
+            try {
+              const resp = await fetch(nextUrl, { credentials: 'include' });
+              if (!resp.ok) break;
+              const html = await resp.text();
+              const doc = parser.parseFromString(html, 'text/html');
+              const hinted = detectTotalPagesInDoc(doc);
+              if (hinted > totalPagesHint) totalPagesHint = hinted;
+              const found = discoverLinksFromDoc(doc, nextUrl);
+              const added = mergeDiscoveredIntoCollector(found);
+              if (added === 0) emptyStreak++;
+              else emptyStreak = 0;
+              updateScanProgress('');
+              nextUrl = findNextUrlInDoc(doc, nextUrl);
+            } catch {
+              break;
+            }
+            if (!stopScan && nextUrl) await wait(250);
+          }
+        } else {
+          // Mode 3 check first if Load More exists without page numbers, else Mode 2 SPA button pagination
+          let loadMoreBtn = findLoadMoreButton();
+          let spaNextBtn = findSpaNextButton();
+
+          if (spaNextBtn) {
+            while (spaNextBtn && !stopScan && pageNum < MAX_PAGES && emptyStreak < 2) {
+              const prevSig = getCurrentPageChapterSignature();
+              pageNum++;
+              updateScanProgress('SPA taranıyor');
+
+              try {
+                spaNextBtn.click();
+              } catch {
+                break;
+              }
+
+              // Wait up to 4s (150ms interval) for chapter list DOM to update
+              let changed = false;
+              for (let tick = 0; tick < 27; tick++) {
+                if (stopScan) break;
+                await wait(150);
+                const nextSig = getCurrentPageChapterSignature();
+                if (nextSig && nextSig !== prevSig) {
+                  changed = true;
+                  break;
+                }
+              }
+
+              const hinted = detectTotalPagesInDoc(document);
+              if (hinted > totalPagesHint) totalPagesHint = hinted;
+
+              const added = mergeDiscoveredIntoCollector(
+                discoverLinksFromDoc(document, location.href)
+              );
+              if (added === 0 && !changed) {
+                emptyStreak++;
+              } else if (added === 0) {
+                emptyStreak++;
+              } else {
+                emptyStreak = 0;
+              }
+              updateScanProgress('');
+
+              if (stopScan) break;
+              spaNextBtn = findSpaNextButton();
+            }
+          } else if (loadMoreBtn) {
+            while (loadMoreBtn && !stopScan && pageNum < MAX_PAGES && emptyStreak < 2) {
+              const prevCount = links.length;
+              pageNum++;
+              updateScanProgress('daha fazla yükleniyor');
+              try {
+                loadMoreBtn.click();
+              } catch {
+                break;
+              }
+              let grew = false;
+              for (let tick = 0; tick < 27; tick++) {
+                if (stopScan) break;
+                await wait(150);
+                const addedNow = mergeDiscoveredIntoCollector(
+                  discoverLinksFromDoc(document, location.href)
+                );
+                if (addedNow > 0 || links.length > prevCount) {
+                  grew = true;
+                  break;
+                }
+              }
+              if (!grew) emptyStreak++;
+              else emptyStreak = 0;
+              updateScanProgress('');
+              if (stopScan) break;
+              loadMoreBtn = findLoadMoreButton();
+            }
+          } else {
+            statusEl.textContent =
+              'Başka sayfa düğmesi bulunamadı; mevcut sayfadaki ' + links.length + ' bölüm hazır.';
+          }
+        }
+      } finally {
+        scanningPages = false;
+        scanAllBtn.textContent = 'Tüm Sayfaları Tara';
+        scanAllBtn.style.background = '#2e1065';
+        scanAllBtn.style.borderColor = '#6d28d9';
+        scanAllBtn.style.color = '#e9d5ff';
+        syncLinkCountsUi();
+        if (stopScan) {
+          statusEl.textContent =
+            'Tarama durduruldu · ' + links.length + ' bölüm 1→N sırasıyla hazır.';
+        } else if (pageNum > 1) {
+          statusEl.textContent =
+            'Tarama tamamlandı (' + pageNum + ' sayfa) · ' + links.length + ' bölüm 1→N sırasıyla hazır.';
+        }
+      }
+    };
+
     revBtn.onclick = () => {
-      if (!running) {
+      if (!running && !scanningPages) {
         links.reverse();
         statusEl.textContent = 'Sıra ters çevrildi. İlk: ' + (links[0] ? links[0].t : '-');
       }
     };
 
-    const wait = (ms) => new Promise((resolve) => window.setTimeout(resolve, ms));
-
     goBtn.onclick = async () => {
+      if (scanningPages) return;
       if (running) {
         stopped = true;
         goBtn.textContent = 'Durduruluyor...';
@@ -790,9 +1319,13 @@
           if (extracted.content.length < 100) {
             shortCount++;
           } else {
+            const finalTitle = item.t || extracted.title;
+            const resolvedNum =
+              item.n !== null ? item.n : extractChapterNumber(finalTitle, item.u);
             chaptersOut.push({
-              title: item.t || extracted.title,
+              title: finalTitle,
               content: extracted.content,
+              chapterNumber: resolvedNum,
               sourceUrl: item.u
             });
           }
