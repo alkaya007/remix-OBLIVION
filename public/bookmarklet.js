@@ -294,23 +294,55 @@
   const STORY_LOADING_RE =
     /(bölüm\s+yükleniyor|bolum\s+yukleniyor|loading\s+chapter|yükleniyor\.\.\.|yukleniyor\.\.\.)/i;
 
-  // Fixed site chrome lines to REMOVE from extracted text (never reject a real chapter for these!)
-  const CHROME_LINE_JUNK_RE =
-    /(kendi\s+hik[âa]yeni\s+burada\s+yay[ıi]nla|özgün\s+novelini\s+yaz|ozgun\s+novelini\s+yaz|okuyucu\s+ayarları|okuyucu\s+ayarlari|okuma\s+deneyiminizi\s+özelleştirin|okuma\s+deneyiminizi\s+ozellestirin|yazı\s+tipi\s+ailesi|yazi\s+tipi\s+ailesi|yorum\s+yapmak\s+için|hakaret\/taciz|bu\s+site\s+çerez|bölüm\s+yükleniyor|bolum\s+yukleniyor|loading\s+chapter|yorumu\s+bildir)/i;
+  // Empty/SPA shell phrases that indicate site chrome rather than chapter prose
+  const EMPTY_OR_SHELL_PHRASE_RE =
+    /(türkiye['’]?nin\s+en\s+geniş\s+novel\s+okuma\s+arşivine(\s+hoş\s+geldiniz)?|turkiye['’]?nin\s+en\s+genis\s+novel\s+okuma\s+arsivine(\s+hos\s+geldiniz)?|binlerce\s+bölüm,\s*yüzlerce\s+seri\s+artık\s+tek\s+bir\s+çatı\s+altında|binlerce\s+bolum,\s*yuzlerce\s+seri\s+artik\s+tek\s+bir\s+cati\s+altinda|okuma\s+deneyiminin\s+önizlemesi|okuma\s+deneyiminin\s+onizlemesi|bu\s+bölümü\s+gemini\s+ile\s+yeniden\s+çevirir|bu\s+bolumu\s+gemini\s+ile\s+yeniden\s+cevirir|ilk\s+tepkiyi\s+sen\s+ver|bölüm\s+yükleniyor|bolum\s+yukleniyor|loading\s+chapter|okuyucu\s+ayarları|okuyucu\s+ayarlari)/i;
 
-  // Trailing comment block cut-off marker (applied ONLY when index >= 800 AND >= 50% of full text!)
+  // Fixed site chrome lines to REMOVE from extracted text
+  const CHROME_LINE_JUNK_RE =
+    /(türkiye['’]?nin\s+en\s+geniş\s+novel\s+okuma\s+arşivine|turkiye['’]?nin\s+en\s+genis\s+novel\s+okuma\s+arsivine|binlerce\s+bölüm,\s*yüzlerce\s+seri\s+artık\s+tek\s+bir\s+çatı\s+altında|binlerce\s+bolum,\s*yuzlerce\s+seri\s+artik\s+tek\s+bir\s+cati\s+altinda|okuma\s+deneyiminin\s+önizlemesi|okuma\s+deneyiminin\s+onizlemesi|bu\s+bölümü\s+gemini\s+ile\s+yeniden\s+çevirir|bu\s+bolumu\s+gemini\s+ile\s+yeniden\s+cevirir|ilk\s+tepkiyi\s+sen\s+ver|kendi\s+hik[âa]yeni\s+burada\s+yay[ıi]nla|özgün\s+novelini\s+yaz|ozgun\s+novelini\s+yaz|okuyucu\s+ayarları|okuyucu\s+ayarlari|okuma\s+deneyiminizi\s+özelleştirin|okuma\s+deneyiminizi\s+ozellestirin|yazı\s+tipi\s+ailesi|yazi\s+tipi\s+ailesi|yorum\s+yapmak\s+için|hakaret\/taciz|bu\s+site\s+çerez|bölüm\s+yükleniyor|bolum\s+yukleniyor|loading\s+chapter|yorumu\s+bildir)/i;
+
+  // Trailing comment block cut-off marker (applied ONLY when index >= 800 AND past first 50%)
   const COMMENT_CUTOFF_RE =
     /(?:yorumu\s+bildir|^\s*yorumlar(?:\s*\(\d+\)|\s*:\s*|\s+\d+)?\s*$|^\s*comments?(?:\s*\(\d+\)|\s*:\s*|\s+\d+)?\s*$)/i;
 
   /**
-   * Cleans site UI chrome lines and truncates trailing comment sections ONLY in the lower half
-   * of the text (cutIndex >= 800 chars AND >= 50% of total text) so top-of-page "Yorumlar" badges
-   * NEVER slice off the story body!
+   * Measures REAL visible text inside doc.body (NEVER counts <script>, <style>, <noscript>, <template>
+   * or the bookmarklet panel itself).
+   */
+  const getVisibleBodyText = (doc) => {
+    if (!doc || !doc.body) return '';
+    try {
+      if (doc.defaultView && typeof doc.body.innerText === 'string') {
+        const panel = doc.getElementById('obl_bm');
+        const toast = doc.getElementById('obl_bm_toast');
+        let text = String(doc.body.innerText || '');
+        if (panel && panel.innerText) {
+          text = text.replace(panel.innerText, ' ');
+        }
+        if (toast && toast.innerText) {
+          text = text.replace(toast.innerText, ' ');
+        }
+        return tx(text);
+      }
+      const clone = doc.body.cloneNode(true);
+      const strip = clone.querySelectorAll('#obl_bm,#obl_bm_toast,script,style,noscript,template');
+      for (let i = 0; i < strip.length; i++) {
+        if (strip[i].parentNode) strip[i].parentNode.removeChild(strip[i]);
+      }
+      return tx(clone.textContent || '');
+    } catch {
+      return '';
+    }
+  };
+
+  /**
+   * Cleans site UI chrome lines and truncates trailing comment sections ONLY after >= 800 chars
+   * (and past first 50%, capped at 2500) so top-of-page "Yorumlar" badges NEVER slice off the story body.
    */
   const cleanExtractedText = (rawText) => {
     const rawLines = String(rawText || '').split(/\n+/);
 
-    // Pass 1: filter obvious short UI/chrome lines while marking candidate comment-section boundaries
     const filtered = [];
     let totalKeptChars = 0;
     for (let i = 0; i < rawLines.length; i++) {
@@ -319,7 +351,7 @@
       const isCommentBoundary = COMMENT_CUTOFF_RE.test(line);
       if (
         !isCommentBoundary &&
-        line.length < 300 &&
+        line.length < 320 &&
         (NAV_LINE_JUNK_RE.test(line) || CHROME_LINE_JUNK_RE.test(line))
       ) {
         continue;
@@ -328,8 +360,6 @@
       if (!isCommentBoundary) totalKeptChars += line.length + 2;
     }
 
-    // Pass 2: cut at comment boundary ONLY after >= 800 chars (and past first 50%, capped at 2500
-    // so long comment sections below a chapter don't push the 50% threshold past the story end)
     const kept = [];
     let charsSoFar = 0;
     const minCutOffset = Math.max(800, Math.min(2500, Math.floor(totalKeptChars * 0.5)));
@@ -339,7 +369,6 @@
         if (charsSoFar >= minCutOffset) {
           break;
         }
-        // Appeared in header / upper half -> skip just this line, DO NOT truncate story below!
         continue;
       }
       kept.push(entry.line);
@@ -349,37 +378,86 @@
     return kept.join('\n\n');
   };
 
+  const countWords = (text) => {
+    const s = tx(text);
+    return s ? s.split(/\s+/).filter(Boolean).length : 0;
+  };
+
   /**
-   * Only rejects genuinely unloaded/short text (< 250 chars or loading shell with < 800 chars).
-   * NEVER rejects a real chapter (>= 800 cleaned chars and >= 5 narrative paragraphs).
+   * Detects JavaScript code, CSS stylesheets, minified bundles, or raw JSON key dumps so embedded
+   * script extraction NEVER saves non-prose payloads as chapters.
    */
-  const isLoadingOrChromeText = (text, minChars) => {
-    const threshold = typeof minChars === 'number' ? minChars : 250;
-    const raw = String(text || '').trim();
-    const cleaned = cleanExtractedText(raw);
-    const cleanedLen = cleaned.length;
+  const looksLikeCodeOrCssOrJson = (text) => {
+    const s = String(text || '').trim();
+    if (!s) return true;
+    const len = s.length;
+    const spaceMatches = s.match(/\s/g);
+    const spaceRatio = (spaceMatches ? spaceMatches.length : 0) / len;
+    if (spaceRatio < 0.08 || spaceRatio > 0.36) return true;
 
-    const narrativeParagraphs = cleaned
-      .split(/\n+/)
-      .map(tx)
-      .filter((line) => line.length >= 25).length;
+    const codeTokens = s.match(
+      /(?:function\s*\(|=>|const\s+\w+\s*=|let\s+\w+\s*=|var\s+\w+\s*=|window\.|document\.|__webpack|self\.__next_f|className|@media\s*\(|border-radius:|background-color:|<\/script>|":\s*["{\[])/g
+    );
+    if (codeTokens && codeTokens.length >= 4) return true;
 
-    // Real chapter safe-pass: >= 800 cleaned chars & >= 5 narrative paragraphs -> NEVER reject
-    if (cleanedLen >= 800 && narrativeParagraphs >= 5) {
-      return false;
-    }
+    const braceCount = (s.match(/[{}[\];]/g) || []).length;
+    if (braceCount / len > 0.035) return true;
 
-    if (!cleaned || cleanedLen < threshold) return true;
-
-    // If raw text still says "Bölüm yükleniyor" / "Loading chapter" and cleaned story is < 800 chars -> unloaded
-    if (STORY_LOADING_RE.test(raw) && cleanedLen < 800) return true;
-
-    const sentenceMatches = cleaned.match(/[.!?…]+(?:\s|$|["'”’)\]])/g);
-    const sentenceCount = sentenceMatches ? sentenceMatches.length : 0;
-    if (narrativeParagraphs < 3 && sentenceCount < 3) return true;
+    const urlCount = (s.match(/https?:\/\/\S+/g) || []).length;
+    if (urlCount >= 8 && urlCount * 40 > len * 0.25) return true;
 
     return false;
   };
+
+  /**
+   * Strict real-chapter validity lock:
+   * 1. Rejects if >30% of raw text consists of known empty/SPA-shell UI lines.
+   * 2. Strips any leaked header/footer UI chrome lines, then requires >= 140 words AND >= 900 chars.
+   * 3. Rejects JS/CSS/JSON code dumps and requires natural narrative punctuation/paragraphs.
+   */
+  const isValidChapterContent = (rawText) => {
+    const raw = String(rawText || '').trim();
+    if (!raw) return false;
+
+    // Measure proportion of known empty/shell UI lines in the raw text
+    const rawLines = raw.split(/\n+/).map(tx).filter(Boolean);
+    let totalRawChars = 0;
+    let shellChars = 0;
+    for (let i = 0; i < rawLines.length; i++) {
+      const l = rawLines[i];
+      totalRawChars += l.length;
+      if (EMPTY_OR_SHELL_PHRASE_RE.test(l) || CHROME_LINE_JUNK_RE.test(l)) {
+        shellChars += l.length;
+      }
+    }
+    if (totalRawChars > 0 && shellChars / totalRawChars > 0.3) {
+      return false;
+    }
+
+    const cleaned = cleanExtractedText(raw);
+    if (!cleaned || cleaned.length < 900) return false;
+
+    const words = countWords(cleaned);
+    if (words < 140) return false;
+
+    if (looksLikeCodeOrCssOrJson(cleaned)) return false;
+
+    if (STORY_LOADING_RE.test(cleaned) && words < 220) return false;
+
+    const sentenceMatches = cleaned.match(/[.!?…]+(?:\s|$|["'”’»)\]])/g);
+    const sentenceCount = sentenceMatches ? sentenceMatches.length : 0;
+    const narrativeLines = cleaned
+      .split(/\n+/)
+      .map(tx)
+      .filter((line) => line.length >= 30).length;
+
+    if (sentenceCount < 5 && narrativeLines < 4) return false;
+
+    return true;
+  };
+
+  // Compatibility wrapper wired directly to the strict isValidChapterContent lock
+  const isLoadingOrChromeText = (text) => !isValidChapterContent(text);
 
   const PRIMARY_BOOK_TITLE_SELECTORS = [
     '.novel-title',
@@ -921,72 +999,213 @@
     );
   };
 
-  const isStoryLikeLine = (line) => {
-    if (!line) return false;
-    if (line.length > 30) return true;
-    // Preserve short dialogue / narrative sentences ("Evet.", "— Bekle!", etc.)
-    if (line.length >= 8 && /^["'“”‘’«»—–\-]/.test(line)) return true;
-    if (line.length >= 12 && /[.!?…]["'”’»)]?$/.test(line)) return true;
-    return false;
+  const decodeHtmlEntities = (str) =>
+    String(str || '')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#0*39;|&apos;/gi, "'")
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+        const code = parseInt(hex, 16);
+        return Number.isFinite(code) ? String.fromCharCode(code) : '';
+      })
+      .replace(/&#(\d+);/g, (_, dec) => {
+        const code = parseInt(dec, 10);
+        return Number.isFinite(code) ? String.fromCharCode(code) : '';
+      });
+
+  const htmlOrRawStringToProse = (val) => {
+    const raw = String(val || '');
+    if (!raw || raw.length < 300) return '';
+    const withNewlines = raw
+      .replace(/<script[\s\S]*?<\/script>/gi, '\n')
+      .replace(/<style[\s\S]*?<\/style>/gi, '\n')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/(?:p|div|h[1-6]|li|blockquote|section|article)>/gi, '\n\n')
+      .replace(/<[^>]+>/g, '');
+    return cleanExtractedText(decodeHtmlEntities(withNewlines));
   };
 
   /**
-   * Bulletproof last-resort body fallback: when doc.body has >= 2,000 raw chars yet selector/container
-   * extraction still returned < 600 chars, strips ONLY strict non-content tags (NO [class*="..."] deletion!),
-   * keeps story-like paragraphs (> 30 chars or dialogue/sentence lines), removes known fixed UI chrome,
-   * and truncates trailing comments after index >= 800.
+   * Layer 1 — Embedded <script> SSR / Next.js (__NEXT_DATA__ & App Router self.__next_f.push) /
+   * Nuxt (__NUXT__) / JSON payload extractor. Runs on raw HTML BEFORE <script> tags are stripped!
    */
-  const extractBulletproofBodyFallback = (doc) => {
-    if (!doc || !doc.body) return '';
-    try {
-      const bodyClone = doc.body.cloneNode(true);
-      const strictStrip = bodyClone.querySelectorAll(
-        '#obl_bm,#obl_bm_toast,script,style,noscript,svg,nav,header,footer,aside,form,button,iframe,template,input,select,textarea'
-      );
-      for (let i = 0; i < strictStrip.length; i++) {
-        if (strictStrip[i].parentNode) strictStrip[i].parentNode.removeChild(strictStrip[i]);
+  const extractFromEmbeddedScripts = (rawHtml) => {
+    const html = String(rawHtml || '');
+    if (!html || html.length < 400) return '';
+
+    let bestText = '';
+    let bestScore = -1;
+
+    const considerProse = (rawCandidate, boost) => {
+      if (!rawCandidate || rawCandidate.length < 900) return;
+      const cleaned = htmlOrRawStringToProse(rawCandidate);
+      if (!cleaned || cleaned.length < 900) return;
+      if (!isValidChapterContent(cleaned)) return;
+      const words = countWords(cleaned);
+      const paras = cleaned.split(/\n+/).filter((l) => tx(l).length >= 30).length;
+      const score = words * 12 + cleaned.length + paras * 180 + (boost || 0);
+      if (score > bestScore) {
+        bestScore = score;
+        bestText = cleaned;
+      }
+    };
+
+    const CONTENT_KEY_RE =
+      /^(content|body|text|chaptercontent|chapter_content|html|paragraphs|contenthtml|content_html|story|articlebody|markdown|translatedcontent|rawcontent)$/i;
+
+    const walkJsonObject = (rootObj) => {
+      const queue = [rootObj];
+      let visited = 0;
+      while (queue.length > 0 && visited < 2500) {
+        visited++;
+        const node = queue.shift();
+        if (!node || typeof node !== 'object') continue;
+        if (Array.isArray(node)) {
+          if (node.length >= 4 && node.every((x) => typeof x === 'string')) {
+            const joined = node.join('\n\n');
+            if (joined.length >= 900) considerProse(joined, 300);
+          }
+          const lim = Math.min(node.length, 60);
+          for (let i = 0; i < lim; i++) {
+            if (node[i] && typeof node[i] === 'object') queue.push(node[i]);
+            else if (typeof node[i] === 'string' && node[i].length >= 1000) {
+              considerProse(node[i], 0);
+            }
+          }
+        } else {
+          const entries = Object.entries(node);
+          for (let i = 0; i < entries.length; i++) {
+            const k = entries[i][0];
+            const v = entries[i][1];
+            const isTargetKey = CONTENT_KEY_RE.test(k);
+            if (typeof v === 'string') {
+              if (v.length >= 1000 || (isTargetKey && v.length >= 900)) {
+                considerProse(v, isTargetKey ? 500 : 0);
+              }
+            } else if (Array.isArray(v)) {
+              if (isTargetKey && v.every((x) => typeof x === 'string')) {
+                considerProse(v.join('\n\n'), 500);
+              } else {
+                queue.push(v);
+              }
+            } else if (v && typeof v === 'object') {
+              queue.push(v);
+            }
+          }
+        }
+      }
+    };
+
+    // 1. <script id="__NEXT_DATA__">, <script type="application/json">, <script id="__NUXT_DATA__">
+    const jsonScriptRe =
+      /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+    let m;
+    while ((m = jsonScriptRe.exec(html)) !== null) {
+      const attrs = m[1] || '';
+      const body = (m[2] || '').trim();
+      if (!body || body.length < 300) continue;
+
+      const isJsonScript =
+        /id\s*=\s*["'](?:__NEXT_DATA__|__NUXT_DATA__)["']/i.test(attrs) ||
+        /type\s*=\s*["']application\/(?:ld\+)?json["']/i.test(attrs);
+
+      if (isJsonScript) {
+        try {
+          walkJsonObject(JSON.parse(body));
+        } catch {
+          // Ignore invalid JSON script
+        }
+        continue;
       }
 
-      const rawLines = extractLinesWithBlockBoundaries(bodyClone).split(/\n+/);
-      const filtered = [];
-      let totalKeptChars = 0;
-
-      for (let i = 0; i < rawLines.length; i++) {
-        const line = tx(rawLines[i]);
-        if (!line) continue;
-        const isCommentBoundary = COMMENT_CUTOFF_RE.test(line);
-        if (isCommentBoundary) {
-          filtered.push({ line, isCommentBoundary: true });
-          continue;
+      // window.__NUXT__ = {...}
+      if (/window\.__NUXT__\s*=/.test(body)) {
+        const nuxtMatch = body.match(/window\.__NUXT__\s*=\s*(\{[\s\S]*\})\s*;?\s*$/);
+        if (nuxtMatch && nuxtMatch[1]) {
+          try {
+            walkJsonObject(JSON.parse(nuxtMatch[1]));
+          } catch {
+            // Non-JSON JS object literal: fall through to quoted string extraction
+          }
         }
-        if (line.length < 300 && (NAV_LINE_JUNK_RE.test(line) || CHROME_LINE_JUNK_RE.test(line))) {
-          continue;
-        }
-        if (/^\d+\s+(saniye|dakika|saat|gün|hafta|ay|yıl)\s+önce$/i.test(line)) {
-          continue;
-        }
-        if (!isStoryLikeLine(line)) continue;
-        filtered.push({ line, isCommentBoundary: false });
-        totalKeptChars += line.length + 2;
       }
-
-      const kept = [];
-      let charsSoFar = 0;
-      const minCutOffset = Math.max(800, Math.min(2500, Math.floor(totalKeptChars * 0.5)));
-      for (let i = 0; i < filtered.length; i++) {
-        const entry = filtered[i];
-        if (entry.isCommentBoundary) {
-          if (charsSoFar >= minCutOffset) break;
-          continue;
-        }
-        kept.push(entry.line);
-        charsSoFar += entry.line.length + 2;
-      }
-
-      return kept.join('\n\n');
-    } catch {
-      return '';
     }
+
+    // 2. Next.js App Router Flight payloads: self.__next_f.push([1, "..."])
+    const nextFRe = /self\.__next_f\.push\(\s*\[\s*\d+\s*,\s*("(?:\\.|[^"\\])*")\s*\]\s*\)/g;
+    const rscChunks = [];
+    while ((m = nextFRe.exec(html)) !== null) {
+      try {
+        const decoded = JSON.parse(m[1]);
+        if (typeof decoded === 'string' && decoded.length > 0) {
+          rscChunks.push(decoded);
+        }
+      } catch {
+        // Ignore malformed RSC push chunk
+      }
+    }
+
+    if (rscChunks.length > 0) {
+      const rscStream = rscChunks.join('');
+
+      // 2a. RSC Text chunks (`<hexId>:T<hexLen>,<raw narrative text>`) — standard Next.js encoding for >1KB strings
+      const tChunkRe =
+        /(?:^|\n)[0-9a-f]{1,6}:T[0-9a-f]+,([\s\S]*?)(?=\n[0-9a-f]{1,6}:(?:\[|\{|"|\$|T[0-9a-f]+,|I\[)|$)/gi;
+      while ((m = tChunkRe.exec(rscStream)) !== null) {
+        if (m[1] && m[1].length >= 900) {
+          considerProse(m[1], 700);
+        }
+      }
+
+      // 2b. JSON string fields inside RSC lines ("content":"...", "chapterContent":"...", "html":"...", etc.)
+      const rscFieldRe =
+        /"(content|chapterContent|chapter_content|body|text|html|contentHtml|content_html|story|translatedContent)"\s*:\s*("(?:\\.|[^"\\]){400,}")/gi;
+      while ((m = rscFieldRe.exec(rscStream)) !== null) {
+        try {
+          const val = JSON.parse(m[2]);
+          if (typeof val === 'string' && val.length >= 900) {
+            considerProse(val, 650);
+          }
+        } catch {
+          // Ignore unparseable field
+        }
+      }
+
+      // 2c. Contiguous HTML <p>...</p> sequences embedded inside RSC stream
+      const pBlockRe = /(?:<p\b[^>]*>[\s\S]*?<\/p>\s*){4,}/gi;
+      while ((m = pBlockRe.exec(rscStream)) !== null) {
+        if (m[0] && m[0].length >= 900) {
+          considerProse(m[0], 600);
+        }
+      }
+
+      // 2d. RSC React element <p> trees (`["$","p",null,{"children":"..."}]`)
+      const rscPTexts = [];
+      const rscPRe = /\["\$","p",[^,\]]*,\{[^}]*"children"\s*:\s*("(?:\\.|[^"\\]{20,})")/g;
+      while ((m = rscPRe.exec(rscStream)) !== null) {
+        try {
+          const txt = JSON.parse(m[1]);
+          if (typeof txt === 'string' && txt.trim()) rscPTexts.push(txt.trim());
+        } catch {
+          // Ignore malformed RSC <p> child
+        }
+      }
+      if (rscPTexts.length >= 4) {
+        considerProse(rscPTexts.join('\n\n'), 550);
+      }
+
+      // 2e. Also inspect any individual large standalone RSC chunk that is itself prose
+      for (let i = 0; i < rscChunks.length; i++) {
+        if (rscChunks[i].length >= 1000) {
+          considerProse(rscChunks[i], 200);
+        }
+      }
+    }
+
+    return bestText;
   };
 
   const extractChapter = (doc, pageUrl, fallbackTitle, bookTitle) => {
@@ -994,13 +1213,11 @@
     let bestValidScore = -1;
     let bestRaw = '';
 
-    const considerCandidate = (candidateText, sourceEl, minAcceptChars) => {
+    const considerCandidate = (candidateText, sourceEl) => {
       const cleaned = cleanExtractedText(candidateText);
       if (!cleaned) return;
       if (cleaned.length > bestRaw.length) bestRaw = cleaned;
-      const minChars = typeof minAcceptChars === 'number' ? minAcceptChars : 250;
-      if (cleaned.length < minChars) return;
-      if (isLoadingOrChromeText(cleaned, minChars)) return;
+      if (!isValidChapterContent(cleaned)) return;
       const score = scoreExtractedNarrative(sourceEl, cleaned);
       if (score > bestValidScore) {
         bestValidScore = score;
@@ -1009,7 +1226,7 @@
     };
 
     // Stage 1: Scan ALL priority selector candidates (never stop at first match!);
-    // accept ONLY candidates with >= 800 cleaned chars and highest narrative score.
+    // accept ONLY candidates passing the strict isValidChapterContent lock (>= 140 words & >= 900 chars).
     const priorityEls = doc.querySelectorAll(PRIORITY_SELECTORS);
     for (let i = 0; i < priorityEls.length; i++) {
       const el = priorityEls[i];
@@ -1017,11 +1234,11 @@
         continue;
       }
       const candidateText = extractTextFromElement(el);
-      considerCandidate(candidateText, el, 800);
+      considerCandidate(candidateText, el);
     }
 
     // Stage 2: Deepest narrative container scoring (<p> + <div> + <br> text blocks)
-    if (bestValid.length < 800 && doc.body) {
+    if (!bestValid && doc.body) {
       const liveWin = doc.defaultView || null;
       const scoredContainers = [];
       const containers = doc.body.querySelectorAll('div,section,article,main');
@@ -1057,7 +1274,6 @@
         const linkRatio = getElementLinkRatio(el);
         if (linkRatio > 0.35) continue;
 
-        // Count BOTH <p> paragraphs AND leaf / direct-text <div> blocks
         let narrativeBlockCount = 0;
         let narrativeChars = 0;
 
@@ -1070,20 +1286,18 @@
           if (junkParent && !isProtectedMainContainer(junkParent)) continue;
           const pText = tx(pNode.textContent);
           if (pText.length <= 30) continue;
-          if (pText.length < 300 && CHROME_LINE_JUNK_RE.test(pText)) continue;
+          if (pText.length < 320 && CHROME_LINE_JUNK_RE.test(pText)) continue;
           if (/^\d+\s+(saniye|dakika|saat|gün|hafta|ay|yıl)\s+önce$/i.test(pText)) continue;
           if (getElementLinkRatio(pNode) > 0.35) continue;
           narrativeBlockCount++;
           narrativeChars += pText.length;
         }
 
-        // Also inspect <div> blocks (sites using <div> or <br>-separated text instead of <p>)
         const divNodes = el.querySelectorAll('div');
         for (let d = 0; d < divNodes.length; d++) {
           const dNode = divNodes[d];
           const hasBlockChild = Boolean(dNode.querySelector('p,div,blockquote,ul,ol,section,article'));
           if (hasBlockChild) {
-            // Still count substantial direct text nodes inside this <div> (e.g. text + <br> + child div)
             let directLen = 0;
             for (let c = 0; c < dNode.childNodes.length; c++) {
               if (dNode.childNodes[c].nodeType === 3) {
@@ -1098,14 +1312,13 @@
           }
           const dText = tx(dNode.textContent);
           if (dText.length <= 35) continue;
-          if (dText.length < 300 && CHROME_LINE_JUNK_RE.test(dText)) continue;
+          if (dText.length < 320 && CHROME_LINE_JUNK_RE.test(dText)) continue;
           if (/^\d+\s+(saniye|dakika|saat|gün|hafta|ay|yıl)\s+önce$/i.test(dText)) continue;
           if (getElementLinkRatio(dNode) > 0.35) continue;
           narrativeBlockCount++;
           narrativeChars += dText.length;
         }
 
-        // Also count direct text nodes directly on `el` itself (e.g. <div class="chapter">text<br>text</div>)
         let ownDirectLen = 0;
         for (let c = 0; c < el.childNodes.length; c++) {
           if (el.childNodes[c].nodeType === 3) {
@@ -1137,26 +1350,14 @@
       for (let i = 0; i < topLimit; i++) {
         const el = scoredContainers[i].el;
         const extractedText = extractTextFromElement(el);
-        considerCandidate(extractedText, el, 250);
+        considerCandidate(extractedText, el);
       }
     }
 
     // Stage 3: __NEXT_DATA__ embedded JSON fallback
-    if (bestValid.length < 600) {
+    if (!bestValid) {
       const nextText = extractNextDataText(doc);
-      considerCandidate(nextText, null, 250);
-    }
-
-    // Stage 4: Bulletproof doc.body fallback — 2,000+ char rendered body must NEVER drop to < 600 chars!
-    if (doc.body && bestValid.length < 600) {
-      const rawBodyLen = tx(doc.body.innerText || doc.body.textContent || '').length;
-      if (rawBodyLen >= 2000) {
-        const rescuedText = extractBulletproofBodyFallback(doc);
-        if (rescuedText.length > bestRaw.length) bestRaw = rescuedText;
-        if (rescuedText.length >= 600 && !isLoadingOrChromeText(rescuedText, 250)) {
-          bestValid = rescuedText;
-        }
-      }
+      considerCandidate(nextText, null);
     }
 
     return {
@@ -1333,10 +1534,21 @@
   mergeDiscoveredIntoCollector(discoverLinksFromDoc(document, location.href));
 
   const detectedBookTitle = extractBookTitle(document, location.href);
-  const currentChapter = extractChapter(document, location.href, '', detectedBookTitle);
-  const currentWordCount = currentChapter.content
-    ? currentChapter.content.split(/\s+/).filter(Boolean).length
-    : 0;
+  const extractCurrentActiveChapter = (bookTitle) => {
+    const domExtracted = extractChapter(document, location.href, '', bookTitle);
+    const cleanedDom = cleanExtractedText(domExtracted.content || '');
+    if (isValidChapterContent(cleanedDom)) {
+      return { title: domExtracted.title, content: cleanedDom };
+    }
+    const pageHtml = document.documentElement ? document.documentElement.outerHTML : '';
+    const embedded = extractFromEmbeddedScripts(pageHtml);
+    if (isValidChapterContent(embedded)) {
+      return { title: domExtracted.title, content: embedded };
+    }
+    return { title: domExtracted.title, content: cleanedDom };
+  };
+  const currentChapter = extractCurrentActiveChapter(detectedBookTitle);
+  const currentWordCount = countWords(currentChapter.content);
 
   const downloadPackage = (pkg) => {
     const blob = new Blob([JSON.stringify(pkg)], { type: 'application/json;charset=utf-8' });
@@ -1646,7 +1858,6 @@
 
       let bestCleanLen = 0;
       let bestRawLen = 0;
-      let prevShortValidLen = 0;
       let lockedDetected = false;
       let sawBodyLoading = false;
       let blockedTicksAfterLoad = 0;
@@ -1681,7 +1892,8 @@
 
         if (doc && doc.body && (loaded || (doc.URL && doc.URL !== 'about:blank'))) {
           try {
-            const visibleBodyText = tx(doc.body.innerText || doc.body.textContent || '');
+            // Measure REAL visible text only (excludes <script>, <style>, <noscript>)
+            const visibleBodyText = getVisibleBodyText(doc);
             if (visibleBodyText.length > bestRawLen) bestRawLen = visibleBodyText.length;
 
             const bodyStillLoading = STORY_LOADING_RE.test(visibleBodyText);
@@ -1692,8 +1904,8 @@
             const len = cleanedText.length;
             if (len > bestCleanLen) bestCleanLen = len;
 
-            // Early exit ONLY when real story content (>= 800 cleaned chars) arrives
-            if (len >= 800 && !STORY_LOADING_RE.test(cleanedText)) {
+            // Strict validity lock: ONLY accept real chapters (>= 140 words, >= 900 chars, not UI shell)
+            if (isValidChapterContent(cleanedText)) {
               return {
                 ok: true,
                 via: 'iframe',
@@ -1702,23 +1914,6 @@
                   content: cleanedText
                 })
               };
-            }
-
-            // Never exit early on short 93-249 char skeletons; only accept 250..799 once stable & not loading
-            if (!bodyStillLoading && len >= 250 && !isLoadingOrChromeText(cleanedText, 250)) {
-              if (prevShortValidLen > 0 && len === prevShortValidLen) {
-                return {
-                  ok: true,
-                  via: 'iframe',
-                  chapter: buildResolvedChapterObj(item, {
-                    title: extracted.title,
-                    content: cleanedText
-                  })
-                };
-              }
-              prevShortValidLen = len;
-            } else {
-              prevShortValidLen = 0;
             }
 
             if (detectLockedDoc(doc)) {
@@ -1734,18 +1929,12 @@
 
       if (lockedDetected) return { ok: false, reason: 'Kilitli/Ücretli' };
       if (blockedTicksAfterLoad > 0) return { ok: false, reason: 'Erişim/CSP engeli' };
-      if (sawBodyLoading && bestCleanLen < 250 && bestRawLen < 1200) {
-        return { ok: false, reason: 'ham: ' + bestRawLen + ' krk · Yükleniyor' };
-      }
-      if (loaded) {
-        return {
-          ok: false,
-          reason: 'ham: ' + bestRawLen + ' krk → temiz: ' + bestCleanLen + ' krk'
-        };
+      if (sawBodyLoading && bestCleanLen < 900) {
+        return { ok: false, reason: 'görünür: ' + bestRawLen + ' krk · Yükleniyor' };
       }
       return {
         ok: false,
-        reason: 'ham: ' + bestRawLen + ' krk → temiz: ' + bestCleanLen + ' krk'
+        reason: 'görünür: ' + bestRawLen + ' krk → temiz: ' + bestCleanLen + ' krk'
       };
     } catch {
       return { ok: false, reason: 'Erişim/CSP engeli' };
@@ -1771,9 +1960,10 @@
 
   /**
    * Fetches a single chapter with:
-   * - Automatic preferIframe bypass once an SPA shell is detected in this session
+   * - Layer 1: Embedded SSR / Next.js (__NEXT_DATA__ & self.__next_f.push) / Nuxt payload extraction BEFORE DOM strip
+   * - DOM extraction with strict isValidChapterContent (>= 140 words, >= 900 chars, anti-shell lock)
+   * - Automatic preferIframe bypass once a pure client-side SPA shell is detected
    * - Adaptive backoff (429/503 -> 3000ms -> 6000ms + session throttle)
-   * - Clean separation of UI chrome stripping vs genuinely unloaded SPA detection
    */
   const fetchChapterWithRetry = async (item, effectiveBookTitle, parser, opts) => {
     const onStatus = opts && opts.onStatus;
@@ -1841,11 +2031,26 @@
 
         const html = await resp.text();
         const parsedDoc = parser.parseFromString(html, 'text/html');
+
+        // Layer 1: Extract directly from embedded SSR / Next.js / Nuxt scripts BEFORE DOM cleanup
+        const embeddedText = extractFromEmbeddedScripts(html);
+        if (isValidChapterContent(embeddedText)) {
+          return {
+            ok: true,
+            via: 'embedded',
+            chapter: buildResolvedChapterObj(item, {
+              title: extractChapterTitle(parsedDoc, item.t, effectiveBookTitle),
+              content: embeddedText
+            })
+          };
+        }
+
+        // Standard DOM extraction with strict isValidChapterContent gate
         const extracted = extractChapter(parsedDoc, item.u, item.t, effectiveBookTitle);
         const cleanedText = cleanExtractedText(extracted.content || '');
         const len = cleanedText.length;
 
-        if (!isLoadingOrChromeText(cleanedText, 250)) {
+        if (isValidChapterContent(cleanedText)) {
           return {
             ok: true,
             via: 'fetch',
@@ -1863,11 +2068,12 @@
           break;
         }
 
-        // Unloaded SPA shell -> switch session to preferIframe & break immediately to iframe
+        // Unloaded SPA shell -> switch session to preferIframe & try iframe
         detectedSpaShell = true;
-        lastFetchReason = STORY_LOADING_RE.test(tx(parsedDoc.body ? parsedDoc.body.textContent : ''))
+        const visibleFetched = getVisibleBodyText(parsedDoc);
+        lastFetchReason = STORY_LOADING_RE.test(visibleFetched)
           ? 'Yükleniyor ekranında kaldı'
-          : 'Çok kısa: ' + len + ' krk';
+          : 'Görünür: ' + visibleFetched.length + ' krk · temiz: ' + len + ' krk';
         if (onPreferIframe) onPreferIframe();
         break;
       } catch (err) {
@@ -1918,6 +2124,196 @@
     return { ok: false, reason: lastFetchReason || 'Hata' };
   };
 
+  // Helper: find the real "Next Chapter" navigation control on an active chapter page (NOT comment/TOC pagination)
+  const findChapterNextControl = () => {
+    const controls = document.querySelectorAll('a,button,[role="button"]');
+    const currentUrlKey = canonicalUrlKey(location.href);
+    const currentNum = extractChapterNumber(currentChapter.title, location.href);
+    let bestEl = null;
+    let bestScore = 0;
+
+    for (let i = 0; i < controls.length; i++) {
+      const el = controls[i];
+      if (!isElementVisibleAndEnabled(el)) continue;
+      if (
+        el.closest(
+          '#obl_bm,[class*="comment"],#comments,.comments,[class*="paginat"],[class*="pager"],header,nav[aria-label*="breadcrumb" i]'
+        )
+      ) {
+        continue;
+      }
+
+      const rawTxt = tx(el.textContent || '');
+      const normTxt = normalizeAsciiTr(rawTxt)
+        .replace(/[«»‹›→←➔➜▶◀►◄]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const aria = normalizeAsciiTr(
+        (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')
+      );
+
+      // Explicitly exclude Previous/Önceki/TOC/Bookmark/Comment actions
+      if (
+        /\b(onceki|prev|previous|geri|back|yorum|comment|liste|index|favori|bookmark|paylas|share|bildir|report)\b/i.test(
+          normTxt + ' ' + aria
+        )
+      ) {
+        continue;
+      }
+
+      let score = 0;
+      if (
+        /^(sonraki bolum|next chapter|sonraki bolume gec|next ep|sonraki)$/.test(normTxt) ||
+        /\b(sonraki bolum|next chapter)\b/.test(normTxt + ' ' + aria)
+      ) {
+        score += normTxt.includes('bolum') || normTxt.includes('chapter') ? 110 : 65;
+      } else if (
+        /^(sonraki|next|ileri)$/.test(normTxt) ||
+        /\b(sonraki|next chapter)\b/.test(aria)
+      ) {
+        score += 55;
+      } else if (el.tagName === 'A' && (el.getAttribute('rel') || '').toLowerCase() === 'next') {
+        score += 80;
+      }
+
+      if (score === 0) continue;
+
+      if (el.tagName === 'A') {
+        const href = (el.getAttribute('href') || '').trim();
+        if (!href || href[0] === '#' || href.startsWith('javascript:')) continue;
+        try {
+          const parsed = new URL(href, location.href);
+          if (parsed.origin !== location.origin) continue;
+          if (canonicalUrlKey(parsed.href) === currentUrlKey) continue;
+          if (chapterPathRe.test(parsed.pathname)) score += 35;
+          const nextNum = extractChapterNumber(rawTxt, parsed.href);
+          if (currentNum !== null && nextNum !== null) {
+            if (nextNum > currentNum) score += 40;
+            else if (nextNum <= currentNum) score -= 60;
+          }
+        } catch {
+          continue;
+        }
+      } else if (el.closest('.chapter-nav,.nav-links,.navigation,[class*="reader"]')) {
+        score += 20;
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestEl = el;
+      }
+    }
+
+    return bestEl;
+  };
+
+  // Helper: copy text to clipboard with textarea fallback
+  const copyTextToClipboard = async (text) => {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // Fallback below
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0';
+      (document.body || document.documentElement).appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand('copy');
+      if (ta.parentNode) ta.parentNode.removeChild(ta);
+      return Boolean(ok);
+    } catch {
+      return false;
+    }
+  };
+
+  // Helper: build compact page diagnostic snapshot for the one-click "Tanı" button
+  const buildPageDiagnosticJson = () => {
+    const outerHtml = document.documentElement ? document.documentElement.outerHTML : '';
+    const nextFMatches = outerHtml.match(/self\.__next_f\.push\(/g);
+    const visibleText = getVisibleBodyText(document);
+    const embeddedExtracted = extractFromEmbeddedScripts(outerHtml);
+
+    const containerRows = [];
+    if (document.body) {
+      const nodes = document.body.querySelectorAll('main,article,section,div');
+      for (let i = 0; i < nodes.length; i++) {
+        const el = nodes[i];
+        if (el.closest('#obl_bm,#obl_bm_toast,script,style,noscript')) continue;
+        let text = '';
+        try {
+          if (typeof el.innerText === 'string') {
+            text = tx(el.innerText);
+          } else {
+            const c = el.cloneNode(true);
+            const st = c.querySelectorAll('#obl_bm,script,style,noscript');
+            for (let j = 0; j < st.length; j++) {
+              if (st[j].parentNode) st[j].parentNode.removeChild(st[j]);
+            }
+            text = tx(c.textContent);
+          }
+        } catch {
+          text = '';
+        }
+        if (text.length < 40) continue;
+        containerRows.push({
+          tag: el.tagName.toLowerCase(),
+          id: el.id || '',
+          className: (typeof el.className === 'string' ? el.className : '').trim().slice(0, 80),
+          textLen: text.length,
+          pCount: el.querySelectorAll('p').length,
+          sample: text.slice(0, 80)
+        });
+      }
+      containerRows.sort((a, b) => b.textLen - a.textLen);
+    }
+
+    const apiCalls = [];
+    const seenApi = new Set();
+    try {
+      if (window.performance && typeof performance.getEntriesByType === 'function') {
+        const entries = performance.getEntriesByType('resource') || [];
+        for (let i = 0; i < entries.length && apiCalls.length < 15; i++) {
+          const e = entries[i];
+          if (
+            e &&
+            (e.initiatorType === 'fetch' || e.initiatorType === 'xmlhttprequest') &&
+            e.name &&
+            !seenApi.has(e.name)
+          ) {
+            seenApi.add(e.name);
+            apiCalls.push(e.name);
+          }
+        }
+      }
+    } catch {
+      // Ignore performance API errors
+    }
+
+    return {
+      url: location.href,
+      title: document.title || '',
+      h1: tx((document.querySelector('h1') || {}).textContent || ''),
+      visibleTextLen: visibleText.length,
+      hasNextData: Boolean(document.getElementById('__NEXT_DATA__')),
+      nextFCount: nextFMatches ? nextFMatches.length : 0,
+      embeddedExtractLen: embeddedExtracted.length,
+      topContainers: containerRows.slice(0, 5),
+      apiCalls
+    };
+  };
+
+  const formatTrNum = (num) => String(num).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+
+  const clearNodeChildren = (node) => {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  };
+
   // Build clean OBLIVION overlay UI (zero innerHTML)
   const border = 'border:1px solid #383058;';
   const fg = '#e2e8f0';
@@ -1942,23 +2338,34 @@
   const header = mk('div', 'display:flex;justify-content:space-between;align-items:center;gap:8px', card);
   const titleBox = mk('div', '', header);
   mk('div', 'font-size:15px;font-weight:700', titleBox, 'OBLIVION Yer İmi İndirici');
-  const hasValidCurrentChapter = !isLoadingOrChromeText(currentChapter.content, 250);
+  const hasValidCurrentChapter = isValidChapterContent(currentChapter.content);
   const subtitleEl = mk(
     'div',
     'font-size:11px;color:#a78bfa',
     titleBox,
     (hasValidCurrentChapter
-      ? 'Bu sayfa: ~' + currentWordCount + ' kelime'
+      ? 'Bu sayfa: ~' + formatTrNum(currentWordCount) + ' kelime'
       : 'Bölüm metni kısa/yok') +
       ' · ' +
       links.length +
       ' bölüm linki'
   );
 
+  const headerActions = mk('div', 'display:flex;align-items:center;gap:6px', header);
+  const diagBtn = mk(
+    'button',
+    'padding:7px 9px;border-radius:10px;' +
+      border +
+      'background:#1d1930;color:#c4b5fd;font-size:11px;font-weight:700;cursor:pointer;white-space:nowrap',
+    headerActions,
+    'Tanı'
+  );
+  diagBtn.type = 'button';
+
   const closeBtn = mk(
     'button',
     ctrl + border + 'background:#1d1930;color:' + fg + ';min-width:38px;cursor:pointer;font-weight:700',
-    header,
+    headerActions,
     '×'
   );
   closeBtn.type = 'button';
@@ -1978,11 +2385,32 @@
       'border-radius:10px;padding:8px 10px;word-break:break-word',
     card,
     hasValidCurrentChapter
-      ? 'Hazır: ' + currentChapter.title + ' (~' + currentWordCount + ' kelime)'
+      ? 'Hazır: ' + currentChapter.title + ' (~' + formatTrNum(currentWordCount) + ' kelime)'
       : links.length > 0
         ? 'İçindekiler algılandı (' + links.length + ' bölüm · kronolojik sırada).'
-        : 'Uyarı: Bölüm metni sayfada henüz yüklenmemiş, sayfa tam açıldıktan sonra tekrar deneyin.'
+        : 'Uyarı: Geçerli bölüm metni (≥140 kelime) henüz bulunamadı; sayfa tam açıldıktan sonra tekrar deneyin.'
   );
+
+  diagBtn.onclick = async () => {
+    const diag = buildPageDiagnosticJson();
+    const ok = await copyTextToClipboard(JSON.stringify(diag, null, 2));
+    statusEl.textContent = ok
+      ? 'Tanı bilgisi kopyalandı (görünür: ' +
+        formatTrNum(diag.visibleTextLen) +
+        ' krk · gömülü: ' +
+        formatTrNum(diag.embeddedExtractLen) +
+        ' krk · next_f: ' +
+        diag.nextFCount +
+        ')'
+      : 'Tanı panoya kopyalanamadı (tarayıcı pano izni kapalı).';
+  };
+
+  let stopped = false;
+  let running = false;
+  let scanningPages = false;
+  let stopScan = false;
+  let liveRunning = false;
+  let liveStopped = false;
 
   if (hasValidCurrentChapter) {
     const singleRow = mk('div', 'display:flex;gap:8px', card);
@@ -2027,14 +2455,268 @@
     };
   }
 
-  let stopped = false;
-  let running = false;
-  let scanningPages = false;
-  let stopScan = false;
+  // Layer 2: Active-Tab Live Walker ("Bu Bölümden İleriye Topla (Canlı)") — zero iframe, real active DOM
+  if (hasValidCurrentChapter || Boolean(findChapterNextControl())) {
+    const liveRow = mk('div', 'display:flex;align-items:center;gap:6px', card);
+    mk('span', 'font-size:11px;color:#94a3b8;white-space:nowrap;font-weight:600', liveRow, 'Kaç bölüm:');
+    const liveCountInput = mk(
+      'input',
+      'width:56px;padding:7px 8px;border-radius:10px;box-sizing:border-box;font-size:13px;' +
+        border +
+        'background:#09080e;color:' +
+        fg +
+        ';text-align:center',
+      liveRow
+    );
+    liveCountInput.type = 'number';
+    liveCountInput.min = '1';
+    liveCountInput.max = '200';
+    liveCountInput.value = '10';
+
+    const liveWalkBtn = mk(
+      'button',
+      ctrl +
+        'flex:1;border:1px solid #0ea5e9;background:#0c4a6e;color:#e0f2fe;font-weight:700;cursor:pointer',
+      liveRow,
+      'İleriye Topla (Canlı)'
+    );
+    liveWalkBtn.type = 'button';
+
+    const liveActionsBox = mk('div', 'display:none;flex-direction:column;gap:6px', card);
+    let liveCollected = [];
+
+    const renderLiveActions = () => {
+      clearNodeChildren(liveActionsBox);
+      if (!liveCollected.length) {
+        liveActionsBox.style.display = 'none';
+        return;
+      }
+      liveActionsBox.style.display = 'flex';
+      const buildLivePkg = () => ({
+        format: 'fenrir-novel-package',
+        version: 2,
+        title: tx(bookTitleInput.value) || detectedBookTitle,
+        author: location.hostname.replace(/^www\./i, ''),
+        sourceUrl: location.href,
+        lastScrapedChapterUrl: liveCollected[liveCollected.length - 1].sourceUrl || location.href,
+        createdAt: Date.now(),
+        chapters: liveCollected
+      });
+
+      const actionRow = mk('div', 'display:flex;gap:8px', liveActionsBox);
+      if (APP_ORIGIN) {
+        const sendLiveBtn = mk(
+          'button',
+          ctrl + 'flex:2;border:none;background:#8b5cf6;color:#fff;font-weight:700;cursor:pointer',
+          actionRow,
+          liveCollected.length + " Bölümü OBLIVION'a Gönder"
+        );
+        sendLiveBtn.type = 'button';
+        sendLiveBtn.onclick = () => sendPackageToOblivion(buildLivePkg(), statusEl);
+      }
+
+      const dlLiveBtn = mk(
+        'button',
+        ctrl + border + 'flex:1;background:#1d1930;color:' + fg + ';font-weight:600;cursor:pointer',
+        actionRow,
+        '.json İndir (' + liveCollected.length + ')'
+      );
+      dlLiveBtn.type = 'button';
+      dlLiveBtn.onclick = () => {
+        downloadPackage(buildLivePkg());
+        statusEl.textContent =
+          liveCollected.length + ' canlı toplanan bölüm .fenrir.json olarak indirildi.';
+      };
+    };
+
+    liveWalkBtn.onclick = async () => {
+      if (running || scanningPages) return;
+      if (liveRunning) {
+        liveStopped = true;
+        liveWalkBtn.textContent = 'Durduruluyor...';
+        return;
+      }
+
+      const targetCount = Math.max(1, Math.min(200, Number(liveCountInput.value) || 10));
+      liveRunning = true;
+      liveStopped = false;
+      liveCollected = [];
+      renderLiveActions();
+
+      liveWalkBtn.textContent = 'Durdur';
+      liveWalkBtn.style.background = '#dc2626';
+      liveWalkBtn.style.borderColor = '#ef4444';
+      liveWalkBtn.style.color = '#fff';
+
+      const effBookTitle = tx(bookTitleInput.value) || detectedBookTitle;
+      const seenKeys = new Set();
+      const fingerprintOf = (text) => text.slice(0, 260) + '|' + text.slice(-260);
+
+      let prevUrl = location.href;
+      let prevTitle = '';
+      let prevFp = '';
+
+      try {
+        // Step 1: Collect currently open chapter from active DOM
+        const firstExtracted = extractCurrentActiveChapter(effBookTitle);
+        if (isValidChapterContent(firstExtracted.content)) {
+          const fp = fingerprintOf(firstExtracted.content);
+          const urlKey = canonicalUrlKey(location.href);
+          seenKeys.add(urlKey);
+          prevTitle = firstExtracted.title;
+          prevFp = fp;
+          liveCollected.push({
+            title: firstExtracted.title,
+            content: firstExtracted.content,
+            chapterNumber: extractChapterNumber(firstExtracted.title, location.href),
+            sourceUrl: location.href
+          });
+          const wc = countWords(firstExtracted.content);
+          statusEl.textContent =
+            'Canlı Gezgin: ' +
+            liveCollected.length +
+            '/' +
+            targetCount +
+            ' · ~' +
+            formatTrNum(wc) +
+            ' kelime (' +
+            trunc(firstExtracted.title, 30) +
+            ')';
+          renderLiveActions();
+        } else {
+          statusEl.textContent =
+            'Canlı Gezgin: Mevcut sayfada geçerli metin (≥140 kelime) yok; sonraki bölüme geçiliyor...';
+        }
+
+        // Steps 2-5: Click real Next Chapter control & poll up to 12s per step
+        while (!liveStopped && liveCollected.length < targetCount) {
+          const nextCtrl = findChapterNextControl();
+          if (!nextCtrl) {
+            statusEl.textContent =
+              'Canlı Gezgin tamamlandı (Sonraki Bölüm butonu bitti) · ' +
+              liveCollected.length +
+              ' bölüm hazır.';
+            break;
+          }
+
+          prevUrl = location.href;
+          statusEl.textContent =
+            'Canlı Gezgin: ' +
+            liveCollected.length +
+            '/' +
+            targetCount +
+            ' · Sonraki bölüm açılıyor...';
+
+          try {
+            nextCtrl.click();
+          } catch {
+            statusEl.textContent =
+              'Canlı Gezgin durdu (Sonraki butonuna tıklanamadı) · ' +
+              liveCollected.length +
+              ' bölüm hazır.';
+            break;
+          }
+
+          const deadline = Date.now() + 12000;
+          let foundNext = null;
+
+          while (Date.now() < deadline && !liveStopped) {
+            await wait(300);
+            const curUrl = location.href;
+            const curExtracted = extractCurrentActiveChapter(effBookTitle);
+            const curContent = curExtracted.content || '';
+            if (!isValidChapterContent(curContent)) continue;
+
+            const curFp = fingerprintOf(curContent);
+            const routeOrTitleChanged =
+              curUrl !== prevUrl || (curExtracted.title && curExtracted.title !== prevTitle);
+
+            if (routeOrTitleChanged && curFp !== prevFp) {
+              const curUrlKey = canonicalUrlKey(curUrl);
+              if (!seenKeys.has(curUrlKey)) {
+                seenKeys.add(curUrlKey);
+                foundNext = {
+                  title: curExtracted.title,
+                  content: curContent,
+                  chapterNumber: extractChapterNumber(curExtracted.title, curUrl),
+                  sourceUrl: curUrl,
+                  fp: curFp
+                };
+                break;
+              }
+            }
+          }
+
+          if (liveStopped) break;
+
+          if (!foundNext) {
+            statusEl.textContent =
+              'Canlı Gezgin durdu (yeni bölüm 12 sn içinde yüklenmedi) · ' +
+              liveCollected.length +
+              ' bölüm hazır.';
+            break;
+          }
+
+          prevTitle = foundNext.title;
+          prevFp = foundNext.fp;
+          liveCollected.push({
+            title: foundNext.title,
+            content: foundNext.content,
+            chapterNumber: foundNext.chapterNumber,
+            sourceUrl: foundNext.sourceUrl
+          });
+
+          const wc = countWords(foundNext.content);
+          statusEl.textContent =
+            'Canlı Gezgin: ' +
+            liveCollected.length +
+            '/' +
+            targetCount +
+            ' · ~' +
+            formatTrNum(wc) +
+            ' kelime (' +
+            trunc(foundNext.title, 30) +
+            ')';
+          renderLiveActions();
+
+          if (liveCollected.length < targetCount && !liveStopped) {
+            await wait(700);
+          }
+        }
+      } finally {
+        liveRunning = false;
+        liveWalkBtn.textContent = 'İleriye Topla (Canlı)';
+        liveWalkBtn.style.background = '#0c4a6e';
+        liveWalkBtn.style.borderColor = '#0ea5e9';
+        liveWalkBtn.style.color = '#e0f2fe';
+        renderLiveActions();
+
+        if (liveStopped) {
+          statusEl.textContent =
+            'Canlı Gezgin durduruldu · ' + liveCollected.length + ' bölüm gönderilmeye hazır.';
+        } else if (liveCollected.length >= targetCount) {
+          let totalW = 0;
+          for (let i = 0; i < liveCollected.length; i++) {
+            totalW += countWords(liveCollected[i].content);
+          }
+          const avgW = Math.round(totalW / Math.max(1, liveCollected.length));
+          statusEl.textContent =
+            'Canlı Gezgin tamamlandı: ' +
+            liveCollected.length +
+            '/' +
+            targetCount +
+            ' bölüm · ort. ~' +
+            formatTrNum(avgW) +
+            ' kelime';
+        }
+      }
+    };
+  }
 
   closeBtn.onclick = () => {
     stopped = true;
     stopScan = true;
+    liveStopped = true;
     if (root.parentNode) root.parentNode.removeChild(root);
   };
 
@@ -2133,16 +2815,12 @@
     // Container for post-download actions (Retry Failed / Send to OBLIVION / Download .json)
     const batchActionsBox = mk('div', 'display:none;flex-direction:column;gap:6px', card);
 
-    const clearNodeChildren = (node) => {
-      while (node.firstChild) node.removeChild(node.firstChild);
-    };
-
     const syncLinkCountsUi = () => {
       batchHeadingEl.textContent = 'Toplu Bölüm İndir (' + links.length + ' link bulundu)';
       subtitleEl.textContent =
-        (currentChapter.content.length >= 100
-          ? 'Bu sayfa: ~' + currentWordCount + ' kelime'
-          : 'Bölüm metni kısa') +
+        (hasValidCurrentChapter
+          ? 'Bu sayfa: ~' + formatTrNum(currentWordCount) + ' kelime'
+          : 'Bölüm metni kısa/yok') +
         ' · ' +
         links.length +
         ' bölüm linki';
@@ -2151,7 +2829,7 @@
     };
 
     scanAllBtn.onclick = async () => {
-      if (running) return;
+      if (running || liveRunning) return;
       if (scanningPages) {
         stopScan = true;
         scanAllBtn.textContent = 'Durduruluyor...';
@@ -2313,7 +2991,7 @@
     };
 
     revBtn.onclick = () => {
-      if (!running && !scanningPages) {
+      if (!running && !scanningPages && !liveRunning) {
         userReversed = !userReversed;
         links.reverse();
         updateRangePreview();
@@ -2332,12 +3010,10 @@
       if (!chapters.length) return 0;
       let totalWords = 0;
       for (let i = 0; i < chapters.length; i++) {
-        totalWords += tx(chapters[i].content).split(/\s+/).filter(Boolean).length;
+        totalWords += countWords(chapters[i].content);
       }
       return Math.round(totalWords / chapters.length);
     };
-
-    const formatTrNum = (num) => String(num).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
 
     const renderBatchOutcome = (autoDownloadIfComplete) => {
       clearNodeChildren(batchActionsBox);
@@ -2413,7 +3089,7 @@
         );
         retryBtn.type = 'button';
         retryBtn.onclick = async () => {
-          if (running || scanningPages) return;
+          if (running || scanningPages || liveRunning) return;
           running = true;
           stopped = false;
           goBtn.textContent = 'Durdur ve Kaydet';
@@ -2500,7 +3176,7 @@
     };
 
     goBtn.onclick = async () => {
-      if (scanningPages) return;
+      if (scanningPages || liveRunning) return;
       if (running) {
         stopped = true;
         goBtn.textContent = 'Durduruluyor...';

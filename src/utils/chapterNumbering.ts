@@ -150,7 +150,7 @@ export function normalizeChapterUrlKey(raw: string | null | undefined): string {
 }
 
 const SPA_LOADING_OR_CHROME_RE =
-  /(bölüm\s+yükleniyor|bolum\s+yukleniyor|yükleniyor\.{2,3}|yukleniyor\.{2,3}|loading\s+chapter|okuyucu\s+ayarları|okuyucu\s+ayarlari|okuma\s+deneyiminizi\s+özelleştirin|okuma\s+deneyiminizi\s+ozellestirin|yazı\s+tipi\s+ailesi|yazi\s+tipi\s+ailesi|kendi\s+hik[âa]yeni\s+burada\s+yay[ıi]nla|yorumu\s+bildir)/i;
+  /(bölüm\s+yükleniyor|bolum\s+yukleniyor|yükleniyor\.{2,3}|yukleniyor\.{2,3}|loading\s+chapter|okuyucu\s+ayarları|okuyucu\s+ayarlari|okuma\s+deneyiminizi\s+özelleştirin|okuma\s+deneyiminizi\s+ozellestirin|yazı\s+tipi\s+ailesi|yazi\s+tipi\s+ailesi|kendi\s+hik[âa]yeni\s+burada\s+yay[ıi]nla|yorumu\s+bildir|türkiye['’]?nin\s+en\s+geniş\s+novel\s+okuma\s+arşivine|turkiye['’]?nin\s+en\s+genis\s+novel\s+okuma\s+arsivine|okuma\s+deneyiminin\s+önizlemesi|okuma\s+deneyiminin\s+onizlemesi|bu\s+bölümü\s+gemini\s+ile\s+yeniden\s+çevirir|bu\s+bolumu\s+gemini\s+ile\s+yeniden\s+cevirir)/i;
 
 export function getPlainTextFromHtml(html: string | null | undefined): string {
   if (!html) return '';
