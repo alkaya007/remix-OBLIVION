@@ -8,11 +8,14 @@ import {
   ChevronDown,
   ChevronLeft,
   Download,
+  ExternalLink,
   FilePlus2,
+  Globe,
   History,
   ImagePlus,
   ListOrdered,
   Loader2,
+  Pencil,
   RefreshCw,
   Search,
   Settings2,
@@ -42,6 +45,11 @@ import type {
   TranslationStyleId
 } from '../types';
 import { useBackHistory } from '../utils/backHistory';
+import {
+  formatSourceDomain,
+  resolveBookSourceUrl,
+  sanitizeHttpUrl
+} from '../utils/bookSourceUrl';
 import { useBookCoverState } from '../utils/useBookCoverUrl';
 import { getBookGlossary, subscribeBookGlossary } from '../services/autoGlossary';
 import { AutoGlossaryModal } from './AutoGlossaryModal';
@@ -105,6 +113,7 @@ interface BookDetailScreenProps {
     coverBlob?: Blob | null;
     rating?: number;
     notes?: string;
+    sourceUrl?: string | null;
     shelfStatus?: ReadingShelfStatus;
     translationStyle?: TranslationStyleId;
     autoDownloadTranslatedEpub?: boolean;
@@ -221,6 +230,10 @@ export function BookDetailScreen({
   const [chaptersList, setChaptersList] = useState<ChapterMeta[]>([]);
   const [chaptersLoading, setChaptersLoading] = useState(true);
   const [chapterSearchQuery, setChapterSearchQuery] = useState('');
+  const [sourceEditorOpen, setSourceEditorOpen] = useState(false);
+  const [sourceDraft, setSourceDraft] = useState('');
+  const [sourceError, setSourceError] = useState<string | null>(null);
+  const [savingSource, setSavingSource] = useState(false);
 
   const detailSectionRef = useRef<HTMLElement>(null);
   const detailSlideBodyRef = useRef<HTMLDivElement>(null);
@@ -271,6 +284,11 @@ export function BookDetailScreen({
     setRecapData(null);
     setRecapError(null);
   }, [book.id, book.title, book.notes, book.rating]);
+
+  useEffect(() => {
+    setSourceEditorOpen(false);
+    setSourceError(null);
+  }, [book.id]);
 
   useEffect(() => {
     let active = true;
@@ -840,6 +858,52 @@ export function BookDetailScreen({
     )
   );
   const readChapterSet = useMemo(() => new Set(book.readChapters || []), [book.readChapters]);
+  const resolvedSourceUrl = useMemo(
+    () => resolveBookSourceUrl(book, chaptersList),
+    [book, chaptersList]
+  );
+  const resolvedSourceDomain = useMemo(
+    () => (resolvedSourceUrl ? formatSourceDomain(resolvedSourceUrl) : ''),
+    [resolvedSourceUrl]
+  );
+
+  const handleOpenSourceEditor = () => {
+    setSourceDraft(book.sourceUrl || resolvedSourceUrl || '');
+    setSourceError(null);
+    setSourceEditorOpen(true);
+  };
+
+  const handleSaveSourceUrl = async () => {
+    if (savingSource) return;
+    const trimmed = sourceDraft.trim();
+    if (!trimmed) {
+      setSavingSource(true);
+      try {
+        await onUpdateDetails({ sourceUrl: null });
+        setSourceEditorOpen(false);
+        setSourceError(null);
+      } finally {
+        setSavingSource(false);
+      }
+      return;
+    }
+
+    const validUrl = sanitizeHttpUrl(trimmed);
+    if (!validUrl) {
+      setSourceError('Lütfen geçerli bir http:// veya https:// bağlantısı girin.');
+      return;
+    }
+
+    setSavingSource(true);
+    try {
+      await onUpdateDetails({ sourceUrl: validUrl });
+      setSourceEditorOpen(false);
+      setSourceError(null);
+    } finally {
+      setSavingSource(false);
+    }
+  };
+
   const activeChapterPos = Math.min(
     Math.max(0, chaptersList.length - 1),
     Math.max(0, book.currentChapterIndex || 0)
@@ -1410,14 +1474,132 @@ export function BookDetailScreen({
               <span>Bölüm ve Terim Editörü (Sesli Testli)</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => appendInputRef.current?.click()}
-              className="min-h-[44px] w-full px-4 py-2.5 rounded-xl bg-[#12101E]/85 hover:bg-[#1A172B] border border-[#2A2442] text-sm font-medium text-[#E2E8F0] inline-flex items-center justify-center gap-2 transition-colors"
-            >
-              <FilePlus2 className="w-4 h-4 text-[#A855F7]" aria-hidden="true" />
-              <span>Yeni Bölüm Ekle (.epub / .txt / .json)</span>
-            </button>
+            <div className="space-y-2">
+              <div className="grid grid-cols-2 gap-2 items-stretch">
+                <button
+                  type="button"
+                  onClick={() => appendInputRef.current?.click()}
+                  className="min-h-[48px] min-w-0 px-3 py-2 rounded-xl bg-[#12101E]/85 hover:bg-[#1A172B] border border-[#2A2442] hover:border-[#8B5CF6]/55 cream:bg-[#F3EDE2] cream:hover:bg-[#EBE2D3] cream:border-[#E2D8C8] cream:hover:border-[#7C3AED]/55 neon-green:bg-[#0E1713] neon-green:hover:bg-[#14221C] neon-green:border-[#00E676]/25 neon-green:hover:border-[#00E676]/55 text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#ECFDF5] inline-flex items-center justify-center gap-2 transition-colors"
+                >
+                  <FilePlus2
+                    className="w-4 h-4 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span className="min-w-0 flex flex-col items-start leading-tight text-left">
+                    <span className="text-xs sm:text-sm font-medium truncate max-w-full">
+                      Bölüm Ekle
+                    </span>
+                    <span className="text-[10px] text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#86EFAC]/75 truncate max-w-full">
+                      .epub / .txt / .json
+                    </span>
+                  </span>
+                </button>
+
+                {resolvedSourceUrl ? (
+                  <div className="min-w-0 flex items-stretch gap-1.5">
+                    <a
+                      href={resolvedSourceUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={resolvedSourceUrl}
+                      className="flex-1 min-w-0 min-h-[48px] px-2.5 sm:px-3 py-2 rounded-xl bg-[#8B5CF6]/15 hover:bg-[#8B5CF6]/25 border border-[#8B5CF6]/45 hover:border-[#A855F7]/70 cream:bg-[#7C3AED]/10 cream:hover:bg-[#7C3AED]/18 cream:border-[#7C3AED]/40 neon-green:bg-[#00E676]/12 neon-green:hover:bg-[#00E676]/20 neon-green:border-[#00E676]/40 text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#ECFDF5] inline-flex items-center justify-center gap-1.5 transition-colors"
+                    >
+                      <ExternalLink
+                        className="w-4 h-4 text-[#C4B5FD] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0"
+                        aria-hidden="true"
+                      />
+                      <span className="min-w-0 flex flex-col items-start leading-tight text-left">
+                        <span className="text-xs sm:text-sm font-semibold truncate max-w-full">
+                          Kaynağa Git
+                        </span>
+                        {resolvedSourceDomain && (
+                          <span className="text-[10px] text-[#C4B5FD]/85 cream:text-[#6D28D9] neon-green:text-[#86EFAC] truncate max-w-full">
+                            {resolvedSourceDomain}
+                          </span>
+                        )}
+                      </span>
+                    </a>
+                    <button
+                      type="button"
+                      onClick={handleOpenSourceEditor}
+                      aria-label="Kaynak linkini düzenle"
+                      title="Kaynak linkini düzenle"
+                      className="w-10 shrink-0 min-h-[48px] rounded-xl bg-[#12101E]/85 hover:bg-[#1A172B] border border-[#2A2442] hover:border-[#8B5CF6]/55 cream:bg-[#F3EDE2] cream:hover:bg-[#EBE2D3] cream:border-[#E2D8C8] cream:hover:border-[#7C3AED]/55 neon-green:bg-[#0E1713] neon-green:hover:bg-[#14221C] neon-green:border-[#00E676]/25 neon-green:hover:border-[#00E676]/55 text-[#94A3B8] hover:text-[#E2E8F0] cream:text-[#6B6056] cream:hover:text-[#241E1A] neon-green:text-[#86EFAC] inline-flex items-center justify-center transition-colors"
+                    >
+                      <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleOpenSourceEditor}
+                    className="min-h-[48px] min-w-0 px-3 py-2 rounded-xl bg-[#12101E]/75 hover:bg-[#1A172B] border border-[#2A2442] hover:border-[#8B5CF6]/55 cream:bg-[#F3EDE2] cream:hover:bg-[#EBE2D3] cream:border-[#E2D8C8] cream:hover:border-[#7C3AED]/55 neon-green:bg-[#0E1713] neon-green:hover:bg-[#14221C] neon-green:border-[#00E676]/25 neon-green:hover:border-[#00E676]/55 text-xs sm:text-sm font-medium text-[#CBD5E1] cream:text-[#463C34] neon-green:text-[#ECFDF5] inline-flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <Globe
+                      className="w-4 h-4 text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#00E676] shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span className="truncate">Kaynak Linki Ekle</span>
+                  </button>
+                )}
+              </div>
+
+              {sourceEditorOpen && (
+                <div className="rounded-xl bg-[#12101E]/90 cream:bg-[#F3EDE2] neon-green:bg-[#0E1713] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/30 p-3 space-y-2">
+                  <label
+                    htmlFor="detail-source-url-input"
+                    className="block text-[11px] font-semibold text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#86EFAC]"
+                  >
+                    Roman Kaynak Bağlantısı (http:// veya https://)
+                  </label>
+                  <input
+                    id="detail-source-url-input"
+                    type="url"
+                    inputMode="url"
+                    value={sourceDraft}
+                    onChange={(e) => {
+                      setSourceDraft(e.target.value);
+                      if (sourceError) setSourceError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleSaveSourceUrl();
+                      } else if (e.key === 'Escape') {
+                        setSourceEditorOpen(false);
+                        setSourceError(null);
+                      }
+                    }}
+                    placeholder="https://site.com/novel/kitap-adi"
+                    className="w-full min-h-[40px] bg-[#0D0B16] cream:bg-[#FFFFFF] neon-green:bg-[#070C0A] text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#ECFDF5] placeholder:text-[#64748B] cream:placeholder:text-[#8C7F73] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/30 focus:border-[#8B5CF6] neon-green:focus:border-[#00E676] rounded-lg px-3 py-2 text-xs sm:text-sm outline-none transition-colors"
+                  />
+                  {sourceError && (
+                    <p className="text-[11px] text-red-400 cream:text-red-600">{sourceError}</p>
+                  )}
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      disabled={savingSource}
+                      onClick={() => {
+                        setSourceEditorOpen(false);
+                        setSourceError(null);
+                      }}
+                      className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#1A172B] hover:bg-[#241F3A] cream:bg-[#FFFFFF] cream:hover:bg-[#EBE2D3] neon-green:bg-[#14221C] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/25 text-xs font-medium text-[#CBD5E1] cream:text-[#463C34] neon-green:text-[#ECFDF5] transition-colors"
+                    >
+                      İptal
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingSource}
+                      onClick={() => void handleSaveSourceUrl()}
+                      className="min-h-[36px] px-3.5 py-1.5 rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] neon-green:bg-[#00E676] neon-green:hover:bg-[#00C853] disabled:opacity-60 text-xs font-semibold text-white neon-green:text-[#04130B] transition-colors"
+                    >
+                      {savingSource ? 'Kaydediliyor...' : 'Kaydet'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
 
             <input
               ref={appendInputRef}

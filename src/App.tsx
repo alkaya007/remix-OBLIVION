@@ -1137,6 +1137,7 @@ export default function App() {
       coverBlob?: Blob | null;
       rating?: number;
       notes?: string;
+      sourceUrl?: string | null;
       shelfStatus?: ReadingShelfStatus;
       translationStyle?: TranslationStyleId;
       autoDownloadTranslatedEpub?: boolean;
@@ -1149,6 +1150,10 @@ export default function App() {
           setBooks((prev) => prev.map((b) => (b.id === updated.id ? updated : b)));
           if (updates.coverImage !== undefined || updates.coverBlob !== undefined) {
             showToast('Kapak fotoğrafı güncellendi.');
+          } else if (updates.sourceUrl !== undefined) {
+            showToast(
+              updates.sourceUrl ? 'Kaynak bağlantısı kaydedildi.' : 'Kaynak bağlantısı temizlendi.'
+            );
           }
         }
       } catch {
@@ -1168,7 +1173,8 @@ export default function App() {
         chapterNumber?: number | null;
       }>,
       embeddedImages?: Array<{ id: string; blob: Blob; mimeType: string }>,
-      lastScrapedChapterUrl?: string | null
+      lastScrapedChapterUrl?: string | null,
+      bookSourceUrl?: string | null
     ) => {
       if (chaptersToAppend.length === 0) {
         showToast('Eklenecek yeni bölüm bulunamadı.');
@@ -1180,7 +1186,8 @@ export default function App() {
           bookId,
           incomingChapters: chaptersToAppend,
           embeddedImages,
-          lastScrapedChapterUrl
+          lastScrapedChapterUrl,
+          bookSourceUrl
         });
         setDetailBook((prev) => (prev && prev.id === bookId ? res.book : prev));
         void loadLibrary();
@@ -1217,16 +1224,19 @@ export default function App() {
         }> = [];
         let embeddedImages: Array<{ id: string; blob: Blob; mimeType: string }> | undefined;
         let lastScrapedChapterUrl: string | null = null;
+        let bookSourceUrl: string | null = null;
 
         if (ext === 'epub') {
           const parsed = await parseEpubFile(file);
           incomingChapters = parsed.chapters;
           embeddedImages = parsed.embeddedImages;
           lastScrapedChapterUrl = parsed.book.lastScrapedChapterUrl || null;
+          bookSourceUrl = parsed.book.sourceUrl || null;
         } else if (ext === 'txt') {
           const parsed = await parseTxtFile(file);
           incomingChapters = parsed.chapters;
           lastScrapedChapterUrl = parsed.book.lastScrapedChapterUrl || null;
+          bookSourceUrl = parsed.book.sourceUrl || null;
         } else if (ext === 'json' || file.type === 'application/json') {
           const staged = await parseFileToStagedImport(file);
           incomingChapters = staged.chapters.map((ch) => ({
@@ -1236,6 +1246,7 @@ export default function App() {
             chapterNumber: ch.chapterNumber
           }));
           lastScrapedChapterUrl = staged.lastScrapedChapterUrl || null;
+          bookSourceUrl = staged.sourceUrl || null;
         } else {
           throw new Error(
             `Desteklenmeyen dosya biçimi: .${ext || '?'} (.epub, .txt veya .json seçin)`
@@ -1250,7 +1261,8 @@ export default function App() {
           detailBook.id,
           incomingChapters,
           embeddedImages,
-          lastScrapedChapterUrl
+          lastScrapedChapterUrl,
+          bookSourceUrl
         );
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Bölümler eklenemedi.', true);

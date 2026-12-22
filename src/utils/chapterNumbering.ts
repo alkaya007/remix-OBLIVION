@@ -1,5 +1,6 @@
 import * as FenrirDB from '../services/db';
 import type { Book } from '../types';
+import { deriveNovelRootUrl, resolveBookSourceUrl, sanitizeHttpUrl } from './bookSourceUrl';
 
 export interface IncomingMergeChapter {
   title: string;
@@ -554,8 +555,20 @@ export async function smartMergeChaptersIntoBook(params: {
   if (lastUrlCandidate && lastUrlCandidate !== replacedBook?.lastScrapedChapterUrl) {
     patch.lastScrapedChapterUrl = lastUrlCandidate;
   }
-  if (params.bookSourceUrl && !existingBook.sourceUrl) {
-    patch.sourceUrl = params.bookSourceUrl;
+  if (!sanitizeHttpUrl(existingBook.sourceUrl)) {
+    const explicitBookSource = sanitizeHttpUrl(params.bookSourceUrl);
+    const derivedSource = explicitBookSource
+      ? deriveNovelRootUrl(explicitBookSource)
+      : resolveBookSourceUrl(
+          {
+            sourceUrl: null,
+            lastScrapedChapterUrl: lastUrlCandidate
+          },
+          mergedSlots
+        );
+    if (derivedSource) {
+      patch.sourceUrl = derivedSource;
+    }
   }
   if (Object.keys(patch).length > 0) {
     await FenrirDB.updateBookPartial(bookId, patch);
