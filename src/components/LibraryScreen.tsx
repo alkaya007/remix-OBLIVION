@@ -1,5 +1,6 @@
 import { useMemo, useRef, useState } from 'react';
 import {
+  ArrowUpDown,
   BarChart3,
   DatabaseBackup,
   Languages,
@@ -8,8 +9,10 @@ import {
   Loader2,
   Plus,
   Radar,
+  Search,
   Settings,
-  Trash2
+  Trash2,
+  X
 } from 'lucide-react';
 import type { BackgroundDownloadJob } from '../services/backgroundScraper';
 import type { TranslationJob } from '../services/translationEngine';
@@ -32,6 +35,23 @@ import { TranslationBanner } from './TranslationBanner';
 type LibraryViewMode = 'grid' | 'list';
 const LIBRARY_VIEW_MODE_KEY = 'oblivion_library_view_mode';
 
+export type LibrarySortMode =
+  | 'recent'
+  | 'rating_desc'
+  | 'title_asc'
+  | 'added_desc'
+  | 'unread_desc';
+
+const LIBRARY_SORT_MODE_KEY = 'oblivion_library_sort_v1';
+
+const LIBRARY_SORT_OPTIONS: Array<{ id: LibrarySortMode; label: string }> = [
+  { id: 'recent', label: 'Son Etkinlik' },
+  { id: 'rating_desc', label: 'Puana Göre' },
+  { id: 'title_asc', label: 'Alfabetik (A → Z)' },
+  { id: 'added_desc', label: 'En Yeni Eklenen' },
+  { id: 'unread_desc', label: 'En Çok Okunmamış' }
+];
+
 function loadLibraryViewMode(): LibraryViewMode {
   try {
     const saved = localStorage.getItem(LIBRARY_VIEW_MODE_KEY);
@@ -39,6 +59,49 @@ function loadLibraryViewMode(): LibraryViewMode {
   } catch {
     return 'grid';
   }
+}
+
+function loadLibrarySortMode(): LibrarySortMode {
+  try {
+    const saved = localStorage.getItem(LIBRARY_SORT_MODE_KEY);
+    if (
+      saved === 'recent' ||
+      saved === 'rating_desc' ||
+      saved === 'title_asc' ||
+      saved === 'added_desc' ||
+      saved === 'unread_desc'
+    ) {
+      return saved;
+    }
+    return 'recent';
+  } catch {
+    return 'recent';
+  }
+}
+
+function normalizeSearchText(raw: string): string {
+  return (raw || '')
+    .toLocaleLowerCase('tr-TR')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/ı/g, 'i')
+    .trim();
+}
+
+function matchesBookSearch(book: Book, normalizedQuery: string): boolean {
+  if (!normalizedQuery) return true;
+  if (normalizeSearchText(book.title || '').includes(normalizedQuery)) return true;
+  if (normalizeSearchText(book.author || '').includes(normalizedQuery)) return true;
+  if (normalizeSearchText(book.notes || '').includes(normalizedQuery)) return true;
+  return false;
+}
+
+function getBookRecentTimestamp(book: Book): number {
+  return book.lastActivityAt || book.lastReadAt || book.addedAt || 0;
+}
+
+function getBookUnreadCount(book: Book): number {
+  return Math.max(0, (book.totalChapters || 0) - (book.readChapters?.length || 0));
 }
 
 function LibraryBookCover({ book }: { book: Book }) {
@@ -176,8 +239,11 @@ export function LibraryScreen({
   onOpenSettings
 }: LibraryScreenProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [shelfFilter, setShelfFilter] = useState<ShelfFilter>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [sortMode, setSortMode] = useState<LibrarySortMode>(() => loadLibrarySortMode());
   const [viewMode, setViewMode] = useState<LibraryViewMode>(() => loadLibraryViewMode());
   const dragDepthRef = useRef(0);
 
@@ -189,6 +255,17 @@ export function LibraryScreen({
       // Ignore storage quota errors
     }
   };
+
+  const handleChangeSortMode = (nextSort: LibrarySortMode) => {
+    setSortMode(nextSort);
+    try {
+      localStorage.setItem(LIBRARY_SORT_MODE_KEY, nextSort);
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
+
+  const normalizedSearch = useMemo(() => normalizeSearchText(searchQuery), [searchQuery]);
 
   const shelfCounts = useMemo(() => {
     const counts: Record<ShelfFilter, number> = {
@@ -208,18 +285,51 @@ export function LibraryScreen({
     return counts;
   }, [books]);
 
+  const allShelvesSearchMatchCount = useMemo(() => {
+    if (!normalizedSearch) return books.length;
+    let count = 0;
+    for (let i = 0; i < books.length; i++) {
+      if (matchesBookSearch(books[i], normalizedSearch)) {
+        count++;
+      }
+    }
+    return count;
+  }, [books, normalizedSearch]);
+
   const filteredBooks = useMemo(() => {
-    const base =
+    const byShelf =
       shelfFilter === 'all'
         ? books
         : books.filter((b) => (b.shelfStatus || 'reading') === shelfFilter);
 
-    return [...base].sort(
-      (a, b) =>
-        (b.lastActivityAt || b.lastReadAt || b.addedAt || 0) -
-        (a.lastActivityAt || a.lastReadAt || a.addedAt || 0)
-    );
-  }, [books, shelfFilter]);
+    const bySearch = normalizedSearch
+      ? byShelf.filter((b) => matchesBookSearch(b, normalizedSearch))
+      : byShelf;
+
+    return [...bySearch].sort((a, b) => {
+      switch (sortMode) {
+        case 'rating_desc': {
+          const ra = a.rating > 0 ? a.rating : -1;
+          const rb = b.rating > 0 ? b.rating : -1;
+          if (rb !== ra) return rb - ra;
+          return getBookRecentTimestamp(b) - getBookRecentTimestamp(a);
+        }
+        case 'title_asc':
+          return (a.title || '').localeCompare(b.title || '', 'tr', { sensitivity: 'base' });
+        case 'added_desc':
+          return (b.addedAt || b.createdAt || 0) - (a.addedAt || a.createdAt || 0);
+        case 'unread_desc': {
+          const ua = getBookUnreadCount(a);
+          const ub = getBookUnreadCount(b);
+          if (ub !== ua) return ub - ua;
+          return getBookRecentTimestamp(b) - getBookRecentTimestamp(a);
+        }
+        case 'recent':
+        default:
+          return getBookRecentTimestamp(b) - getBookRecentTimestamp(a);
+      }
+    });
+  }, [books, normalizedSearch, shelfFilter, sortMode]);
 
   const handleDragEnter = (e: React.DragEvent) => {
     if (e.dataTransfer?.types.includes('Files')) {
@@ -430,7 +540,7 @@ export function LibraryScreen({
               </h1>
               <span className="text-xs sm:text-sm text-[#94A3B8] tabular-nums shrink-0">
                 {filteredBooks.length}
-                {shelfFilter !== 'all' ? ` / ${books.length}` : ''} kitap
+                {shelfFilter !== 'all' || normalizedSearch ? ` / ${books.length}` : ''} kitap
               </span>
             </div>
 
@@ -532,6 +642,77 @@ export function LibraryScreen({
               </div>
             )}
 
+            {books.length > 0 && (
+              <div
+                data-swipe-ignore="true"
+                className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full"
+              >
+                {/* Search Input */}
+                <div className="relative flex-1 min-w-0">
+                  <Search
+                    className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696]"
+                    aria-hidden="true"
+                  />
+                  <input
+                    ref={searchInputRef}
+                    type="text"
+                    value={searchQuery}
+                    data-swipe-ignore="true"
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape' && searchQuery) {
+                        e.preventDefault();
+                        setSearchQuery('');
+                      }
+                    }}
+                    placeholder="Kitap adı, yazar veya notlarda ara..."
+                    aria-label="Kütüphanede ara"
+                    className="w-full min-h-[40px] pl-9 pr-9 py-2 rounded-xl bg-[#12101E]/85 cream:bg-[#FFFFFF] neon-green:bg-[#0E1713] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/25 focus:border-[#8B5CF6] cream:focus:border-[#7C3AED] neon-green:focus:border-[#00E676] text-xs sm:text-sm text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] placeholder:text-[#64748B] cream:placeholder:text-[#8C7F73] neon-green:placeholder:text-[#6B8C7B] outline-none transition-colors"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      data-swipe-ignore="true"
+                      aria-label="Aramayı temizle"
+                      title="Aramayı temizle"
+                      onClick={() => {
+                        setSearchQuery('');
+                        searchInputRef.current?.focus();
+                      }}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 w-7 h-7 rounded-lg inline-flex items-center justify-center text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#1A172B] cream:text-[#6B6056] cream:hover:text-[#241E1A] cream:hover:bg-[#EAE0D0] neon-green:text-[#8AA696] neon-green:hover:text-[#E8F3EC] neon-green:hover:bg-[#14231C] transition-colors"
+                    >
+                      <X className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+
+                {/* Sort Select */}
+                <div className="relative sm:w-auto sm:min-w-[192px] shrink-0">
+                  <ArrowUpDown
+                    className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676]"
+                    aria-hidden="true"
+                  />
+                  <select
+                    value={sortMode}
+                    data-swipe-ignore="true"
+                    aria-label="Kitapları sırala"
+                    onChange={(e) => handleChangeSortMode(e.target.value as LibrarySortMode)}
+                    className="w-full min-h-[40px] pl-8.5 pr-3 py-2 rounded-xl bg-[#12101E]/85 cream:bg-[#FFFFFF] neon-green:bg-[#0E1713] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/25 focus:border-[#8B5CF6] cream:focus:border-[#7C3AED] neon-green:focus:border-[#00E676] text-xs sm:text-sm font-medium text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] outline-none cursor-pointer transition-colors"
+                  >
+                    {LIBRARY_SORT_OPTIONS.map((opt) => (
+                      <option
+                        key={opt.id}
+                        value={opt.id}
+                        className="bg-[#12101E] cream:bg-[#FFFFFF] neon-green:bg-[#0E1713] text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]"
+                      >
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center gap-2 max-w-full">
               <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#12101E]/80 border border-[#2A2442] text-xs text-[#CBD5E1] cursor-pointer hover:border-[#8B5CF6]/55 transition-colors max-w-full">
                 <input
@@ -611,14 +792,52 @@ export function LibraryScreen({
             </div>
           </div>
         ) : filteredBooks.length === 0 ? (
-          <div className="rounded-2xl bg-[#12101E]/65 border border-[#2A2442] py-14 px-4 text-center space-y-2">
-            <p className="font-brand-gothic text-sm font-semibold text-[#E2E8F0]">
-              Bu rafta henüz kitap yok
-            </p>
-            <p className="text-xs text-[#94A3B8]">
-              Kitap kartlarının üzerindeki durum menüsünden kitapları bu rafa taşıyabilirsin.
-            </p>
-          </div>
+          normalizedSearch ? (
+            <div className="rounded-2xl bg-[#12101E]/65 cream:bg-[#F3EDE2] neon-green:bg-[#0E1713] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/25 py-12 px-4 text-center space-y-3.5">
+              <div className="space-y-1.5">
+                <p className="font-brand-gothic text-sm sm:text-base font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] break-words">
+                  &ldquo;{searchQuery.trim()}&rdquo; ile eşleşen kitap bulunamadı
+                </p>
+                <p className="text-xs text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696]">
+                  {shelfFilter !== 'all' && allShelvesSearchMatchCount > 0
+                    ? `Bu rafta eşleşme yok, ancak diğer raflarda ${allShelvesSearchMatchCount} sonuç bulundu.`
+                    : 'Farklı bir kitap adı, yazar veya not anahtar kelimesi deneyebilirsin.'}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  data-swipe-ignore="true"
+                  onClick={() => {
+                    setSearchQuery('');
+                    searchInputRef.current?.focus();
+                  }}
+                  className="min-h-[38px] px-4 py-1.5 rounded-xl bg-[#1A172B] hover:bg-[#231F3A] cream:bg-[#FFFFFF] cream:hover:bg-[#EAE0D0] neon-green:bg-[#13201A] neon-green:hover:bg-[#192B23] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/30 text-xs font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] transition-colors"
+                >
+                  Aramayı Temizle
+                </button>
+                {shelfFilter !== 'all' && allShelvesSearchMatchCount > 0 && (
+                  <button
+                    type="button"
+                    data-swipe-ignore="true"
+                    onClick={() => setShelfFilter('all')}
+                    className="min-h-[38px] px-4 py-1.5 rounded-xl bg-gradient-to-r from-[#8B5CF6] to-[#A855F7] hover:from-[#7C3AED] hover:to-[#9333EA] text-white text-xs font-semibold shadow-[0_0_14px_rgba(139,92,246,0.3)] transition-all"
+                  >
+                    Tüm Raflarda Göster ({allShelvesSearchMatchCount} sonuç)
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-2xl bg-[#12101E]/65 border border-[#2A2442] py-14 px-4 text-center space-y-2">
+              <p className="font-brand-gothic text-sm font-semibold text-[#E2E8F0]">
+                Bu rafta henüz kitap yok
+              </p>
+              <p className="text-xs text-[#94A3B8]">
+                Kitap kartlarının üzerindeki durum menüsünden kitapları bu rafa taşıyabilirsin.
+              </p>
+            </div>
+          )
         ) : viewMode === 'grid' ? (
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3 sm:gap-5 w-full">
             {filteredBooks.map((book) => {

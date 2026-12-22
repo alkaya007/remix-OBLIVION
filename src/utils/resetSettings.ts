@@ -4,6 +4,7 @@ import { resetReaderTypography } from './readerTypography';
 const SETTINGS_STORAGE_KEYS = [
   'oblivion_reader_theme',
   'oblivion_reader_typography_v1',
+  'oblivion_library_sort_v1',
   'fenrir_reader_font_family',
   'fenrir_reader_font_size',
   'oblivion_recap_enabled',
