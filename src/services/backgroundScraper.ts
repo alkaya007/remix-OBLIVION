@@ -142,7 +142,6 @@ const serverQueuedById = new Map<
   { queued: boolean; queuePosition: number | null; queuedSince: number }
 >();
 const pendingReattachIds = new Set<string>();
-const replaceSameBookForId = new Set<string>();
 const restartingJobIds = new Set<string>();
 const runningControllers = new Map<string, AbortController>();
 const runningByHost = new Map<string, string>();
@@ -558,7 +557,6 @@ export async function forceClearAndRestartDownloadJob(jobId: string): Promise<vo
   }
 
   pendingReattachIds.delete(jobId);
-  replaceSameBookForId.add(jobId);
   serverQueuedById.delete(jobId);
   currentTitleById.delete(jobId);
 
@@ -875,8 +873,6 @@ async function createServerJobForPending(
     throw new Error('İndirilecek bekleyen bölüm bulunamadı.');
   }
 
-  const replaceSameBook = replaceSameBookForId.delete(record.id);
-
   const res = await apiFetch('/api/scraper/jobs', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -884,7 +880,6 @@ async function createServerJobForPending(
       bookTitle: record.bookTitle,
       bookId: record.bookId,
       sourceUrl: record.sourceUrl,
-      ...(replaceSameBook ? { replaceSameBook: true } : {}),
       initialUsedRelay: record.usedRelay,
       targets: pendingTargets
     }),
@@ -946,79 +941,119 @@ async function executeServerBackedJob(
     content: string;
     sourceUrl?: string | null;
     isPlaceholder?: boolean;
+    errorMessage?: string;
   }> = [];
+  const bufferedIndices = new Set<number>();
+  let lastFlushFailed = false;
 
-  const flushBufferedChapters = async () => {
-    if (bufferedChapters.length === 0 || deletedBookIds.has(record.bookId)) {
+  const flushBufferedChapters = async (options?: { finalFlush?: boolean }): Promise<boolean> => {
+    lastFlushFailed = false;
+    if (bufferedChapters.length === 0) {
+      return false;
+    }
+    if (deletedBookIds.has(record.bookId)) {
       bufferedChapters.length = 0;
-      return;
+      bufferedIndices.clear();
+      return false;
     }
 
-    const toSave = bufferedChapters.splice(0, bufferedChapters.length);
+    const toSave = [...bufferedChapters];
     const hasAnyRealChapterAlready = record.chapters.some((c) => c.status === 'saved');
     const hasRealInBatch = toSave.some((c) => !c.isPlaceholder);
 
-    // Avoid creating an empty book containing only failed placeholders if nothing real succeeded
+    const commitBufferedStatuses = () => {
+      const now = Date.now();
+      for (const entry of toSave) {
+        if (entry.isPlaceholder) {
+          entry.item.status = 'failed';
+          entry.item.error = entry.errorMessage || '[Bölüm alınamadı]';
+          entry.item.attempts = (entry.item.attempts || 0) + 1;
+          entry.item.updatedAt = now;
+        } else {
+          entry.item.title = entry.title;
+          entry.item.status = 'saved';
+          entry.item.error = undefined;
+          entry.item.updatedAt = now;
+        }
+        bufferedIndices.delete(entry.item.index);
+      }
+      bufferedChapters.splice(0, toSave.length);
+    };
+
+    // Avoid creating an empty book containing only failed placeholders if nothing real succeeded yet.
+    // Keep placeholders buffered while downloading so no index gaps appear once a real chapter lands;
+    // only finalize them as failed on finalFlush.
     if (!hasAnyRealChapterAlready && !hasRealInBatch) {
-      return;
+      if (!options?.finalFlush) {
+        return false;
+      }
+      commitBufferedStatuses();
+      return false;
     }
 
-    if (record.mode === 'append') {
-      // Never write broken placeholders into IndexedDB for missing-chapter scans; keep failed ones cleanly retryable
-      const realOnly = toSave.filter((c) => !c.isPlaceholder);
-      if (realOnly.length === 0) return;
+    try {
+      if (record.mode === 'append') {
+        // Never write broken placeholders into IndexedDB for missing-chapter scans; keep failed ones cleanly retryable
+        const realOnly = toSave.filter((c) => !c.isPlaceholder);
+        if (realOnly.length === 0) {
+          commitBufferedStatuses();
+          return false;
+        }
 
-      const tocHints = tocOrderHintsByJobId.get(record.id);
-      const batchRes = await FenrirDB.upsertOrderedMissingChaptersBatch({
+        const tocHints = tocOrderHintsByJobId.get(record.id);
+        const batchRes = await FenrirDB.upsertOrderedMissingChaptersBatch({
+          bookId: record.bookId,
+          chapters: realOnly.map((entry) => ({
+            title: entry.title,
+            content: entry.content,
+            sourceUrl: entry.sourceUrl,
+            sourceOrder: entry.sourceOrder
+          })),
+          tocOrderByUrl: tocHints?.tocOrderByUrl,
+          tocOrderByNumber: tocHints?.tocOrderByNumber
+        });
+
+        commitBufferedStatuses();
+
+        if (batchRes && !deletedBookIds.has(record.bookId)) {
+          emitChaptersSaved({
+            bookId: record.bookId,
+            addedMetas: batchRes.addedMetas,
+            totalChapters: batchRes.totalChapters,
+            created: batchRes.created,
+            reordered: batchRes.reordered,
+            remappedCurrentChapterIndex: batchRes.remappedCurrentChapterIndex
+          });
+        }
+        return true;
+      }
+
+      const batchRes = await FenrirDB.upsertScrapedChaptersBatch({
         bookId: record.bookId,
-        chapters: realOnly.map((entry) => ({
+        chapters: toSave.map((entry) => ({
+          chapterIndex: entry.chapterIndex,
+          sourceOrder: entry.sourceOrder,
           title: entry.title,
           content: entry.content,
-          sourceUrl: entry.sourceUrl,
-          sourceOrder: entry.sourceOrder
+          sourceUrl: entry.sourceUrl
         })),
-        tocOrderByUrl: tocHints?.tocOrderByUrl,
-        tocOrderByNumber: tocHints?.tocOrderByNumber
+        ensureBook: buildEnsureBookPayload(record)
       });
+
+      commitBufferedStatuses();
 
       if (batchRes && !deletedBookIds.has(record.bookId)) {
         emitChaptersSaved({
           bookId: record.bookId,
           addedMetas: batchRes.addedMetas,
           totalChapters: batchRes.totalChapters,
-          created: batchRes.created,
-          reordered: batchRes.reordered,
-          remappedCurrentChapterIndex: batchRes.remappedCurrentChapterIndex
+          created: batchRes.created
         });
       }
-      return;
-    }
-
-    const effectiveList = hasAnyRealChapterAlready || hasRealInBatch
-      ? toSave
-      : toSave.filter((c) => !c.isPlaceholder);
-
-    if (effectiveList.length === 0) return;
-
-    const batchRes = await FenrirDB.upsertScrapedChaptersBatch({
-      bookId: record.bookId,
-      chapters: effectiveList.map((entry) => ({
-        chapterIndex: entry.chapterIndex,
-        sourceOrder: entry.sourceOrder,
-        title: entry.title,
-        content: entry.content,
-        sourceUrl: entry.sourceUrl
-      })),
-      ensureBook: buildEnsureBookPayload(record)
-    });
-
-    if (batchRes && !deletedBookIds.has(record.bookId)) {
-      emitChaptersSaved({
-        bookId: record.bookId,
-        addedMetas: batchRes.addedMetas,
-        totalChapters: batchRes.totalChapters,
-        created: batchRes.created
-      });
+      return true;
+    } catch (writeErr) {
+      lastFlushFailed = true;
+      throw writeErr;
     }
   };
 
@@ -1068,7 +1103,6 @@ async function executeServerBackedJob(
         for (const ch of record.chapters) {
           if (ch.status === 'fetching') ch.status = 'pending';
         }
-        replaceSameBookForId.add(record.id);
         await persistRecord(record);
       }
     }
@@ -1121,13 +1155,12 @@ async function executeServerBackedJob(
       }
 
       if (pollRes.status === 404) {
-        // Server memory queue restarted or expired; recreate seamlessly with replaceSameBook
+        // Server memory queue restarted or expired; recreate seamlessly
         record.serverJobId = null;
         record.serverCursor = 0;
         for (const ch of record.chapters) {
           if (ch.status === 'fetching') ch.status = 'pending';
         }
-        replaceSameBookForId.add(record.id);
         await persistRecord(record);
         serverRecreates++;
         if (serverRecreates > 3) {
@@ -1216,7 +1249,7 @@ async function executeServerBackedJob(
         for (const upd of updates) {
           if (upd.seq > maxSeq) maxSeq = upd.seq;
           const item = chapterByIndex.get(upd.index);
-          if (!item || item.status === 'saved') continue;
+          if (!item || item.status === 'saved' || bufferedIndices.has(item.index)) continue;
 
           if (upd.status === 'saved' && upd.contentHtml) {
             const rawTitle = upd.title || item.title || `Bölüm ${item.bookChapterIndex + 1}`;
@@ -1226,11 +1259,8 @@ async function executeServerBackedJob(
               cachedActiveTerms
             );
 
-            item.title = applied.title;
-            item.status = 'saved';
-            item.error = undefined;
-            item.updatedAt = Date.now();
-
+            // Keep item non-'saved' until IndexedDB write completes in flushBufferedChapters
+            bufferedIndices.add(item.index);
             bufferedChapters.push({
               item,
               chapterIndex: item.bookChapterIndex,
@@ -1245,22 +1275,21 @@ async function executeServerBackedJob(
             const hasPendingEarlierChapter = record.chapters.some(
               (c) =>
                 c.index < item.index &&
+                !bufferedIndices.has(c.index) &&
                 (c.status === 'pending' || c.status === 'fetching')
             );
             if (!bookInitializedInDb && (!hasPendingEarlierChapter || bufferedChapters.length >= BATCH_PERSIST_SIZE)) {
-              await flushBufferedChapters();
-              bookInitializedInDb = true;
+              const flushed = await flushBufferedChapters();
+              if (flushed) bookInitializedInDb = true;
             } else if (bookInitializedInDb && bufferedChapters.length >= BATCH_PERSIST_SIZE) {
               await flushBufferedChapters();
             }
           } else {
-            item.status = 'failed';
-            item.error = upd.error || '[Bölüm alınamadı]';
-            item.attempts = (item.attempts || 0) + 1;
-            item.updatedAt = Date.now();
+            const errMsg = upd.error || '[Bölüm alınamadı]';
 
             // In missing/append mode, do NOT write broken placeholder HTML so failed chapters remain genuinely missing & retryable
             if (record.mode !== 'append' && !snapshot.blockedByCloudflare && upd.contentHtml) {
+              bufferedIndices.add(item.index);
               bufferedChapters.push({
                 item,
                 chapterIndex: item.bookChapterIndex,
@@ -1268,11 +1297,17 @@ async function executeServerBackedJob(
                 title: upd.title || item.title || `Bölüm ${item.bookChapterIndex + 1}`,
                 content: upd.contentHtml,
                 sourceUrl: upd.sourceUrl || item.url,
-                isPlaceholder: true
+                isPlaceholder: true,
+                errorMessage: errMsg
               });
               if (bookInitializedInDb && bufferedChapters.length >= BATCH_PERSIST_SIZE) {
                 await flushBufferedChapters();
               }
+            } else {
+              item.status = 'failed';
+              item.error = errMsg;
+              item.attempts = (item.attempts || 0) + 1;
+              item.updatedAt = Date.now();
             }
           }
         }
@@ -1312,7 +1347,7 @@ async function executeServerBackedJob(
       await sleepAbortableOrVisible(snapshot.hasMore ? 120 : 650, signal);
     }
 
-    await flushBufferedChapters().catch(() => {});
+    await flushBufferedChapters({ finalFlush: true });
 
     if (deletedBookIds.has(record.bookId)) {
       return;
@@ -1402,6 +1437,20 @@ async function executeServerBackedJob(
       }
     }
 
+    if (counts.pendingCount > 0) {
+      // Never mark job completed while unsaved/pending chapters still remain
+      record.status = 'paused';
+      record.serverJobId = null;
+      record.serverCursor = 0;
+      record.errorMessage =
+        record.errorMessage ||
+        `${counts.pendingCount} bölüm veritabanına kaydedilemedi; devam ederek tekrar deneyin.`;
+      record.updatedAt = Date.now();
+      await persistRecord(record);
+      emitJobChange();
+      return;
+    }
+
     record.status = 'completed';
     record.errorMessage =
       counts.failedCount > 0
@@ -1413,7 +1462,37 @@ async function executeServerBackedJob(
     emitJobChange();
     emitJobFinished(toBackgroundDownloadJob(record));
   } catch (err) {
-    await flushBufferedChapters().catch(() => {});
+    let flushError: unknown = null;
+    if (bufferedChapters.length > 0 && !lastFlushFailed) {
+      try {
+        await flushBufferedChapters({ finalFlush: true });
+      } catch (fErr) {
+        flushError = fErr;
+      }
+    }
+
+    // Any chapter still left in bufferedChapters failed to persist to IndexedDB; never leave it marked 'saved'
+    const hadUnflushedChapters = bufferedChapters.length > 0;
+    if (hadUnflushedChapters) {
+      const now = Date.now();
+      for (const entry of bufferedChapters) {
+        if (entry.isPlaceholder) {
+          entry.item.status = 'failed';
+          entry.item.error = entry.errorMessage || '[Bölüm alınamadı]';
+          entry.item.attempts = (entry.item.attempts || 0) + 1;
+          entry.item.updatedAt = now;
+        } else {
+          entry.item.status = 'pending';
+          entry.item.updatedAt = now;
+        }
+      }
+      bufferedChapters.length = 0;
+      bufferedIndices.clear();
+      // Reset server cursor so resume re-fetches and persists any chapters that weren't saved locally
+      record.serverJobId = null;
+      record.serverCursor = 0;
+    }
+
     if (deletedBookIds.has(record.bookId)) {
       return;
     }
@@ -1431,6 +1510,12 @@ async function executeServerBackedJob(
         if (ch.status === 'fetching') ch.status = 'pending';
       }
       record.status = 'stopped';
+      if (flushError) {
+        record.errorMessage =
+          flushError instanceof Error
+            ? `Bazı bölümler kaydedilemedi: ${flushError.message}`
+            : 'Bazı bölümler veritabanına kaydedilemedi.';
+      }
       record.finishedAt = Date.now();
       record.updatedAt = record.finishedAt;
       await persistRecord(record);
@@ -1439,12 +1524,16 @@ async function executeServerBackedJob(
       return;
     }
 
-    // Preserve progress cleanly as paused so user can resume from exact point
+    // Preserve progress cleanly as paused/error so user can resume from exact unsaved point
     for (const ch of record.chapters) {
       if (ch.status === 'fetching') ch.status = 'pending';
     }
     const counts = computeCounts(record);
-    const msg = err instanceof Error ? err.message : 'Bağlantı kesildi, indirme duraklatıldı.';
+    const effectiveErr = flushError || err;
+    const msg =
+      effectiveErr instanceof Error
+        ? effectiveErr.message
+        : 'Bağlantı kesildi, indirme duraklatıldı.';
     record.status = counts.pendingCount > 0 ? 'paused' : 'error';
     record.errorMessage = msg;
     record.updatedAt = Date.now();
@@ -1477,7 +1566,6 @@ async function executeServerBackedJob(
       record.errorMessage = null;
       record.finishedAt = null;
       record.updatedAt = Date.now();
-      replaceSameBookForId.add(record.id);
       void persistRecord(record);
     }
     scheduleClientQueue();
@@ -1506,7 +1594,6 @@ export async function clearStaleDownloadJobsForBook(bookId: string): Promise<voi
     currentTitleById.delete(id);
     serverQueuedById.delete(id);
     pendingReattachIds.delete(id);
-    replaceSameBookForId.delete(id);
     tocOrderHintsByJobId.delete(id);
     await FenrirDB.deleteDownloadJob(id).catch(() => {});
   }
@@ -1756,7 +1843,6 @@ export async function resumeInterruptedDownloadJob(jobId: string): Promise<void>
     }
     existing.serverJobId = null;
     existing.serverCursor = 0;
-    replaceSameBookForId.add(existing.id);
   }
   existing.status = 'queued';
   existing.queueReason = null;

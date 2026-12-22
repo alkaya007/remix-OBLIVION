@@ -2,6 +2,7 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'url';
 import express from 'express';
 import { GoogleGenAI, Type } from '@google/genai';
@@ -47,6 +48,7 @@ type PoolKeyStatus = 'active' | 'standby' | 'rate_limited';
 interface KeyPoolEntry {
   id: string;
   label: string;
+  apiKey: string;
   textAi: GoogleGenAI;
   ttsAi: GoogleGenAI;
   status: PoolKeyStatus;
@@ -78,6 +80,7 @@ function createKeyPoolEntries(): KeyPoolEntry[] {
     return {
       id: `key_${idx + 1}`,
       label: suffix ? `Anahtar #${idx + 1} (${suffix})` : `Anahtar #${idx + 1}`,
+      apiKey,
       textAi: new GoogleGenAI({
         apiKey,
         httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
@@ -115,6 +118,30 @@ function refreshPoolStatuses() {
       entry.status = idx === activePoolIndex ? 'active' : 'standby';
     }
   });
+}
+
+function markServerPoolKeyRateLimited(poolIndex: number, retryAfterSec?: number): void {
+  if (poolIndex < 0 || poolIndex >= geminiKeyPool.length) return;
+  const entry = geminiKeyPool[poolIndex];
+  if (!entry) return;
+  const waitSec =
+    typeof retryAfterSec === 'number' && Number.isFinite(retryAfterSec)
+      ? Math.max(30, Math.min(300, Math.ceil(retryAfterSec)))
+      : 90;
+  entry.status = 'rate_limited';
+  entry.cooldownUntil = Date.now() + waitSec * 1000;
+  if (geminiKeyPool.length > 1) {
+    let nextIdx = (poolIndex + 1) % geminiKeyPool.length;
+    for (let offset = 1; offset <= geminiKeyPool.length; offset++) {
+      const candidate = (poolIndex + offset) % geminiKeyPool.length;
+      if (geminiKeyPool[candidate].status !== 'rate_limited') {
+        nextIdx = candidate;
+        break;
+      }
+    }
+    activePoolIndex = nextIdx;
+  }
+  refreshPoolStatuses();
 }
 
 function getPublicPoolSnapshot() {
@@ -252,13 +279,17 @@ function isLikelyInvalidApiKeyError(err: unknown, status: number): boolean {
 }
 
 function recordKeyEventsHeader(res: express.Response, newEvents: ServerKeyEvent[]) {
-  if (newEvents.length === 0) return;
+  if (newEvents.length === 0 || res.headersSent || res.writableEnded) return;
   const existing: ServerKeyEvent[] = Array.isArray(res.locals._oblivionKeyEvents)
     ? (res.locals._oblivionKeyEvents as ServerKeyEvent[])
     : [];
   const merged = [...existing, ...newEvents];
   res.locals._oblivionKeyEvents = merged;
-  res.setHeader('X-Oblivion-Key-Events', JSON.stringify(merged));
+  try {
+    res.setHeader('X-Oblivion-Key-Events', JSON.stringify(merged));
+  } catch {
+    // Ignore ERR_HTTP_HEADERS_SENT if response already flushed or closed
+  }
 }
 
 async function executeWithKeyPool<T>(
@@ -865,11 +896,21 @@ async function startServer() {
       try {
         const bookTitle =
           typeof req.body?.bookTitle === 'string' ? req.body.bookTitle.trim() : 'Web Romanı';
+        const bookId =
+          typeof req.body?.bookId === 'string' && req.body.bookId.trim()
+            ? req.body.bookId.trim().slice(0, 120)
+            : undefined;
+        const sourceUrl =
+          typeof req.body?.sourceUrl === 'string' && req.body.sourceUrl.trim()
+            ? req.body.sourceUrl.trim().slice(0, 600)
+            : undefined;
         const initialUsedRelay = Boolean(req.body?.initialUsedRelay);
         const rawTargets = Array.isArray(req.body?.targets) ? req.body.targets : [];
 
         const job = await createServerScrapeJob({
           bookTitle,
+          bookId,
+          sourceUrl,
           initialUsedRelay,
           targets: rawTargets
         });
@@ -1003,28 +1044,39 @@ async function startServer() {
   const resolveV2TranslationApiKey = (req: express.Request): {
     apiKey: string | null;
     source: 'body' | 'header' | 'server' | 'none';
+    serverPoolIndex: number | null;
   } => {
     const bodyKey =
       typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
     if (bodyKey.length >= 10 && bodyKey.length <= 200 && !/\s/.test(bodyKey)) {
-      return { apiKey: bodyKey, source: 'body' };
+      return { apiKey: bodyKey, source: 'body', serverPoolIndex: null };
     }
 
     const headerKeys = parseClientApiKeysFromRequest(req);
     if (headerKeys.length > 0) {
-      return { apiKey: headerKeys[0].key, source: 'header' };
+      return { apiKey: headerKeys[0].key, source: 'header', serverPoolIndex: null };
     }
 
-    if (!hasRequestLocalKeysFlag(req)) {
-      const serverKeys = collectConfiguredApiKeys();
-      if (serverKeys.length > 0) {
-        refreshPoolStatuses();
-        const idx = activePoolIndex % serverKeys.length;
-        return { apiKey: serverKeys[idx], source: 'server' };
+    if (!hasRequestLocalKeysFlag(req) && geminiKeyPool.length > 0) {
+      refreshPoolStatuses();
+      let chosenIdx = activePoolIndex % geminiKeyPool.length;
+      for (let offset = 0; offset < geminiKeyPool.length; offset++) {
+        const idx = (activePoolIndex + offset) % geminiKeyPool.length;
+        if (geminiKeyPool[idx].status !== 'rate_limited') {
+          chosenIdx = idx;
+          break;
+        }
       }
+      activePoolIndex = chosenIdx;
+      refreshPoolStatuses();
+      return {
+        apiKey: geminiKeyPool[chosenIdx].apiKey,
+        source: 'server',
+        serverPoolIndex: chosenIdx,
+      };
     }
 
-    return { apiKey: null, source: 'none' };
+    return { apiKey: null, source: 'none', serverPoolIndex: null };
   };
 
   app.post(
@@ -1032,8 +1084,10 @@ async function startServer() {
     translateRateLimiter,
     requireOptionalAccessPin,
     async (req, res) => {
+      let resolvedServerPoolIndex: number | null = null;
       try {
         const resolved = resolveV2TranslationApiKey(req);
+        resolvedServerPoolIndex = resolved.serverPoolIndex;
         if (!resolved.apiKey) {
           res.status(503).json({
             code: 'NO_API_KEY',
@@ -1093,6 +1147,12 @@ async function startServer() {
         });
       } catch (err: unknown) {
         if (err instanceof TranslationServiceError) {
+          if (
+            resolvedServerPoolIndex !== null &&
+            (err.code === 'RATE_LIMIT' || err.httpStatus === 429)
+          ) {
+            markServerPoolKeyRateLimited(resolvedServerPoolIndex, err.retryAfterSec);
+          }
           if (err.retryAfterSec) {
             res.setHeader('Retry-After', String(err.retryAfterSec));
           }
@@ -1104,6 +1164,9 @@ async function startServer() {
             ...(err.isDailyQuota ? { isDailyQuota: true } : {}),
           });
           return;
+        }
+        if (resolvedServerPoolIndex !== null && extractGeminiStatus(err) === 429) {
+          markServerPoolKeyRateLimited(resolvedServerPoolIndex);
         }
         const detail = sanitizeTechnicalDetail(
           err instanceof Error ? err.message : String(err || 'Unknown error')
@@ -1123,8 +1186,10 @@ async function startServer() {
     translateRateLimiter,
     requireOptionalAccessPin,
     async (req, res) => {
+      let resolvedServerPoolIndex: number | null = null;
       try {
         const resolved = resolveV2TranslationApiKey(req);
+        resolvedServerPoolIndex = resolved.serverPoolIndex;
         if (!resolved.apiKey) {
           res.status(503).json({
             code: 'NO_API_KEY',
@@ -1173,6 +1238,12 @@ async function startServer() {
         });
       } catch (err: unknown) {
         if (err instanceof TranslationServiceError) {
+          if (
+            resolvedServerPoolIndex !== null &&
+            (err.code === 'RATE_LIMIT' || err.httpStatus === 429)
+          ) {
+            markServerPoolKeyRateLimited(resolvedServerPoolIndex, err.retryAfterSec);
+          }
           if (err.retryAfterSec) {
             res.setHeader('Retry-After', String(err.retryAfterSec));
           }
@@ -1185,6 +1256,9 @@ async function startServer() {
             ...(err.isDailyQuota ? { isDailyQuota: true } : {}),
           });
           return;
+        }
+        if (resolvedServerPoolIndex !== null && extractGeminiStatus(err) === 429) {
+          markServerPoolKeyRateLimited(resolvedServerPoolIndex);
         }
         const detail = sanitizeTechnicalDetail(
           err instanceof Error ? err.message : String(err || 'Unknown error')
@@ -1205,8 +1279,10 @@ async function startServer() {
     translateRateLimiter,
     requireOptionalAccessPin,
     async (req, res) => {
+      let resolvedServerPoolIndex: number | null = null;
       try {
         const resolved = resolveV2TranslationApiKey(req);
+        resolvedServerPoolIndex = resolved.serverPoolIndex;
         if (!resolved.apiKey) {
           res.status(503).json({
             ok: false,
@@ -1230,6 +1306,14 @@ async function startServer() {
           model,
         });
 
+        if (
+          resolvedServerPoolIndex !== null &&
+          !result.ok &&
+          (result.code === 'RATE_LIMIT' || result.httpStatus === 429)
+        ) {
+          markServerPoolKeyRateLimited(resolvedServerPoolIndex, result.retryAfterSec);
+        }
+
         if (result.retryAfterSec) {
           res.setHeader('Retry-After', String(result.retryAfterSec));
         }
@@ -1249,6 +1333,12 @@ async function startServer() {
         });
       } catch (err: unknown) {
         if (err instanceof TranslationServiceError) {
+          if (
+            resolvedServerPoolIndex !== null &&
+            (err.code === 'RATE_LIMIT' || err.httpStatus === 429)
+          ) {
+            markServerPoolKeyRateLimited(resolvedServerPoolIndex, err.retryAfterSec);
+          }
           if (err.retryAfterSec) {
             res.setHeader('Retry-After', String(err.retryAfterSec));
           }
@@ -1264,6 +1354,9 @@ async function startServer() {
             ...(err.isDailyQuota ? { isDailyQuota: true } : {}),
           });
           return;
+        }
+        if (resolvedServerPoolIndex !== null && extractGeminiStatus(err) === 429) {
+          markServerPoolKeyRateLimited(resolvedServerPoolIndex);
         }
         const detail = sanitizeTechnicalDetail(
           err instanceof Error ? err.message : String(err || 'Unknown error')
@@ -1423,7 +1516,125 @@ async function startServer() {
     return null;
   };
 
-  const transcodeTtsAudioToMp3 = (
+  const MP3_WORKER_SCRIPT_URL = new URL('./server/mp3EncoderWorker.mjs', import.meta.url);
+  const MP3_WORKER_TIMEOUT_MS = 30_000;
+  let mp3EncoderWorker: Worker | null = null;
+  let mp3WorkerDisabled = false;
+  let mp3WorkerJobSeq = 0;
+  const mp3WorkerPendingJobs = new Map<
+    number,
+    {
+      resolve: (buf: Buffer) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+
+  const resetMp3Worker = (reason: Error) => {
+    const existing = mp3EncoderWorker;
+    mp3EncoderWorker = null;
+    if (existing) {
+      try {
+        void existing.terminate();
+      } catch {
+        // Ignore terminate errors
+      }
+    }
+    for (const [jobId, pending] of mp3WorkerPendingJobs.entries()) {
+      clearTimeout(pending.timer);
+      mp3WorkerPendingJobs.delete(jobId);
+      pending.reject(reason);
+    }
+  };
+
+  const getOrCreateMp3Worker = (): Worker | null => {
+    if (mp3WorkerDisabled) return null;
+    if (mp3EncoderWorker) return mp3EncoderWorker;
+    try {
+      const worker = new Worker(MP3_WORKER_SCRIPT_URL);
+      worker.unref();
+
+      worker.on(
+        'message',
+        (msg: { id?: number; ok?: boolean; mp3Buffer?: ArrayBuffer; error?: string }) => {
+          if (!msg || typeof msg.id !== 'number') return;
+          const pending = mp3WorkerPendingJobs.get(msg.id);
+          if (!pending) return;
+          clearTimeout(pending.timer);
+          mp3WorkerPendingJobs.delete(msg.id);
+          if (msg.ok && msg.mp3Buffer instanceof ArrayBuffer && msg.mp3Buffer.byteLength > 0) {
+            pending.resolve(Buffer.from(msg.mp3Buffer));
+          } else {
+            pending.reject(new Error(msg.error || 'MP3 worker returned empty output'));
+          }
+        }
+      );
+
+      worker.on('error', (err) => {
+        resetMp3Worker(err instanceof Error ? err : new Error(String(err || 'MP3 worker error')));
+      });
+
+      worker.on('exit', (code) => {
+        if (mp3EncoderWorker === worker) {
+          resetMp3Worker(new Error(`MP3 worker exited unexpectedly (code ${code})`));
+        }
+      });
+
+      mp3EncoderWorker = worker;
+      return worker;
+    } catch (err) {
+      mp3WorkerDisabled = true;
+      console.warn(
+        'TTS MP3 worker thread unavailable, falling back to synchronous encoder:',
+        err instanceof Error ? err.message : String(err)
+      );
+      return null;
+    }
+  };
+
+  const encodeMonoInt16ToMp3InWorker = (
+    samples: Int16Array,
+    sampleRate: number,
+    bitrateKbps: number
+  ): Promise<Buffer> => {
+    const worker = getOrCreateMp3Worker();
+    if (!worker) {
+      return Promise.reject(new Error('MP3 worker unavailable'));
+    }
+
+    const jobId = ++mp3WorkerJobSeq;
+    const samplesBuffer = new ArrayBuffer(samples.byteLength);
+    new Uint8Array(samplesBuffer).set(
+      new Uint8Array(samples.buffer, samples.byteOffset, samples.byteLength)
+    );
+
+    return new Promise<Buffer>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        mp3WorkerPendingJobs.delete(jobId);
+        reject(new Error('MP3 worker encoding timed out'));
+      }, MP3_WORKER_TIMEOUT_MS);
+
+      mp3WorkerPendingJobs.set(jobId, { resolve, reject, timer });
+
+      try {
+        worker.postMessage(
+          {
+            id: jobId,
+            samplesBuffer,
+            sampleRate,
+            bitrateKbps,
+          },
+          [samplesBuffer]
+        );
+      } catch (err) {
+        clearTimeout(timer);
+        mp3WorkerPendingJobs.delete(jobId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  };
+
+  const transcodeTtsAudioToMp3Sync = (
     rawBuffer: Buffer,
     rawMimeType: string
   ): { buffer: Buffer; contentType: string } => {
@@ -1462,6 +1673,50 @@ async function startServer() {
 
         if (mp3Chunks.length > 0) {
           return { buffer: Buffer.concat(mp3Chunks), contentType: 'audio/mpeg' };
+        }
+      }
+    } catch (encodeErr) {
+      console.error('TTS MP3 transcode fallback to raw binary:', encodeErr);
+    }
+
+    return {
+      buffer: rawBuffer,
+      contentType: normalizedMime.startsWith('audio/') ? normalizedMime : 'audio/wav',
+    };
+  };
+
+  const transcodeTtsAudioToMp3 = async (
+    rawBuffer: Buffer,
+    rawMimeType: string
+  ): Promise<{ buffer: Buffer; contentType: string }> => {
+    const normalizedMime = rawMimeType.split(';')[0].trim().toLowerCase();
+    if (normalizedMime === 'audio/mpeg' || normalizedMime === 'audio/mp3') {
+      return { buffer: rawBuffer, contentType: 'audio/mpeg' };
+    }
+
+    try {
+      const parsed = parseWavOrPcmToMonoInt16(rawBuffer, rawMimeType);
+      if (
+        parsed &&
+        parsed.samples.length > 0 &&
+        parsed.sampleRate >= TTS_MIN_SAMPLE_RATE_HZ &&
+        LAME_SUPPORTED_SAMPLE_RATES.has(parsed.sampleRate)
+      ) {
+        try {
+          const mp3Buffer = await encodeMonoInt16ToMp3InWorker(
+            parsed.samples,
+            parsed.sampleRate,
+            TTS_MP3_BITRATE_KBPS
+          );
+          if (mp3Buffer.length > 0) {
+            return { buffer: mp3Buffer, contentType: 'audio/mpeg' };
+          }
+        } catch (workerErr) {
+          console.warn(
+            'TTS MP3 worker fallback to synchronous encoder:',
+            workerErr instanceof Error ? workerErr.message : String(workerErr)
+          );
+          return transcodeTtsAudioToMp3Sync(rawBuffer, rawMimeType);
         }
       }
     } catch (encodeErr) {
@@ -1561,7 +1816,7 @@ async function startServer() {
           }
 
           const rawAudioBuffer = Buffer.from(base64Audio, 'base64');
-          const { buffer, contentType } = transcodeTtsAudioToMp3(
+          const { buffer, contentType } = await transcodeTtsAudioToMp3(
             rawAudioBuffer,
             inlineData?.mimeType || 'audio/wav'
           );
@@ -1584,7 +1839,7 @@ async function startServer() {
       }
 
       const result = await inFlightPromise;
-      if (res.writableEnded) return;
+      if (res.headersSent || res.writableEnded) return;
 
       if (result.keyEvents.length > 0 && !res.getHeader('X-Oblivion-Key-Events')) {
         res.setHeader('X-Oblivion-Key-Events', JSON.stringify(result.keyEvents));
@@ -2288,6 +2543,12 @@ async function startServer() {
       res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distPath, 'index.html'));
     });
+  }
+
+  if (process.env.NODE_ENV === 'production' && !CONFIGURED_ACCESS_PIN) {
+    console.warn(
+      '[GÜVENLİK UYARISI] NODE_ENV=production ortamında OBLIVION_ACCESS_PIN tanımlı değil! Tüm /api/* uç noktaları PIN doğrulaması olmadan erişime açıktır. Üretim ortamında güçlü bir OBLIVION_ACCESS_PIN tanımlayın.'
+    );
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {

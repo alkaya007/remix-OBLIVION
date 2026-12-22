@@ -445,7 +445,6 @@ export async function createServerScrapeJob(params: {
   bookTitle: string;
   bookId?: string | null;
   sourceUrl?: string | null;
-  replaceSameBook?: boolean;
   initialUsedRelay?: boolean;
   targets: ServerScrapeTarget[];
 }): Promise<ServerScrapeJob> {

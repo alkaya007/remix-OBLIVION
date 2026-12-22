@@ -487,7 +487,7 @@ async function safeFetchDirect(
 }> {
   let currentUrl = rawUrl;
   let previousOrigin: string | null = null;
-  const cookieJar = new Map<string, string>();
+  const cookieJar = new Map<string, Map<string, string>>();
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     const target = await assertAndResolveSafeExternalUrl(currentUrl);
@@ -505,8 +505,9 @@ async function safeFetchDirect(
       headers.Referer = `${validUrl.origin}/`;
     }
 
-    if (cookieJar.size > 0) {
-      headers.Cookie = Array.from(cookieJar.entries())
+    const originCookies = cookieJar.get(validUrl.origin);
+    if (originCookies && originCookies.size > 0) {
+      headers.Cookie = Array.from(originCookies.entries())
         .map(([k, v]) => `${k}=${v}`)
         .join('; ');
     }
@@ -558,12 +559,19 @@ async function safeFetchDirect(
       : typeof rawSetCookie === 'string'
       ? [rawSetCookie]
       : [];
-    for (const rawCookie of setCookies) {
-      const pair = rawCookie.split(';')[0]?.trim();
-      if (!pair) continue;
-      const eqIdx = pair.indexOf('=');
-      if (eqIdx > 0) {
-        cookieJar.set(pair.slice(0, eqIdx).trim(), pair.slice(eqIdx + 1).trim());
+    if (setCookies.length > 0) {
+      let originCookies = cookieJar.get(validUrl.origin);
+      if (!originCookies) {
+        originCookies = new Map<string, string>();
+        cookieJar.set(validUrl.origin, originCookies);
+      }
+      for (const rawCookie of setCookies) {
+        const pair = rawCookie.split(';')[0]?.trim();
+        if (!pair) continue;
+        const eqIdx = pair.indexOf('=');
+        if (eqIdx > 0) {
+          originCookies.set(pair.slice(0, eqIdx).trim(), pair.slice(eqIdx + 1).trim());
+        }
       }
     }
 

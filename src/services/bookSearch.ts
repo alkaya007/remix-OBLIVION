@@ -148,80 +148,98 @@ export async function searchBookFullText(
   }
 
   const maxSnippets = options?.maxSnippetsPerChapter ?? 3;
-  const chapters = await FenrirDB.getAllBookChapters(bookId);
-  const total = chapters.length;
+  const BATCH_SIZE = 32;
+  const metas = await FenrirDB.getBookChaptersList(bookId);
+  const total = metas.length;
   const results: ChapterSearchResult[] = [];
   let totalMatches = 0;
+  let scanned = 0;
 
-  for (let i = 0; i < total; i++) {
+  for (let batchStart = 0; batchStart < total; batchStart += BATCH_SIZE) {
     if (options?.signal?.aborted) {
       throw new DOMException('Arama iptal edildi.', 'AbortError');
     }
 
-    const ch = chapters[i];
-    const titleLower = (ch.title || '').toLocaleLowerCase('tr-TR');
-    const rawContentLower = (ch.content || '').toLocaleLowerCase('tr-TR');
+    const batchMetas = metas.slice(batchStart, batchStart + BATCH_SIZE);
+    const batchChapters = await FenrirDB.getChapterBodiesBatch(bookId, batchMetas);
 
-    // Fast pre-filter before block parsing
-    if (!titleLower.includes(normalizedQuery) && !rawContentLower.includes(normalizedQuery)) {
-      if (i % 120 === 119) {
-        options?.onProgress?.({ scanned: i + 1, total });
-        await new Promise((r) => window.setTimeout(r, 0));
+    for (let j = 0; j < batchChapters.length; j++) {
+      if (options?.signal?.aborted) {
+        throw new DOMException('Arama iptal edildi.', 'AbortError');
       }
-      continue;
-    }
 
-    const paragraphs = extractParagraphPlainTexts(ch.content || '');
-    const snippets: SearchMatchSnippet[] = [];
-    let chapterMatches = 0;
+      const entry = batchChapters[j];
+      const chMeta = entry.meta;
+      const chContent = entry.content || '';
+      const titleText = chMeta.title || '';
+      const titleLower = titleText.toLocaleLowerCase('tr-TR');
+      const titleMatched = titleLower.includes(normalizedQuery);
+      const bodyMatched =
+        chContent.length > 0 && chContent.toLocaleLowerCase('tr-TR').includes(normalizedQuery);
 
-    if (titleLower.includes(normalizedQuery)) {
-      chapterMatches++;
-      const idx = titleLower.indexOf(normalizedQuery);
-      snippets.push({
-        paragraphIndex: 0,
-        snippet: `Bölüm Başlığı: ${ch.title}`,
-        matchStart: `Bölüm Başlığı: `.length + idx,
-        matchLength: normalizedQuery.length
-      });
-    }
+      if (!titleMatched && !bodyMatched) {
+        scanned++;
+        continue;
+      }
 
-    for (let pIdx = 0; pIdx < paragraphs.length; pIdx++) {
-      const pText = paragraphs[pIdx];
-      const pLower = pText.toLocaleLowerCase('tr-TR');
-      let searchPos = 0;
+      const snippets: SearchMatchSnippet[] = [];
+      let chapterMatches = 0;
 
-      while (true) {
-        const foundAt = pLower.indexOf(normalizedQuery, searchPos);
-        if (foundAt === -1) break;
-
+      if (titleMatched) {
         chapterMatches++;
-        if (snippets.length < maxSnippets) {
-          const preview = extractSentencePreview(pText, foundAt, normalizedQuery.length);
-          preview.paragraphIndex = pIdx;
-          snippets.push(preview);
-        }
-        searchPos = foundAt + normalizedQuery.length;
+        const idx = titleLower.indexOf(normalizedQuery);
+        snippets.push({
+          paragraphIndex: 0,
+          snippet: `Bölüm Başlığı: ${titleText}`,
+          matchStart: `Bölüm Başlığı: `.length + idx,
+          matchLength: normalizedQuery.length
+        });
       }
+
+      if (bodyMatched) {
+        const paragraphs = extractParagraphPlainTexts(chContent);
+        for (let pIdx = 0; pIdx < paragraphs.length; pIdx++) {
+          const pText = paragraphs[pIdx];
+          const pLower = pText.toLocaleLowerCase('tr-TR');
+          let searchPos = 0;
+
+          while (true) {
+            const foundAt = pLower.indexOf(normalizedQuery, searchPos);
+            if (foundAt === -1) break;
+
+            chapterMatches++;
+            if (snippets.length < maxSnippets) {
+              const preview = extractSentencePreview(pText, foundAt, normalizedQuery.length);
+              preview.paragraphIndex = pIdx;
+              snippets.push(preview);
+            }
+            searchPos = foundAt + normalizedQuery.length;
+          }
+        }
+      }
+
+      if (chapterMatches > 0) {
+        totalMatches += chapterMatches;
+        results.push({
+          chapterIndex: chMeta.index,
+          chapterTitle: titleText || `Bölüm ${chMeta.index + 1}`,
+          matchCount: chapterMatches,
+          snippets
+        });
+      }
+
+      scanned++;
     }
 
-    if (chapterMatches > 0) {
-      totalMatches += chapterMatches;
-      results.push({
-        chapterIndex: ch.index,
-        chapterTitle: ch.title || `Bölüm ${ch.index + 1}`,
-        matchCount: chapterMatches,
-        snippets
-      });
-    }
-
-    if (i % 120 === 119) {
-      options?.onProgress?.({ scanned: i + 1, total });
+    options?.onProgress?.({ scanned, total });
+    if (batchStart + BATCH_SIZE < total) {
       await new Promise((r) => window.setTimeout(r, 0));
     }
   }
 
-  options?.onProgress?.({ scanned: total, total });
+  if (total === 0) {
+    options?.onProgress?.({ scanned: 0, total: 0 });
+  }
 
   return {
     results,
