@@ -990,24 +990,37 @@ export function BookDetailScreen({
   const detailHaloOpacities = useMemo(() => {
     switch (appTheme) {
       case 'oled':
-        return { primary: 0.16, secondary: 0.10 };
+        return { primary: 0.30, secondary: 0.18 };
       case 'cream':
-        return { primary: 0.12, secondary: 0.08 };
+        return { primary: 0.24, secondary: 0.15 };
       case 'neon-green':
-        return { primary: 0.18, secondary: 0.11 };
+        return { primary: 0.34, secondary: 0.22 };
       case 'oblivion':
       default:
-        return { primary: 0.24, secondary: 0.15 };
+        return { primary: 0.42, secondary: 0.26 };
+    }
+  }, [appTheme]);
+  const summaryCardGlowAlphas = useMemo(() => {
+    switch (appTheme) {
+      case 'oled':
+        return { alpha1: 0.14, alpha2: 0.06 };
+      case 'cream':
+        return { alpha1: 0.13, alpha2: 0.06 };
+      case 'neon-green':
+        return { alpha1: 0.15, alpha2: 0.07 };
+      case 'oblivion':
+      default:
+        return { alpha1: 0.18, alpha2: 0.08 };
     }
   }, [appTheme]);
   const ctaAmbientShadow = useMemo(
     () =>
       coverPalette
         ? {
-            boxShadow: `0 8px 24px -4px rgba(${coverPalette.primaryRgb}, ${
-              appTheme === 'cream' ? 0.30 : 0.44
-            }), 0 0 18px rgba(${coverPalette.secondaryRgb}, ${
-              appTheme === 'cream' ? 0.14 : 0.22
+            boxShadow: `0 10px 28px -4px rgba(${coverPalette.primaryRgb}, ${
+              appTheme === 'cream' ? 0.38 : 0.56
+            }), 0 0 22px rgba(${coverPalette.secondaryRgb}, ${
+              appTheme === 'cream' ? 0.20 : 0.32
             })`
           }
         : undefined,
@@ -1193,13 +1206,13 @@ export function BookDetailScreen({
       <div ref={detailSlideBodyRef} className="relative flex-1 flex flex-col will-change-transform">
       <div
         aria-hidden="true"
-        className={`pointer-events-none absolute inset-x-0 top-0 h-[440px] z-0 overflow-hidden transition-opacity duration-500 ease-out motion-reduce:transition-none ${
+        className={`pointer-events-none absolute inset-x-0 top-0 h-[480px] oled:h-[420px] z-0 overflow-hidden transition-opacity duration-500 ease-out motion-reduce:transition-none ${
           coverPalette ? 'opacity-100' : 'opacity-0'
         }`}
         style={
           coverPalette
             ? {
-                backgroundImage: `radial-gradient(ellipse 76% 54% at 24% 8%, rgba(${coverPalette.primaryRgb}, ${detailHaloOpacities.primary}), transparent 72%), radial-gradient(ellipse 64% 48% at 80% 18%, rgba(${coverPalette.secondaryRgb}, ${detailHaloOpacities.secondary}), transparent 74%)`
+                backgroundImage: `radial-gradient(ellipse 84% 62% at 22% 8%, rgba(${coverPalette.primaryRgb}, ${detailHaloOpacities.primary}), transparent 78%), radial-gradient(ellipse 70% 54% at 82% 18%, rgba(${coverPalette.secondaryRgb}, ${detailHaloOpacities.secondary}), transparent 78%)`
               }
             : undefined
         }
@@ -1209,9 +1222,7 @@ export function BookDetailScreen({
         style={
           coverPalette
             ? {
-                borderBottomColor: `rgba(${coverPalette.primaryRgb}, ${
-                  appTheme === 'cream' ? 0.22 : 0.30
-                })`
+                borderBottomColor: `rgba(${coverPalette.primaryRgb}, 0.38)`
               }
             : undefined
         }
@@ -1245,30 +1256,42 @@ export function BookDetailScreen({
         {/* 1. Compact Top Book Header: Cover + Title + Progress + Cover Pick + Full-Width Rating Bar */}
         <section
           aria-label="Kitap Özeti"
-          className="rounded-2xl bg-[#12101E]/85 cream:bg-[#F3EDE2] border border-[#2A2442] cream:border-[#E2D8C8] p-3.5 sm:p-4 flex flex-col gap-3.5 shadow-[0_8px_28px_rgba(0,0,0,0.28)] cream:shadow-xs"
+          className="relative overflow-hidden rounded-2xl bg-[#12101E]/85 cream:bg-[#F3EDE2] border border-[#2A2442] cream:border-[#E2D8C8] p-3.5 sm:p-4 flex flex-col gap-3.5 shadow-[0_8px_28px_rgba(0,0,0,0.28)] cream:shadow-xs"
           style={
             coverPalette
               ? {
-                  borderColor: `rgba(${coverPalette.primaryRgb}, ${
-                    appTheme === 'cream' ? 0.28 : 0.34
-                  })`
+                  borderColor: `rgba(${coverPalette.primaryRgb}, 0.44)`
                 }
               : undefined
           }
         >
-          <div className="flex items-stretch gap-3.5 sm:gap-5">
+          {/* Subtle inner corner cover-color reflection (never blocks card legibility) */}
+          <div
+            aria-hidden="true"
+            className={`pointer-events-none absolute inset-0 z-0 transition-opacity duration-500 ease-out motion-reduce:transition-none ${
+              coverPalette ? 'opacity-100' : 'opacity-0'
+            }`}
+            style={
+              coverPalette
+                ? {
+                    backgroundImage: `linear-gradient(135deg, rgba(${coverPalette.primaryRgb}, ${summaryCardGlowAlphas.alpha1}) 0%, rgba(${coverPalette.secondaryRgb}, ${summaryCardGlowAlphas.alpha2}) 42%, transparent 78%)`
+                  }
+                : undefined
+            }
+          />
+          <div className="relative z-10 flex items-stretch gap-3.5 sm:gap-5">
             <div
               className="w-[92px] sm:w-[116px] aspect-[2/3] rounded-xl sm:rounded-2xl bg-[#0D0B16] cream:bg-[#EFE7D9] border border-[#2A2442] cream:border-[#E2D8C8] overflow-hidden flex items-center justify-center shadow-[0_6px_20px_rgba(0,0,0,0.45)] cream:shadow-sm shrink-0 self-start"
               style={
                 coverPalette
                   ? {
                       borderColor: `rgba(${coverPalette.primaryRgb}, ${
-                        appTheme === 'cream' ? 0.32 : 0.42
+                        appTheme === 'cream' ? 0.38 : 0.48
                       })`,
                       boxShadow:
                         appTheme === 'cream'
-                          ? `0 10px 26px -6px rgba(${coverPalette.primaryRgb}, 0.34), 0 4px 10px rgba(36, 30, 26, 0.12)`
-                          : `0 12px 32px -6px rgba(${coverPalette.primaryRgb}, 0.44), 0 4px 12px rgba(0, 0, 0, 0.42)`
+                          ? `0 12px 28px -5px rgba(${coverPalette.primaryRgb}, 0.44), 0 4px 10px rgba(36, 30, 26, 0.14)`
+                          : `0 14px 36px -5px rgba(${coverPalette.primaryRgb}, 0.54), 0 4px 12px rgba(0, 0, 0, 0.44)`
                     }
                   : undefined
               }
@@ -1332,13 +1355,15 @@ export function BookDetailScreen({
             </div>
           </div>
 
-          <FullWidthThemeRatingBar
-            rating={rating}
-            onCommitRating={(nextVal) => {
-              setRating(nextVal);
-              void onUpdateDetails({ rating: nextVal });
-            }}
-          />
+          <div className="relative z-10">
+            <FullWidthThemeRatingBar
+              rating={rating}
+              onCommitRating={(nextVal) => {
+                setRating(nextVal);
+                void onUpdateDetails({ rating: nextVal });
+              }}
+            />
+          </div>
 
           <input
             ref={coverInputRef}

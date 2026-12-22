@@ -459,15 +459,15 @@ export function buildThemedPalette(
 
   switch (theme) {
     case 'cream': {
-      // Soft pastel halo on warm parchment, deep legible ink-tone accent & text
+      // Warm pastel halo on parchment with enough vibrancy to stay visible; deep legible ink-tone accent & text
       haloPrimaryRgb = hslToRgb(
         sourcePrimary.h,
-        clamp(sourcePrimary.s, 0.34, 0.56),
+        clamp(sourcePrimary.s, 0.44, 0.66),
         clamp(sourcePrimary.l, 0.52, 0.62)
       );
       haloSecondaryRgb = hslToRgb(
         sourceSecondary.h,
-        clamp(sourceSecondary.s, 0.30, 0.52),
+        clamp(sourceSecondary.s, 0.44, 0.64),
         clamp(sourceSecondary.l, 0.54, 0.64)
       );
       accentRgb = hslToRgb(
@@ -490,19 +490,19 @@ export function buildThemedPalette(
     case 'oled': {
       haloPrimaryRgb = hslToRgb(
         sourcePrimary.h,
-        clamp(sourcePrimary.s, 0.48, 0.74),
+        clamp(sourcePrimary.s, 0.58, 0.78),
         clamp(sourcePrimary.l, 0.44, 0.58)
       );
       haloSecondaryRgb = hslToRgb(
         sourceSecondary.h,
-        clamp(sourceSecondary.s, 0.42, 0.70),
+        clamp(sourceSecondary.s, 0.46, 0.72),
         clamp(sourceSecondary.l, 0.42, 0.56)
       );
       accentRgb = haloPrimaryRgb;
       secondaryAccentRgb = haloSecondaryRgb;
       softTextRgb = hslToRgb(
         sourcePrimary.h,
-        clamp(sourcePrimary.s, 0.50, 0.74),
+        clamp(sourcePrimary.s, 0.58, 0.76),
         clamp(sourcePrimary.l, 0.78, 0.86)
       );
       break;
@@ -510,19 +510,19 @@ export function buildThemedPalette(
     case 'neon-green': {
       haloPrimaryRgb = hslToRgb(
         sourcePrimary.h,
-        clamp(sourcePrimary.s, 0.50, 0.76),
+        clamp(sourcePrimary.s, 0.58, 0.78),
         clamp(sourcePrimary.l, 0.44, 0.56)
       );
       haloSecondaryRgb = hslToRgb(
         sourceSecondary.h,
-        clamp(sourceSecondary.s, 0.44, 0.72),
+        clamp(sourceSecondary.s, 0.48, 0.74),
         clamp(sourceSecondary.l, 0.42, 0.54)
       );
       accentRgb = haloPrimaryRgb;
       secondaryAccentRgb = haloSecondaryRgb;
       softTextRgb = hslToRgb(
         sourcePrimary.h,
-        clamp(sourcePrimary.s, 0.52, 0.76),
+        clamp(sourcePrimary.s, 0.58, 0.78),
         clamp(sourcePrimary.l, 0.76, 0.84)
       );
       break;
@@ -531,19 +531,19 @@ export function buildThemedPalette(
     default: {
       haloPrimaryRgb = hslToRgb(
         sourcePrimary.h,
-        clamp(sourcePrimary.s, 0.52, 0.78),
+        clamp(sourcePrimary.s, 0.58, 0.80),
         clamp(sourcePrimary.l, 0.46, 0.60)
       );
       haloSecondaryRgb = hslToRgb(
         sourceSecondary.h,
-        clamp(sourceSecondary.s, 0.46, 0.74),
+        clamp(sourceSecondary.s, 0.48, 0.76),
         clamp(sourceSecondary.l, 0.44, 0.58)
       );
       accentRgb = haloPrimaryRgb;
       secondaryAccentRgb = haloSecondaryRgb;
       softTextRgb = hslToRgb(
         sourcePrimary.h,
-        clamp(sourcePrimary.s, 0.54, 0.78),
+        clamp(sourcePrimary.s, 0.58, 0.80),
         clamp(sourcePrimary.l, 0.76, 0.84)
       );
       break;

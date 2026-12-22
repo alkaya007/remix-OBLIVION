@@ -230,14 +230,14 @@ export function TtsPlayerSheet({
   const sheetHaloOpacities = useMemo(() => {
     switch (appTheme) {
       case 'oled':
-        return { primary: 0.16, secondary: 0.09 };
+        return { primary: 0.21, secondary: 0.13 };
       case 'cream':
-        return { primary: 0.12, secondary: 0.07 };
-      case 'neon-green':
         return { primary: 0.16, secondary: 0.10 };
+      case 'neon-green':
+        return { primary: 0.22, secondary: 0.14 };
       case 'oblivion':
       default:
-        return { primary: 0.22, secondary: 0.14 };
+        return { primary: 0.28, secondary: 0.18 };
     }
   }, [appTheme]);
 
@@ -926,8 +926,8 @@ export function TtsPlayerSheet({
                         })`,
                         boxShadow:
                           appTheme === 'cream'
-                            ? `0 12px 26px -6px rgba(${coverPalette.primaryRgb}, 0.34), 0 4px 10px rgba(36, 30, 26, 0.14)`
-                            : `0 14px 32px -4px rgba(${coverPalette.primaryRgb}, 0.50), 0 4px 12px rgba(0, 0, 0, 0.48)`
+                            ? `0 12px 26px -5px rgba(${coverPalette.primaryRgb}, 0.38), 0 4px 10px rgba(36, 30, 26, 0.14)`
+                            : `0 14px 34px -4px rgba(${coverPalette.primaryRgb}, 0.46), 0 4px 12px rgba(0, 0, 0, 0.48)`
                       }
                     : {
                         boxShadow:
