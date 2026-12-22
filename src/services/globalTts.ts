@@ -103,6 +103,7 @@ export interface GlobalTtsSnapshot {
   autoCacheStatus: AutoCacheNext3Status;
   elapsedSec: number;
   totalSec: number;
+  currentSentenceText: string;
 }
 
 export interface StartTtsChapterParams {
@@ -272,6 +273,19 @@ class GlobalTtsController {
 
   private buildSnapshot(): GlobalTtsSnapshot {
     const timing = FenrirTTS.getEstimatedTiming(this.session?.currentSentenceIndex ?? 0);
+    const rawSentence =
+      this.session &&
+      this.session.sentences.length > 0 &&
+      this.session.currentSentenceIndex >= 0 &&
+      this.session.currentSentenceIndex < this.session.sentences.length
+        ? this.session.sentences[this.session.currentSentenceIndex]?.text ?? ''
+        : '';
+    const cleanedSentence = rawSentence.replace(/\s+/g, ' ').trim();
+    const currentSentenceText =
+      cleanedSentence.length > 220
+        ? `${cleanedSentence.slice(0, 217).trimEnd()}…`
+        : cleanedSentence;
+
     return {
       session: this.session,
       playerVisible: this.playerVisible,
@@ -296,7 +310,8 @@ class GlobalTtsController {
       autoCacheNext3Enabled: this.autoCacheNext3Enabled,
       autoCacheStatus: { ...this.autoCacheStatus },
       elapsedSec: timing.elapsedSec,
-      totalSec: timing.totalSec
+      totalSec: timing.totalSec,
+      currentSentenceText
     };
   }
 

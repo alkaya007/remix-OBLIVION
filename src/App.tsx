@@ -209,6 +209,7 @@ const GlobalTtsHost = memo(function GlobalTtsHost({
           chapterTitle={activeTtsSession.chapterTitle}
           ttsStatus={activeTtsSession.status}
           currentSentenceIndex={activeTtsSession.currentSentenceIndex}
+          currentSentenceText={ttsSnapshot.currentSentenceText}
           totalSentences={activeTtsSession.sentences.length}
           elapsedSec={ttsSnapshot.elapsedSec}
           totalSec={ttsSnapshot.totalSec}

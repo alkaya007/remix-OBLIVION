@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AudioLines,
@@ -66,8 +66,10 @@ import {
   useDynamicAtmosphereEnabled
 } from '../utils/bookPalette';
 import { useAppTheme } from '../utils/theme';
+import { MinimalAudioWave, type MinimalAudioWaveState } from './MinimalAudioWave';
 
 export type SleepTimerMode = 'off' | '15' | '30' | '45' | 'chapter';
+type PlayerViewMode = 'standard' | 'now_playing';
 
 interface TtsPlayerSheetProps {
   visible: boolean;
@@ -80,6 +82,7 @@ interface TtsPlayerSheetProps {
   chapterTitle: string;
   ttsStatus: TtsStatus;
   currentSentenceIndex: number;
+  currentSentenceText?: string;
   totalSentences: number;
   elapsedSec: number;
   totalSec: number;
@@ -156,6 +159,7 @@ export function TtsPlayerSheet({
   chapterTitle,
   ttsStatus,
   currentSentenceIndex,
+  currentSentenceText = '',
   totalSentences,
   elapsedSec,
   totalSec,
@@ -211,10 +215,12 @@ export function TtsPlayerSheet({
 }: TtsPlayerSheetProps) {
   const [appTheme] = useAppTheme();
   const dynamicAtmosphereEnabled = useDynamicAtmosphereEnabled();
+  const [viewMode, setViewMode] = useState<PlayerViewMode>('standard');
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [speedPickerOpen, setSpeedPickerOpen] = useState(false);
   const [scrubSentenceIdx, setScrubSentenceIdx] = useState<number | null>(null);
-  const [dragOffsetY, setDragOffsetY] = useState(0);
+  const [dragDy, setDragDy] = useState(0);
+  const [isDragging, setIsDragging] = useState(false);
   const [coverImgFailed, setCoverImgFailed] = useState(false);
 
   useEffect(() => {
@@ -227,7 +233,35 @@ export function TtsPlayerSheet({
     seedTitle: bookTitle
   });
 
+  const isNowPlaying = viewMode === 'now_playing';
+
+  const waveState: MinimalAudioWaveState =
+    ttsStatus === 'playing'
+      ? totalSentences === 0
+        ? 'loading'
+        : 'playing'
+      : ttsStatus === 'paused'
+      ? 'paused'
+      : 'idle';
+
+  const waveAccentRgb = coverPalette ? coverPalette.vividPrimaryRgb : null;
+  const waveSecondaryRgb = coverPalette ? coverPalette.vividSecondaryRgb : null;
+  const bookInitial = (bookTitle || 'O').trim().charAt(0).toUpperCase() || 'O';
+
   const sheetHaloOpacities = useMemo(() => {
+    if (isNowPlaying) {
+      switch (appTheme) {
+        case 'oled':
+          return { primary: 0.24, secondary: 0.14 };
+        case 'cream':
+          return { primary: 0.20, secondary: 0.12 };
+        case 'neon-green':
+          return { primary: 0.28, secondary: 0.17 };
+        case 'oblivion':
+        default:
+          return { primary: 0.36, secondary: 0.22 };
+      }
+    }
     switch (appTheme) {
       case 'oled':
         return { primary: 0.21, secondary: 0.13 };
@@ -239,28 +273,61 @@ export function TtsPlayerSheet({
       default:
         return { primary: 0.28, secondary: 0.18 };
     }
-  }, [appTheme]);
+  }, [appTheme, isNowPlaying]);
 
   const trackRef = useRef<HTMLDivElement>(null);
   const sheetDialogRef = useRef<HTMLDivElement>(null);
   const optionsDialogRef = useRef<HTMLDivElement>(null);
   const onCollapseRef = useRef(onCollapse);
   onCollapseRef.current = onCollapse;
-  const sheetDragStartYRef = useRef<number | null>(null);
+  const viewModeRef = useRef<PlayerViewMode>(viewMode);
+  viewModeRef.current = viewMode;
+  const dragPointerIdRef = useRef<number | null>(null);
+  const dragStartYRef = useRef<number | null>(null);
+  const dragLastYRef = useRef<number>(0);
+  const dragLastTimeRef = useRef<number>(0);
+  const dragVelocityRef = useRef<number>(0);
+  const dragStartedOnHandleButtonRef = useRef<boolean>(false);
+  const dragMaxAbsDyRef = useRef<number>(0);
   const isSeekingRef = useRef(false);
   const wakeConfirmFiredRef = useRef(false);
   const wakeCheckShownAtRef = useRef(0);
 
-  // Close sub-menus cleanly if sheet collapses or hides
+  const resetSheetDrag = useCallback(() => {
+    dragPointerIdRef.current = null;
+    dragStartYRef.current = null;
+    dragVelocityRef.current = 0;
+    dragStartedOnHandleButtonRef.current = false;
+    dragMaxAbsDyRef.current = 0;
+    setIsDragging(false);
+    setDragDy(0);
+  }, []);
+
+  // Close sub-menus and reset to standard mode cleanly if sheet collapses or hides
   useEffect(() => {
     if (!visible || !expanded) {
+      setViewMode('standard');
       setOptionsOpen(false);
       setSpeedPickerOpen(false);
-      setDragOffsetY(0);
+      resetSheetDrag();
     }
-  }, [visible, expanded]);
+  }, [visible, expanded, resetSheetDrag]);
 
-  // Escape key closes options -> speed picker -> expanded player sheet cleanly
+  // Safety: never let sheet remain stuck mid-drag on window blur or visibility loss
+  useEffect(() => {
+    if (!isDragging) return;
+    const handleWindowBlur = () => {
+      resetSheetDrag();
+    };
+    window.addEventListener('blur', handleWindowBlur);
+    document.addEventListener('visibilitychange', handleWindowBlur);
+    return () => {
+      window.removeEventListener('blur', handleWindowBlur);
+      document.removeEventListener('visibilitychange', handleWindowBlur);
+    };
+  }, [isDragging, resetSheetDrag]);
+
+  // Escape key closes options -> speed picker -> Now Playing -> Standard (collapse to mini)
   useEffect(() => {
     if (!visible || !expanded) return;
 
@@ -289,6 +356,8 @@ export function TtsPlayerSheet({
         setOptionsOpen(false);
       } else if (speedPickerOpen) {
         setSpeedPickerOpen(false);
+      } else if (viewModeRef.current === 'now_playing') {
+        setViewMode('standard');
       } else {
         onCollapseRef.current();
       }
@@ -307,17 +376,25 @@ export function TtsPlayerSheet({
     }
   }, [wakeCheckActive]);
 
-  // Register History Back entries for sub-menus & expanded sheet
-  useBackHistory('tts-speed-picker', Boolean(visible && expanded && speedPickerOpen), () => {
-    setSpeedPickerOpen(false);
+  // Register History Back entries in strict LIFO order: sheet -> now_playing -> options -> speed picker
+  useBackHistory('tts-player-sheet', Boolean(visible && expanded), () => {
+    onCollapse();
   });
+
+  useBackHistory(
+    'tts-now-playing',
+    Boolean(visible && expanded && viewMode === 'now_playing'),
+    () => {
+      setViewMode('standard');
+    }
+  );
 
   useBackHistory('tts-options-menu', Boolean(visible && expanded && optionsOpen), () => {
     setOptionsOpen(false);
   });
 
-  useBackHistory('tts-player-sheet', Boolean(visible && expanded), () => {
-    onCollapse();
+  useBackHistory('tts-speed-picker', Boolean(visible && expanded && speedPickerOpen), () => {
+    setSpeedPickerOpen(false);
   });
 
   const [shakeSettings, setShakeSettings] = useState<ShakeSettings>(() => getShakeSettings());
@@ -537,38 +614,145 @@ export function TtsPlayerSheet({
     setScrubSentenceIdx(null);
   };
 
+  const handleToggleNowPlayingMode = useCallback(() => {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      try {
+        navigator.vibrate(10);
+      } catch {
+        // Ignore vibrate errors
+      }
+    }
+    setViewMode((prev) => (prev === 'standard' ? 'now_playing' : 'standard'));
+  }, []);
+
   const handleSheetDragStart = (e: React.PointerEvent<HTMLDivElement>) => {
+    // Only respond to primary mouse button or touch/pen
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+
     const target = e.target as HTMLElement | null;
-    if (target?.closest('button, a, input, select, [data-no-drag="true"]')) {
+    if (
+      target?.closest(
+        '[data-sheet-drag-ignore="true"], [data-no-drag="true"], input, select, textarea, a'
+      )
+    ) {
       return;
     }
-    sheetDragStartYRef.current = e.clientY;
-    e.currentTarget.setPointerCapture(e.pointerId);
+
+    const startedOnHandleToggle = Boolean(target?.closest('[data-sheet-handle-toggle="true"]'));
+    // Ignore other interactive buttons (chevron, stop, etc.) inside header
+    if (!startedOnHandleToggle && target?.closest('button')) {
+      return;
+    }
+
+    dragPointerIdRef.current = e.pointerId;
+    dragStartYRef.current = e.clientY;
+    dragLastYRef.current = e.clientY;
+    dragLastTimeRef.current = performance.now();
+    dragVelocityRef.current = 0;
+    dragStartedOnHandleButtonRef.current = startedOnHandleToggle;
+    dragMaxAbsDyRef.current = 0;
+    setIsDragging(true);
+    setDragDy(0);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore capture errors
+    }
   };
 
   const handleSheetDragMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (sheetDragStartYRef.current === null) return;
-    const dy = Math.max(0, e.clientY - sheetDragStartYRef.current);
-    setDragOffsetY(dy);
+    if (dragStartYRef.current === null || dragPointerIdRef.current !== e.pointerId) return;
+
+    const now = performance.now();
+    const dt = Math.max(1, now - dragLastTimeRef.current);
+    const instantVel = (e.clientY - dragLastYRef.current) / dt;
+    dragVelocityRef.current = dragVelocityRef.current * 0.45 + instantVel * 0.55;
+    dragLastYRef.current = e.clientY;
+    dragLastTimeRef.current = now;
+
+    const rawDy = e.clientY - dragStartYRef.current;
+    dragMaxAbsDyRef.current = Math.max(dragMaxAbsDyRef.current, Math.abs(rawDy));
+
+    if (viewModeRef.current === 'standard') {
+      if (rawDy < 0) {
+        // Pulling UP from Standard toward Now Playing: smooth 1:1 with gentle rubber-band past -150px
+        const abs = Math.abs(rawDy);
+        const damped = abs <= 150 ? -abs : -(150 + (abs - 150) * 0.35);
+        setDragDy(Math.max(-240, damped));
+      } else {
+        // Pulling DOWN from Standard toward Mini Player
+        setDragDy(Math.min(320, rawDy));
+      }
+    } else {
+      if (rawDy > 0) {
+        // Pulling DOWN from Now Playing toward Standard
+        setDragDy(Math.min(360, rawDy));
+      } else {
+        // Subtle upward resistance at top of full screen
+        setDragDy(Math.max(-16, rawDy * 0.08));
+      }
+    }
   };
 
   const handleSheetDragEnd = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (sheetDragStartYRef.current === null) return;
-    const dy = Math.max(0, e.clientY - sheetDragStartYRef.current);
-    sheetDragStartYRef.current = null;
+    if (dragStartYRef.current === null || dragPointerIdRef.current !== e.pointerId) return;
+
+    const rawDy = e.clientY - dragStartYRef.current;
+    const velocity = dragVelocityRef.current;
+    const wasHandleTap =
+      dragStartedOnHandleButtonRef.current && dragMaxAbsDyRef.current < 8;
+    const currentMode = viewModeRef.current;
+
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // Ignore release errors
+      }
     }
-    setDragOffsetY(0);
-    if (dy > 55) {
-      onCollapse();
+
+    resetSheetDrag();
+
+    if (wasHandleTap) {
+      handleToggleNowPlayingMode();
+      return;
+    }
+
+    if (currentMode === 'standard') {
+      // Expand to Full-Screen Now Playing on upward drag/flick
+      if (rawDy <= -58 || velocity < -0.45) {
+        if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+          try {
+            navigator.vibrate(12);
+          } catch {
+            // Ignore vibrate errors
+          }
+        }
+        setViewMode('now_playing');
+        return;
+      }
+      // Collapse to Mini Player on downward drag/flick
+      if (rawDy >= 72 || velocity > 0.48) {
+        onCollapse();
+      }
+    } else {
+      // Return from Now Playing to Standard on downward drag/flick (never accidentally closes player)
+      if (rawDy >= 64 || velocity > 0.45) {
+        if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+          try {
+            navigator.vibrate(8);
+          } catch {
+            // Ignore vibrate errors
+          }
+        }
+        setViewMode('standard');
+      }
     }
   };
 
   const handleSheetDragCancel = () => {
-    if (sheetDragStartYRef.current === null) return;
-    sheetDragStartYRef.current = null;
-    setDragOffsetY(0);
+    if (dragStartYRef.current === null) return;
+    resetSheetDrag();
   };
 
   const handleWakeCheckTouch = (e: React.SyntheticEvent<HTMLDivElement>) => {
@@ -703,23 +887,65 @@ export function TtsPlayerSheet({
                 type="button"
                 onClick={onExpand}
                 aria-label="Ses oynatıcıyı büyüt"
-                className="flex-1 min-w-0 min-h-[40px] flex items-center gap-2.5 text-left rounded-xl px-1.5 hover:bg-white/8 cream:hover:bg-[#241E1A]/6 neon-green:hover:bg-[#00E676]/10 transition-colors"
+                className="flex-1 min-w-0 min-h-[48px] flex items-center gap-2.5 text-left rounded-xl px-1.5 py-0.5 hover:bg-white/8 cream:hover:bg-[#241E1A]/6 neon-green:hover:bg-[#00E676]/10 transition-colors"
               >
+                {/* Compact Cover Thumbnail (or Palette Monogram Fallback) */}
                 <div
-                  className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 border ${
-                    ttsStatus === 'playing'
-                      ? 'bg-[#8B5CF6]/25 border-[#A855F7]/70 text-[#DDD6FE] shadow-[0_0_12px_rgba(139,92,246,0.45)] cream:bg-[#7C3AED]/14 cream:border-[#7C3AED]/45 cream:text-[#6D28D9] cream:shadow-none neon-green:bg-[#00E676]/18 neon-green:border-[#00E676]/60 neon-green:text-[#00E676] neon-green:shadow-[0_0_12px_rgba(0,230,118,0.3)]'
-                      : 'bg-white/8 border-white/14 text-[#C4B5FD] cream:bg-[#F3EDE2]/90 cream:border-[#DDD0BC] cream:text-[#7C3AED] neon-green:bg-[#00E676]/10 neon-green:border-[#00E676]/28 neon-green:text-[#00E676]'
-                  }`}
+                  className="w-9 h-12 rounded-lg overflow-hidden shrink-0 border border-white/15 cream:border-[#D8CCB8] neon-green:border-[#00E676]/30 flex items-center justify-center relative"
+                  style={
+                    coverPalette
+                      ? {
+                          borderColor: `rgba(${coverPalette.primaryRgb}, ${
+                            appTheme === 'cream' ? 0.36 : 0.48
+                          })`,
+                          backgroundImage: !effectiveCoverSrc
+                            ? `linear-gradient(145deg, ${coverPalette.accentHex}, ${coverPalette.secondaryHex})`
+                            : undefined,
+                          boxShadow:
+                            appTheme === 'cream'
+                              ? `0 4px 10px rgba(${coverPalette.primaryRgb}, 0.22)`
+                              : `0 4px 12px rgba(${coverPalette.primaryRgb}, 0.34)`
+                        }
+                      : {
+                          backgroundImage: !effectiveCoverSrc
+                            ? appTheme === 'neon-green'
+                              ? 'linear-gradient(145deg, #00E676, #0F3827)'
+                              : 'linear-gradient(145deg, #7C3AED, #2E1065)'
+                            : undefined
+                        }
+                  }
                 >
-                  <Headphones className="w-4 h-4" aria-hidden="true" />
+                  {effectiveCoverSrc ? (
+                    <img
+                      src={effectiveCoverSrc}
+                      alt={bookTitle}
+                      referrerPolicy="no-referrer"
+                      onError={() => setCoverImgFailed(true)}
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <span className="font-brand-gothic text-sm font-bold text-white drop-shadow-sm select-none">
+                      {bookInitial}
+                    </span>
+                  )}
                 </div>
 
                 <div className="flex-1 min-w-0">
-                  <div className="text-xs font-semibold text-[#F1F5F9] cream:text-[#241E1A] neon-green:text-[#E8F3EC] truncate">
-                    {chapterTitle || bookTitle}
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="text-xs font-semibold text-[#F1F5F9] cream:text-[#241E1A] neon-green:text-[#E8F3EC] truncate">
+                      {chapterTitle || bookTitle}
+                    </span>
+                    <MinimalAudioWave
+                      state={waveState}
+                      rate={ttsRate}
+                      variant="mini"
+                      accentRgb={waveAccentRgb}
+                      secondaryRgb={waveSecondaryRgb}
+                      theme={appTheme}
+                      className="shrink-0"
+                    />
                   </div>
-                  <div className="text-[11px] text-[#94A3B8] cream:text-[#5C5147] neon-green:text-[#8AA696] tabular-nums flex items-center gap-1.5 truncate">
+                  <div className="text-[11px] text-[#94A3B8] cream:text-[#5C5147] neon-green:text-[#8AA696] tabular-nums flex items-center gap-1.5 truncate mt-0.5">
                     <span className="truncate max-w-[110px] sm:max-w-[160px] text-[#CBD5E1] cream:text-[#3E352D] neon-green:text-[#B8D2C3]">
                       {bookTitle}
                     </span>
@@ -805,23 +1031,61 @@ export function TtsPlayerSheet({
     );
   }
 
-  // Full Expanded Bottom Sheet Player
+  // Stage 2 (Standard Bottom Sheet) & Stage 3 (Full-Screen "Now Playing")
+  const expandPullProgress = !isNowPlaying && dragDy < 0 ? Math.min(1, Math.abs(dragDy) / 140) : 0;
+  const collapsePullProgress = isNowPlaying && dragDy > 0 ? Math.min(1, dragDy / 180) : 0;
+
+  const sheetTranslateY = !isNowPlaying
+    ? dragDy < 0
+      ? Math.round(dragDy * 0.45)
+      : Math.round(dragDy)
+    : Math.round(dragDy);
+
+  const dynamicTopRadiusPx = isNowPlaying
+    ? Math.round(collapsePullProgress * 24)
+    : Math.round(24 * (1 - expandPullProgress * 0.65));
+
+  const nowPlayingStatusLabel =
+    waveState === 'loading'
+      ? 'HAZIRLANIYOR'
+      : waveState === 'playing'
+      ? 'ŞİMDİ DİNLENİYOR'
+      : 'DURAKLATILDI';
+
   return (
     <>
       {wakeCheckOverlay}
       <div
         ref={sheetDialogRef}
-        className="fixed inset-0 z-40 bg-black/65 cream:bg-[#241E1A]/40 backdrop-blur-sm flex items-end justify-center"
-        onClick={onCollapse}
+        className={`fixed inset-0 z-40 flex items-end justify-center transition-colors duration-350 ${
+          isNowPlaying
+            ? 'bg-black/90 cream:bg-[#241E1A]/55 backdrop-blur-md'
+            : 'bg-black/65 cream:bg-[#241E1A]/40 backdrop-blur-sm'
+        }`}
+        style={
+          !isNowPlaying && expandPullProgress > 0
+            ? {
+                backgroundColor:
+                  appTheme === 'cream'
+                    ? `rgba(36, 30, 26, ${(0.40 + expandPullProgress * 0.16).toFixed(3)})`
+                    : `rgba(0, 0, 0, ${(0.65 + expandPullProgress * 0.25).toFixed(3)})`
+              }
+            : undefined
+        }
+        onClick={() => {
+          if (!isNowPlaying) onCollapse();
+        }}
         role="dialog"
         aria-modal="true"
-        aria-label="Oblivion Sesli Okuma Oynatıcı"
+        aria-label={isNowPlaying ? 'Şimdi Dinleniyor Tam Ekran Oynatıcı' : 'Oblivion Sesli Okuma Oynatıcı'}
       >
         <div
           onClick={(e) => e.stopPropagation()}
           style={{
-            transform: dragOffsetY > 0 ? `translateY(${dragOffsetY}px)` : undefined,
-            ...(coverPalette
+            transform: sheetTranslateY !== 0 ? `translate3d(0, ${sheetTranslateY}px, 0)` : undefined,
+            borderTopLeftRadius: `${dynamicTopRadiusPx}px`,
+            borderTopRightRadius: `${dynamicTopRadiusPx}px`,
+            ...(coverPalette && !isNowPlaying
               ? {
                   borderColor: `rgba(${coverPalette.primaryRgb}, ${
                     appTheme === 'cream' ? 0.30 : 0.42
@@ -835,67 +1099,138 @@ export function TtsPlayerSheet({
                 }
               : {})
           }}
-          className={`relative overflow-hidden max-h-[92dvh] flex flex-col w-full max-w-[640px] rounded-t-3xl border-t border-x px-5 pt-2 pb-[calc(20px+var(--safe-bottom))] transition-transform duration-150 ${
+          className={`relative overflow-hidden flex flex-col will-change-transform ${
+            isDragging
+              ? 'transition-none'
+              : isNowPlaying
+              ? 'transition-[transform,border-radius,height,max-width] duration-[380ms] ease-[cubic-bezier(0.22,1,0.36,1)]'
+              : 'transition-[transform,border-radius,height,max-width] duration-[320ms] ease-[cubic-bezier(0.22,1,0.36,1)]'
+          } ${
+            isNowPlaying
+              ? 'w-full max-w-none h-[100dvh] max-h-[100dvh] border-0 px-5 sm:px-8 pt-[calc(8px+var(--safe-top))] pb-[calc(20px+var(--safe-bottom))]'
+              : 'w-full max-w-[640px] max-h-[92dvh] border-t border-x px-5 pt-2 pb-[calc(20px+var(--safe-bottom))]'
+          } ${
             isOled
-              ? 'bg-[#09080E]/98 border-[#2A2442] shadow-[0_-12px_48px_rgba(139,92,246,0.22)]'
+              ? isNowPlaying
+                ? 'bg-[#000000]'
+                : 'bg-[#09080E]/98 border-[#2A2442] shadow-[0_-12px_48px_rgba(139,92,246,0.22)]'
+              : isNowPlaying
+              ? 'bg-gradient-to-b from-[#130F21] via-[#0B0914] to-[#08070D]'
               : 'bg-gradient-to-b from-[#12101E] via-[#0D0B16] to-[#09080E] border-[#8B5CF6]/40 shadow-[0_-16px_52px_rgba(139,92,246,0.28)]'
-          } cream:bg-none cream:bg-[#FBF7F0] cream:border-[#E2D8C8] cream:shadow-[0_-14px_42px_rgba(36,30,26,0.16)] neon-green:bg-none neon-green:bg-[#070C0A] neon-green:border-[#00E676]/30 neon-green:shadow-[0_-16px_48px_rgba(0,230,118,0.14)]`}
+          } cream:bg-none cream:bg-[#FBF7F0] cream:border-[#E2D8C8] ${
+            !isNowPlaying ? 'cream:shadow-[0_-14px_42px_rgba(36,30,26,0.16)]' : ''
+          } neon-green:bg-none neon-green:bg-[#070C0A] neon-green:border-[#00E676]/30 ${
+            !isNowPlaying ? 'neon-green:shadow-[0_-16px_48px_rgba(0,230,118,0.14)]' : ''
+          }`}
         >
-          {/* Dynamic Cover Ambient Glow (top half only, GPU opacity transition) */}
+          {/* Dynamic Cover Ambient Glow (OLED keeps lower half pure #000000 in Now Playing) */}
           <div
             aria-hidden="true"
-            className={`pointer-events-none absolute inset-x-0 top-0 h-[56%] z-0 rounded-t-3xl overflow-hidden transition-opacity duration-500 ease-out motion-reduce:transition-none ${
-              coverPalette ? 'opacity-100' : 'opacity-0'
-            }`}
+            className={`pointer-events-none absolute inset-x-0 top-0 z-0 overflow-hidden transition-opacity duration-500 ease-out motion-reduce:transition-none ${
+              isNowPlaying
+                ? isOled
+                  ? 'h-[60%]'
+                  : 'h-[76%]'
+                : 'h-[56%] rounded-t-3xl'
+            } ${coverPalette ? 'opacity-100' : 'opacity-0'}`}
             style={
               coverPalette
                 ? {
-                    backgroundImage: `radial-gradient(ellipse 82% 62% at 50% 4%, rgba(${coverPalette.primaryRgb}, ${sheetHaloOpacities.primary}), transparent 72%), radial-gradient(ellipse 62% 52% at 84% 28%, rgba(${coverPalette.secondaryRgb}, ${sheetHaloOpacities.secondary}), transparent 74%)`
+                    backgroundImage: isNowPlaying
+                      ? `radial-gradient(ellipse 88% 58% at 50% 8%, rgba(${coverPalette.primaryRgb}, ${sheetHaloOpacities.primary}), transparent 72%), radial-gradient(ellipse 68% 50% at 82% 34%, rgba(${coverPalette.secondaryRgb}, ${sheetHaloOpacities.secondary}), transparent 74%)`
+                      : `radial-gradient(ellipse 82% 62% at 50% 4%, rgba(${coverPalette.primaryRgb}, ${sheetHaloOpacities.primary}), transparent 72%), radial-gradient(ellipse 62% 52% at 84% 28%, rgba(${coverPalette.secondaryRgb}, ${sheetHaloOpacities.secondary}), transparent 74%)`
                   }
                 : undefined
             }
           />
 
-          {/* Draggable Handle Header */}
+          {/* Draggable Handle Header (Pull UP in Standard -> Now Playing, Pull DOWN -> previous tier) */}
           <div
             onPointerDown={handleSheetDragStart}
             onPointerMove={handleSheetDragMove}
             onPointerUp={handleSheetDragEnd}
             onPointerCancel={handleSheetDragCancel}
             onLostPointerCapture={handleSheetDragCancel}
-            className="relative z-10 shrink-0 touch-none py-2 cursor-grab active:cursor-grabbing flex flex-col items-center gap-2"
+            className={`relative z-10 shrink-0 touch-none select-none cursor-grab active:cursor-grabbing flex flex-col items-center gap-1.5 w-full ${
+              isNowPlaying ? 'max-w-[540px] mx-auto pt-1 pb-2' : 'py-1.5'
+            }`}
           >
-            <div
-              className="w-11 h-1.5 rounded-full bg-[#3A315C] cream:bg-[#D4C7B4] neon-green:bg-[#1E3B2D]"
-              style={
-                coverPalette
-                  ? {
-                      backgroundColor: `rgba(${coverPalette.primaryRgb}, ${
-                        appTheme === 'cream' ? 0.36 : 0.48
-                      })`
-                    }
-                  : undefined
+            {/* Generous touch target for drag handle pill + tap/keyboard toggle */}
+            <button
+              type="button"
+              data-sheet-handle-toggle="true"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  handleToggleNowPlayingMode();
+                }
+              }}
+              aria-label={
+                isNowPlaying
+                  ? 'Standart oynatıcı görünümüne dön'
+                  : 'Tam ekran Şimdi Dinleniyor görünümünü aç'
               }
-              aria-hidden="true"
-            />
-            <div className="w-full flex items-center justify-between">
+              title={isNowPlaying ? 'Standart görünüme dön' : 'Yukarı çek veya dokun: Tam ekran'}
+              className="w-28 min-h-[24px] -my-1 flex items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8B5CF6]/70"
+            >
+              <span
+                className="w-11 h-1.5 rounded-full bg-[#3A315C] cream:bg-[#D4C7B4] neon-green:bg-[#1E3B2D] transition-colors"
+                style={
+                  coverPalette
+                    ? {
+                        backgroundColor: `rgba(${coverPalette.primaryRgb}, ${
+                          appTheme === 'cream' ? 0.38 : 0.52
+                        })`
+                      }
+                    : undefined
+                }
+                aria-hidden="true"
+              />
+            </button>
+
+            <div className="w-full flex items-center justify-between min-h-[40px]">
               <button
                 type="button"
+                data-sheet-drag-ignore="true"
                 onPointerDown={(e) => e.stopPropagation()}
-                onClick={onCollapse}
-                aria-label="Oynatıcıyı küçült"
-                title="Mini oynatıcıya küçült"
-                className="min-h-[36px] min-w-[36px] rounded-full text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#1A172B] cream:text-[#6B6056] cream:hover:text-[#241E1A] cream:hover:bg-[#F3EDE2] neon-green:text-[#8AA696] neon-green:hover:text-[#E8F3EC] neon-green:hover:bg-[#13201A] flex items-center justify-center transition-colors"
+                onClick={() => {
+                  if (isNowPlaying) {
+                    setViewMode('standard');
+                  } else {
+                    onCollapse();
+                  }
+                }}
+                aria-label={isNowPlaying ? 'Standart oynatıcıya dön' : 'Oynatıcıyı küçült'}
+                title={isNowPlaying ? 'Standart Oynatıcıya Dön' : 'Mini oynatıcıya küçült'}
+                className="min-h-[40px] min-w-[40px] rounded-full text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#1A172B] cream:text-[#6B6056] cream:hover:text-[#241E1A] cream:hover:bg-[#F3EDE2] neon-green:text-[#8AA696] neon-green:hover:text-[#E8F3EC] neon-green:hover:bg-[#13201A] flex items-center justify-center transition-colors"
               >
                 <ChevronDown className="w-5 h-5" />
               </button>
 
-              <span className="text-[11px] font-medium tracking-wide text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696]">
-                Oblivion Sesli Okuma
-              </span>
+              {isNowPlaying ? (
+                <div className="inline-flex items-center gap-2 text-[11px] font-semibold tracking-[0.14em] uppercase text-[#CBD5E1] cream:text-[#4A3F35] neon-green:text-[#B8D2C3]">
+                  {waveState === 'playing' && (
+                    <span
+                      aria-hidden="true"
+                      className="w-1.5 h-1.5 rounded-full bg-[#A855F7] cream:bg-[#7C3AED] neon-green:bg-[#00E676] animate-pulse motion-reduce:animate-none"
+                      style={
+                        coverPalette
+                          ? { backgroundColor: coverPalette.accentHex }
+                          : undefined
+                      }
+                    />
+                  )}
+                  <span>{nowPlayingStatusLabel}</span>
+                </div>
+              ) : (
+                <span className="text-[11px] font-medium tracking-wide text-[#94A3B8] cream:text-[#6B6056] neon-green:text-[#8AA696]">
+                  Oblivion Sesli Okuma
+                </span>
+              )}
 
               <button
                 type="button"
+                data-sheet-drag-ignore="true"
                 data-wake-stop="true"
                 onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => {
@@ -905,90 +1240,232 @@ export function TtsPlayerSheet({
                 }}
                 aria-label="Sesli okumayı durdur"
                 title="Sesli Okumayı Durdur"
-                className="min-h-[36px] min-w-[36px] rounded-full text-[#94A3B8] hover:text-red-300 hover:bg-red-500/15 cream:text-[#6B6056] cream:hover:text-red-600 cream:hover:bg-red-500/10 neon-green:text-[#8AA696] neon-green:hover:text-red-300 neon-green:hover:bg-red-500/15 flex items-center justify-center transition-colors"
+                className="min-h-[40px] min-w-[40px] rounded-full text-[#94A3B8] hover:text-red-300 hover:bg-red-500/15 cream:text-[#6B6056] cream:hover:text-red-600 cream:hover:bg-red-500/10 neon-green:text-[#8AA696] neon-green:hover:text-red-300 neon-green:hover:bg-red-500/15 flex items-center justify-center transition-colors"
               >
                 <Square className="w-3.5 h-3.5 fill-current" />
               </button>
             </div>
           </div>
 
-          <div className="relative z-10 overflow-y-auto overscroll-contain -mx-1 px-1">
-          {/* Chapter Title & Book Badge */}
-          <div className="mt-1 mb-4 flex flex-col items-center text-center gap-2 px-2">
-            {effectiveCoverSrc && (
+          <div
+            data-sheet-drag-ignore="true"
+            className={`relative z-10 overflow-y-auto overscroll-contain -mx-1 px-1 ${
+              isNowPlaying
+                ? 'flex-1 w-full max-w-[520px] mx-auto flex flex-col justify-between gap-4 pt-1'
+                : ''
+            }`}
+          >
+          {/* Upper Showcase Block: Preserved Standard View vs Cinematic Now Playing View */}
+          {isNowPlaying ? (
+            <div className="flex flex-col items-center text-center gap-3.5 sm:gap-4 my-auto px-1">
+              {/* Hero 2:3 Cover Showcase */}
               <div
-                className="w-[68px] h-[100px] sm:w-[76px] sm:h-[112px] rounded-xl overflow-hidden border border-white/15 cream:border-[#D8CCB8] shrink-0 mb-1"
-                style={
-                  coverPalette
+                className={`relative aspect-[2/3] rounded-2xl overflow-hidden border border-white/18 cream:border-[#D8CCB8] neon-green:border-[#00E676]/28 shrink-0 transition-transform duration-500 ease-out motion-reduce:transform-none ${
+                  ttsStatus === 'playing' ? 'scale-[1.03]' : 'scale-[0.95]'
+                }`}
+                style={{
+                  height: 'clamp(168px, 28vh, 256px)',
+                  ...(coverPalette
                     ? {
                         borderColor: `rgba(${coverPalette.primaryRgb}, ${
-                          appTheme === 'cream' ? 0.36 : 0.46
+                          appTheme === 'cream' ? 0.36 : 0.50
                         })`,
                         boxShadow:
                           appTheme === 'cream'
-                            ? `0 12px 26px -5px rgba(${coverPalette.primaryRgb}, 0.38), 0 4px 10px rgba(36, 30, 26, 0.14)`
-                            : `0 14px 34px -4px rgba(${coverPalette.primaryRgb}, 0.46), 0 4px 12px rgba(0, 0, 0, 0.48)`
+                            ? `0 20px 44px -10px rgba(${coverPalette.primaryRgb}, 0.42), 0 10px 24px rgba(36, 30, 26, 0.14)`
+                            : `0 22px 48px -10px rgba(${coverPalette.primaryRgb}, 0.56), 0 10px 24px rgba(0, 0, 0, 0.42)`
                       }
                     : {
                         boxShadow:
                           appTheme === 'cream'
-                            ? '0 10px 24px rgba(36, 30, 26, 0.15)'
-                            : '0 10px 24px rgba(0, 0, 0, 0.48)'
-                      }
-                }
+                            ? '0 18px 40px -10px rgba(124, 58, 237, 0.25), 0 10px 24px rgba(36, 30, 26, 0.14)'
+                            : '0 22px 48px -10px rgba(139, 92, 246, 0.45), 0 10px 24px rgba(0, 0, 0, 0.48)'
+                      })
+                }}
               >
-                <img
-                  src={effectiveCoverSrc}
-                  alt={bookTitle}
-                  referrerPolicy="no-referrer"
-                  onError={() => setCoverImgFailed(true)}
-                  className="w-full h-full object-cover"
+                {effectiveCoverSrc ? (
+                  <img
+                    src={effectiveCoverSrc}
+                    alt={bookTitle}
+                    referrerPolicy="no-referrer"
+                    onError={() => setCoverImgFailed(true)}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <div
+                    className="w-full h-full flex flex-col items-center justify-center p-4 text-center relative"
+                    style={{
+                      backgroundImage: coverPalette
+                        ? `linear-gradient(150deg, ${coverPalette.accentHex} 0%, ${coverPalette.secondaryHex} 55%, rgba(9, 8, 14, 0.92) 100%)`
+                        : appTheme === 'neon-green'
+                        ? 'linear-gradient(150deg, #00E676 0%, #0D3324 60%, #06120D 100%)'
+                        : 'linear-gradient(150deg, #7C3AED 0%, #3B1678 58%, #0E0B1A 100%)'
+                    }}
+                  >
+                    <span className="font-brand-gothic text-5xl sm:text-6xl font-bold text-white/95 drop-shadow-[0_6px_18px_rgba(0,0,0,0.4)] select-none">
+                      {bookInitial}
+                    </span>
+                    <span className="mt-2.5 text-[11px] font-medium text-white/85 line-clamp-2 leading-snug px-1">
+                      {bookTitle}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {/* Chapter Title & Book Badge */}
+              <div className="w-full flex flex-col items-center gap-2 px-2">
+                <h2 className="font-brand-gothic text-lg sm:text-xl font-bold text-[#F1F5F9] cream:text-[#241E1A] neon-green:text-[#E8F3EC] leading-snug line-clamp-2 max-w-md">
+                  {chapterTitle || 'Bölüm'}
+                </h2>
+
+                <div className="flex flex-wrap items-center justify-center gap-2 max-w-full">
+                  {canOpenActiveBook && onOpenActiveBook ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onCollapse();
+                        onOpenActiveBook();
+                      }}
+                      title="Bu kitabın okuma ekranına git"
+                      className="inline-flex items-center gap-1.5 max-w-full px-3.5 py-1 rounded-full bg-[#8B5CF6]/15 hover:bg-[#8B5CF6]/25 border border-[#8B5CF6]/50 text-[#DDD6FE] cream:bg-[#7C3AED]/10 cream:hover:bg-[#7C3AED]/16 cream:border-[#7C3AED]/35 cream:text-[#5B21B6] cream:shadow-none neon-green:bg-[#00E676]/12 neon-green:hover:bg-[#00E676]/20 neon-green:border-[#00E676]/40 neon-green:text-[#E8F3EC] text-xs font-medium transition-colors"
+                    >
+                      <Headphones className="w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0" aria-hidden="true" />
+                      <span className="truncate">{bookTitle}</span>
+                      <BookOpen className="w-3 h-3 text-[#C4B5FD] cream:text-[#7C3AED] neon-green:text-[#2DD4BF] shrink-0 ml-0.5" aria-hidden="true" />
+                    </button>
+                  ) : (
+                    <div className="inline-flex items-center gap-1.5 max-w-full px-3.5 py-1 rounded-full bg-[#8B5CF6]/12 border border-[#8B5CF6]/50 text-[#DDD6FE] cream:bg-[#7C3AED]/10 cream:border-[#7C3AED]/35 cream:text-[#5B21B6] cream:shadow-none neon-green:bg-[#00E676]/12 neon-green:border-[#00E676]/40 neon-green:text-[#E8F3EC] text-xs font-medium">
+                      <Headphones className="w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0" aria-hidden="true" />
+                      <span className="truncate">{bookTitle}</span>
+                    </div>
+                  )}
+
+                  {viewingBookTitle && onSwitchToViewingBook && (
+                    <button
+                      type="button"
+                      onClick={onSwitchToViewingBook}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#1A172B] hover:bg-[#24203B] cream:bg-[#F3EDE2] cream:hover:bg-[#EAE0D0] neon-green:bg-[#0E1713] neon-green:hover:bg-[#13201A] border border-[#2A2442] cream:border-[#D8CCB8] neon-green:border-[#00E676]/25 text-[11px] font-medium text-[#CBD5E1] cream:text-[#241E1A] neon-green:text-[#E8F3EC] transition-colors"
+                    >
+                      <span>Açık kitaba geç: {viewingBookTitle}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Minimal Hero Audio Wave */}
+              <div className="flex items-center justify-center py-0.5">
+                <MinimalAudioWave
+                  state={waveState}
+                  rate={ttsRate}
+                  variant="hero"
+                  accentRgb={waveAccentRgb}
+                  secondaryRgb={waveSecondaryRgb}
+                  theme={appTheme}
                 />
               </div>
-            )}
 
-            <h2 className="font-brand-gothic text-base sm:text-lg font-bold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] leading-snug line-clamp-2 max-w-md">
-              {chapterTitle || 'Bölüm'}
-            </h2>
-
-            <div className="flex flex-wrap items-center justify-center gap-2 max-w-full">
-              {canOpenActiveBook && onOpenActiveBook ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onCollapse();
-                    onOpenActiveBook();
-                  }}
-                  title="Bu kitabın okuma ekranına git"
-                  className="inline-flex items-center gap-1.5 max-w-full px-3.5 py-1 rounded-full bg-[#8B5CF6]/15 hover:bg-[#8B5CF6]/25 border border-[#8B5CF6]/50 text-[#DDD6FE] cream:bg-[#7C3AED]/10 cream:hover:bg-[#7C3AED]/16 cream:border-[#7C3AED]/35 cream:text-[#5B21B6] cream:shadow-none neon-green:bg-[#00E676]/12 neon-green:hover:bg-[#00E676]/20 neon-green:border-[#00E676]/40 neon-green:text-[#E8F3EC] neon-green:shadow-[0_0_16px_rgba(0,230,118,0.12)] text-xs font-medium shadow-[0_0_16px_rgba(139,92,246,0.16)] transition-colors"
+              {/* Lyrics-Style Live Sentence Strip */}
+              {currentSentenceText && (
+                <div
+                  aria-live="polite"
+                  className="w-full max-w-[440px] px-3.5 py-2.5 rounded-2xl border bg-white/[0.04] border-white/10 cream:bg-[#F3ECE0]/85 cream:border-[#E2D8C8] neon-green:bg-[#0E1713]/75 neon-green:border-[#00E676]/20"
+                  style={
+                    coverPalette
+                      ? {
+                          borderColor: `rgba(${coverPalette.primaryRgb}, ${
+                            appTheme === 'cream' ? 0.24 : 0.26
+                          })`
+                        }
+                      : undefined
+                  }
                 >
-                  <Headphones className="w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0" aria-hidden="true" />
-                  <span className="truncate">{bookTitle}</span>
-                  <BookOpen className="w-3 h-3 text-[#C4B5FD] cream:text-[#7C3AED] neon-green:text-[#2DD4BF] shrink-0 ml-0.5" aria-hidden="true" />
-                </button>
-              ) : (
-                <div className="inline-flex items-center gap-1.5 max-w-full px-3.5 py-1 rounded-full bg-[#8B5CF6]/12 border border-[#8B5CF6]/50 text-[#DDD6FE] cream:bg-[#7C3AED]/10 cream:border-[#7C3AED]/35 cream:text-[#5B21B6] cream:shadow-none neon-green:bg-[#00E676]/12 neon-green:border-[#00E676]/40 neon-green:text-[#E8F3EC] neon-green:shadow-[0_0_16px_rgba(0,230,118,0.12)] text-xs font-medium shadow-[0_0_16px_rgba(139,92,246,0.16)]">
-                  <Headphones className="w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0" aria-hidden="true" />
-                  <span className="truncate">{bookTitle}</span>
+                  <p className="text-xs sm:text-[13px] leading-relaxed font-reader-serif text-[#E2E8F0]/92 cream:text-[#2E2620] neon-green:text-[#DCF2E5] line-clamp-2 text-center">
+                    “{currentSentenceText}”
+                  </p>
+                </div>
+              )}
+            </div>
+          ) : (
+            /* Standard Compact Header (100% Preserved Default View) */
+            <div className="mt-1 mb-4 flex flex-col items-center text-center gap-2 px-2">
+              {effectiveCoverSrc && (
+                <div
+                  className="w-[68px] h-[100px] sm:w-[76px] sm:h-[112px] rounded-xl overflow-hidden border border-white/15 cream:border-[#D8CCB8] shrink-0 mb-1"
+                  style={
+                    coverPalette
+                      ? {
+                          borderColor: `rgba(${coverPalette.primaryRgb}, ${
+                            appTheme === 'cream' ? 0.36 : 0.46
+                          })`,
+                          boxShadow:
+                            appTheme === 'cream'
+                              ? `0 12px 26px -5px rgba(${coverPalette.primaryRgb}, 0.38), 0 4px 10px rgba(36, 30, 26, 0.14)`
+                              : `0 14px 34px -4px rgba(${coverPalette.primaryRgb}, 0.46), 0 4px 12px rgba(0, 0, 0, 0.48)`
+                        }
+                      : {
+                          boxShadow:
+                            appTheme === 'cream'
+                              ? '0 10px 24px rgba(36, 30, 26, 0.15)'
+                              : '0 10px 24px rgba(0, 0, 0, 0.48)'
+                        }
+                  }
+                >
+                  <img
+                    src={effectiveCoverSrc}
+                    alt={bookTitle}
+                    referrerPolicy="no-referrer"
+                    onError={() => setCoverImgFailed(true)}
+                    className="w-full h-full object-cover"
+                  />
                 </div>
               )}
 
-              {viewingBookTitle && onSwitchToViewingBook && (
-                <button
-                  type="button"
-                  onClick={onSwitchToViewingBook}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#1A172B] hover:bg-[#24203B] cream:bg-[#F3EDE2] cream:hover:bg-[#EAE0D0] neon-green:bg-[#0E1713] neon-green:hover:bg-[#13201A] border border-[#2A2442] cream:border-[#D8CCB8] neon-green:border-[#00E676]/25 text-[11px] font-medium text-[#CBD5E1] cream:text-[#241E1A] neon-green:text-[#E8F3EC] transition-colors"
-                >
-                  <span>Açık kitaba geç: {viewingBookTitle}</span>
-                </button>
-              )}
-            </div>
-          </div>
+              <h2 className="font-brand-gothic text-base sm:text-lg font-bold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC] leading-snug line-clamp-2 max-w-md">
+                {chapterTitle || 'Bölüm'}
+              </h2>
 
+              <div className="flex flex-wrap items-center justify-center gap-2 max-w-full">
+                {canOpenActiveBook && onOpenActiveBook ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onCollapse();
+                      onOpenActiveBook();
+                    }}
+                    title="Bu kitabın okuma ekranına git"
+                    className="inline-flex items-center gap-1.5 max-w-full px-3.5 py-1 rounded-full bg-[#8B5CF6]/15 hover:bg-[#8B5CF6]/25 border border-[#8B5CF6]/50 text-[#DDD6FE] cream:bg-[#7C3AED]/10 cream:hover:bg-[#7C3AED]/16 cream:border-[#7C3AED]/35 cream:text-[#5B21B6] cream:shadow-none neon-green:bg-[#00E676]/12 neon-green:hover:bg-[#00E676]/20 neon-green:border-[#00E676]/40 neon-green:text-[#E8F3EC] neon-green:shadow-[0_0_16px_rgba(0,230,118,0.12)] text-xs font-medium shadow-[0_0_16px_rgba(139,92,246,0.16)] transition-colors"
+                  >
+                    <Headphones className="w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0" aria-hidden="true" />
+                    <span className="truncate">{bookTitle}</span>
+                    <BookOpen className="w-3 h-3 text-[#C4B5FD] cream:text-[#7C3AED] neon-green:text-[#2DD4BF] shrink-0 ml-0.5" aria-hidden="true" />
+                  </button>
+                ) : (
+                  <div className="inline-flex items-center gap-1.5 max-w-full px-3.5 py-1 rounded-full bg-[#8B5CF6]/12 border border-[#8B5CF6]/50 text-[#DDD6FE] cream:bg-[#7C3AED]/10 cream:border-[#7C3AED]/35 cream:text-[#5B21B6] cream:shadow-none neon-green:bg-[#00E676]/12 neon-green:border-[#00E676]/40 neon-green:text-[#E8F3EC] neon-green:shadow-[0_0_16px_rgba(0,230,118,0.12)] text-xs font-medium shadow-[0_0_16px_rgba(139,92,246,0.16)]">
+                    <Headphones className="w-3.5 h-3.5 text-[#A855F7] cream:text-[#7C3AED] neon-green:text-[#00E676] shrink-0" aria-hidden="true" />
+                    <span className="truncate">{bookTitle}</span>
+                  </div>
+                )}
+
+                {viewingBookTitle && onSwitchToViewingBook && (
+                  <button
+                    type="button"
+                    onClick={onSwitchToViewingBook}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#1A172B] hover:bg-[#24203B] cream:bg-[#F3EDE2] cream:hover:bg-[#EAE0D0] neon-green:bg-[#0E1713] neon-green:hover:bg-[#13201A] border border-[#2A2442] cream:border-[#D8CCB8] neon-green:border-[#00E676]/25 text-[11px] font-medium text-[#CBD5E1] cream:text-[#241E1A] neon-green:text-[#E8F3EC] transition-colors"
+                  >
+                    <span>Açık kitaba geç: {viewingBookTitle}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Shared Controls Dock (Preserves all slider, transport, sleep check, speed, and options state across transitions) */}
+          <div className={isNowPlaying ? 'w-full shrink-0' : ''}>
           {/* Seek Bar */}
           <div className="mb-5 space-y-1.5">
             <div
               ref={trackRef}
+              data-sheet-drag-ignore="true"
               role="slider"
               tabIndex={0}
               aria-label="Bölüm içi okuma konumu"
@@ -1260,6 +1737,7 @@ export function TtsPlayerSheet({
             >
               <MoreHorizontal className="w-5 h-5" />
             </button>
+          </div>
           </div>
           </div>
         </div>

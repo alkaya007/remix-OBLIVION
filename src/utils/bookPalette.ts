@@ -93,9 +93,12 @@ export interface RawExtractedHsl {
 export interface DynamicBookPalette {
   primaryRgb: string;
   secondaryRgb: string;
+  vividPrimaryRgb: string;
+  vividSecondaryRgb: string;
   accentHex: string;
   secondaryHex: string;
   softTextHex: string;
+  sysTextHex: string;
   accentContrastHex: string;
   isFallback: boolean;
 }
@@ -453,9 +456,12 @@ export function buildThemedPalette(
 
   let haloPrimaryRgb: [number, number, number];
   let haloSecondaryRgb: [number, number, number];
+  let vividPrimaryRgbTuple: [number, number, number];
+  let vividSecondaryRgbTuple: [number, number, number];
   let accentRgb: [number, number, number];
   let secondaryAccentRgb: [number, number, number];
   let softTextRgb: [number, number, number];
+  let sysTextRgb: [number, number, number];
 
   switch (theme) {
     case 'cream': {
@@ -469,6 +475,17 @@ export function buildThemedPalette(
         sourceSecondary.h,
         clamp(sourceSecondary.s, 0.44, 0.64),
         clamp(sourceSecondary.l, 0.54, 0.64)
+      );
+      // Rich jewel-ink HUD tone so System Boxes stay crisp and vibrant on warm parchment
+      vividPrimaryRgbTuple = hslToRgb(
+        sourcePrimary.h,
+        clamp(sourcePrimary.s * 1.15, 0.62, 0.82),
+        clamp(sourcePrimary.l, 0.34, 0.44)
+      );
+      vividSecondaryRgbTuple = hslToRgb(
+        sourceSecondary.h,
+        clamp(sourceSecondary.s * 1.1, 0.58, 0.78),
+        clamp(sourceSecondary.l, 0.36, 0.46)
       );
       accentRgb = hslToRgb(
         sourcePrimary.h,
@@ -485,6 +502,11 @@ export function buildThemedPalette(
         clamp(sourcePrimary.s, 0.42, 0.64),
         clamp(sourcePrimary.l, 0.32, 0.40)
       );
+      sysTextRgb = hslToRgb(
+        sourcePrimary.h,
+        clamp(sourcePrimary.s * 1.12, 0.58, 0.78),
+        clamp(sourcePrimary.l, 0.28, 0.36)
+      );
       break;
     }
     case 'oled': {
@@ -498,12 +520,27 @@ export function buildThemedPalette(
         clamp(sourceSecondary.s, 0.46, 0.72),
         clamp(sourceSecondary.l, 0.42, 0.56)
       );
+      vividPrimaryRgbTuple = hslToRgb(
+        sourcePrimary.h,
+        clamp(sourcePrimary.s * 1.2, 0.72, 0.92),
+        clamp(sourcePrimary.l, 0.54, 0.64)
+      );
+      vividSecondaryRgbTuple = hslToRgb(
+        sourceSecondary.h,
+        clamp(sourceSecondary.s * 1.15, 0.66, 0.88),
+        clamp(sourceSecondary.l, 0.50, 0.62)
+      );
       accentRgb = haloPrimaryRgb;
       secondaryAccentRgb = haloSecondaryRgb;
       softTextRgb = hslToRgb(
         sourcePrimary.h,
         clamp(sourcePrimary.s, 0.58, 0.76),
         clamp(sourcePrimary.l, 0.78, 0.86)
+      );
+      sysTextRgb = hslToRgb(
+        sourcePrimary.h,
+        clamp(sourcePrimary.s * 1.12, 0.72, 0.90),
+        clamp(sourcePrimary.l, 0.82, 0.88)
       );
       break;
     }
@@ -518,12 +555,27 @@ export function buildThemedPalette(
         clamp(sourceSecondary.s, 0.48, 0.74),
         clamp(sourceSecondary.l, 0.42, 0.54)
       );
+      vividPrimaryRgbTuple = hslToRgb(
+        sourcePrimary.h,
+        clamp(sourcePrimary.s * 1.2, 0.72, 0.92),
+        clamp(sourcePrimary.l, 0.54, 0.64)
+      );
+      vividSecondaryRgbTuple = hslToRgb(
+        sourceSecondary.h,
+        clamp(sourceSecondary.s * 1.15, 0.68, 0.88),
+        clamp(sourceSecondary.l, 0.50, 0.62)
+      );
       accentRgb = haloPrimaryRgb;
       secondaryAccentRgb = haloSecondaryRgb;
       softTextRgb = hslToRgb(
         sourcePrimary.h,
         clamp(sourcePrimary.s, 0.58, 0.78),
         clamp(sourcePrimary.l, 0.76, 0.84)
+      );
+      sysTextRgb = hslToRgb(
+        sourcePrimary.h,
+        clamp(sourcePrimary.s * 1.12, 0.72, 0.90),
+        clamp(sourcePrimary.l, 0.80, 0.88)
       );
       break;
     }
@@ -539,12 +591,27 @@ export function buildThemedPalette(
         clamp(sourceSecondary.s, 0.48, 0.76),
         clamp(sourceSecondary.l, 0.44, 0.58)
       );
+      vividPrimaryRgbTuple = hslToRgb(
+        sourcePrimary.h,
+        clamp(sourcePrimary.s * 1.2, 0.72, 0.92),
+        clamp(sourcePrimary.l, 0.54, 0.64)
+      );
+      vividSecondaryRgbTuple = hslToRgb(
+        sourceSecondary.h,
+        clamp(sourceSecondary.s * 1.15, 0.68, 0.88),
+        clamp(sourceSecondary.l, 0.50, 0.62)
+      );
       accentRgb = haloPrimaryRgb;
       secondaryAccentRgb = haloSecondaryRgb;
       softTextRgb = hslToRgb(
         sourcePrimary.h,
         clamp(sourcePrimary.s, 0.58, 0.80),
         clamp(sourcePrimary.l, 0.76, 0.84)
+      );
+      sysTextRgb = hslToRgb(
+        sourcePrimary.h,
+        clamp(sourcePrimary.s * 1.12, 0.72, 0.90),
+        clamp(sourcePrimary.l, 0.80, 0.88)
       );
       break;
     }
@@ -556,6 +623,8 @@ export function buildThemedPalette(
   return {
     primaryRgb: rgbString(haloPrimaryRgb),
     secondaryRgb: rgbString(haloSecondaryRgb),
+    vividPrimaryRgb: rgbString(vividPrimaryRgbTuple),
+    vividSecondaryRgb: rgbString(vividSecondaryRgbTuple),
     accentHex: rgbToHex(accentRgb[0], accentRgb[1], accentRgb[2]),
     secondaryHex: rgbToHex(
       secondaryAccentRgb[0],
@@ -563,6 +632,7 @@ export function buildThemedPalette(
       secondaryAccentRgb[2]
     ),
     softTextHex: rgbToHex(softTextRgb[0], softTextRgb[1], softTextRgb[2]),
+    sysTextHex: rgbToHex(sysTextRgb[0], sysTextRgb[1], sysTextRgb[2]),
     accentContrastHex,
     isFallback
   };

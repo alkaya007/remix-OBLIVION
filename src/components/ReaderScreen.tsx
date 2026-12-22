@@ -1,4 +1,12 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties
+} from 'react';
 import {
   AlignJustify,
   AlignLeft,
@@ -92,6 +100,12 @@ import {
   useReaderTypography,
   type ReaderMarginPreset
 } from '../utils/readerTypography';
+import { useBookCoverPalette } from '../utils/bookPalette';
+import {
+  decorateSystemBoxesInHtml,
+  setSystemBoxEnabled,
+  useSystemBoxEnabled
+} from '../utils/systemBox';
 import { useAppTheme, type AppTheme } from '../utils/theme';
 import { useBookCoverUrl } from '../utils/useBookCoverUrl';
 import { BookSearchModal } from './BookSearchModal';
@@ -399,6 +413,11 @@ export function ReaderScreen({
   const [readerTheme, setAppTheme] = useAppTheme();
   const typography = useReaderTypography();
   const isTypographyDefault = isDefaultReaderTypography(typography);
+  const systemBoxEnabled = useSystemBoxEnabled();
+  const systemBoxPalette = useBookCoverPalette(resolvedCoverUrl, readerTheme, {
+    enabled: systemBoxEnabled,
+    seedTitle: book.title
+  });
   const [useSerif, setUseSerif] = useState<boolean>(() => {
     try {
       return localStorage.getItem(FONT_FAMILY_KEY) !== 'sans';
@@ -1108,13 +1127,34 @@ export function ReaderScreen({
   const displayedTitle =
     showInstantTranslation && instantTitle ? instantTitle : chapterTitle;
 
-  const renderedChapterHtml =
+  const rawRenderedChapterHtml =
     showInstantTranslation && instantHtml ? instantHtml : chapterHtml;
+
+  const renderedChapterHtml = useMemo(
+    () =>
+      systemBoxEnabled
+        ? decorateSystemBoxesInHtml(rawRenderedChapterHtml)
+        : rawRenderedChapterHtml,
+    [rawRenderedChapterHtml, systemBoxEnabled]
+  );
 
   const renderedChapterHtmlObj = useMemo(
     () => ({ __html: renderedChapterHtml }),
     [renderedChapterHtml]
   );
+
+  const readerArticleStyle = useMemo<CSSProperties>(() => {
+    const styleObj: Record<string, string> = {
+      fontSize: `${fontSize}px`
+    };
+    if (systemBoxEnabled && systemBoxPalette) {
+      styleObj['--sys-rgb'] = systemBoxPalette.vividPrimaryRgb;
+      styleObj['--sys-rgb-2'] = systemBoxPalette.vividSecondaryRgb;
+      styleObj['--sys-accent'] = systemBoxPalette.accentHex;
+      styleObj['--sys-text'] = systemBoxPalette.sysTextHex;
+    }
+    return styleObj as CSSProperties;
+  }, [fontSize, systemBoxEnabled, systemBoxPalette]);
 
   const shouldComputeParallel = parallelViewEnabled || translateMenuOpen;
   const needsSavedOriginal =
@@ -3567,6 +3607,45 @@ export function ReaderScreen({
 
               <div className="border-t border-[#2A2442]/80 cream:border-[#E2D8C8] neon-green:border-[#00E676]/20" />
 
+              {/* 4.5 Sistem Kutusu Görselleştirme */}
+              <div className="space-y-1" data-swipe-ignore="true">
+                <button
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={systemBoxEnabled}
+                  data-swipe-ignore="true"
+                  onClick={() => setSystemBoxEnabled(!systemBoxEnabled)}
+                  className="w-full min-h-[48px] px-2.5 py-2 rounded-xl flex items-center justify-between gap-2.5 text-left bg-[#0B0A12] cream:bg-[#F3ECE0] neon-green:bg-[#0A110E] border border-[#2A2442] cream:border-[#E2D8C8] neon-green:border-[#00E676]/20 hover:border-[#8B5CF6]/50 cream:hover:border-[#7C3AED]/45 neon-green:hover:border-[#00E676]/50 transition-colors"
+                >
+                  <span className="min-w-0 flex-1 space-y-0.5">
+                    <span className="block text-xs font-semibold text-[#E2E8F0] cream:text-[#241E1A] neon-green:text-[#E8F3EC]">
+                      Sistem Kutusu Görselleştirme
+                    </span>
+                    <span className="block text-[10.5px] leading-snug text-[#94A3B8] cream:text-[#6B5F55] neon-green:text-[#8AA696]">
+                      LitRPG [Sistem] ve durum pencerelerini keskin HUD kartlarına dönüştürür.
+                    </span>
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                      systemBoxEnabled
+                        ? 'bg-[#8B5CF6] border-[#A855F7] cream:bg-[#7C3AED] cream:border-[#6D28D9] neon-green:bg-[#00E676] neon-green:border-[#00E676]'
+                        : 'bg-[#1A172B] border-[#332C50] cream:bg-[#DDD0BC] cream:border-[#C8B9A3] neon-green:bg-[#13201A] neon-green:border-[#1E362B]'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3.5 w-3.5 rounded-full shadow-sm transition-transform ${
+                        systemBoxEnabled
+                          ? 'translate-x-4 bg-white neon-green:bg-[#04130B]'
+                          : 'translate-x-0.5 bg-white neon-green:bg-[#8AA696]'
+                      }`}
+                    />
+                  </span>
+                </button>
+              </div>
+
+              <div className="border-t border-[#2A2442]/80 cream:border-[#E2D8C8] neon-green:border-[#00E676]/20" />
+
               {/* 5. İlerleme & Kurtarma */}
               <div className="space-y-1">
                 <div className="px-2 text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8] cream:text-[#6B5F55]">
@@ -3822,7 +3901,7 @@ export function ReaderScreen({
           ref={contentRef}
           lang="tr"
           data-align={typography.textAlign}
-          style={{ fontSize: `${fontSize}px` }}
+          style={readerArticleStyle}
           onPointerDown={handleArticlePointerDown}
           onPointerMove={handleArticlePointerMove}
           onPointerUp={cancelLongPress}

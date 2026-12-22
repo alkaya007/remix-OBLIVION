@@ -4,10 +4,12 @@ import {
   resetDynamicAtmosphereSetting
 } from './bookPalette';
 import { resetReaderTypography } from './readerTypography';
+import { SYSTEM_BOX_STORAGE_KEY, resetSystemBoxSetting } from './systemBox';
 
 const SETTINGS_STORAGE_KEYS = [
   'oblivion_reader_theme',
   DYNAMIC_ATMOSPHERE_STORAGE_KEY,
+  SYSTEM_BOX_STORAGE_KEY,
   'oblivion_reader_typography_v1',
   'oblivion_library_sort_v1',
   'fenrir_reader_font_family',
@@ -56,6 +58,7 @@ export function resetAllAppSettings(options?: { clearApiKeys?: boolean }): void 
 
   resetReaderTypography();
   resetDynamicAtmosphereSetting();
+  resetSystemBoxSetting();
 
   try {
     if (options?.clearApiKeys) {

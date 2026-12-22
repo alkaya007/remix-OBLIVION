@@ -439,6 +439,380 @@ html[data-theme="cream"] .reader-content .oblivion-hl-emerald {
   animation: oblivionJumpFlash 1.7s ease-out;
 }
 
+/* ============================================================================
+   LitRPG / System Box HUD Visualization (Sharp Modern 4-Theme Cover-Reactive)
+   ============================================================================ */
+
+.reader-content {
+  --sys-rgb: 158, 108, 255;
+  --sys-rgb-2: 192, 112, 255;
+  --sys-accent: #9e6cff;
+  --sys-text: #ddd0ff;
+}
+
+html[data-theme="cream"] .reader-content {
+  --sys-rgb: 109, 40, 217;
+  --sys-rgb-2: 124, 58, 237;
+  --sys-accent: #6d28d9;
+  --sys-text: #4c1d95;
+}
+
+html[data-theme="neon-green"] .reader-content {
+  --sys-rgb: 0, 230, 118;
+  --sys-rgb-2: 45, 212, 191;
+  --sys-accent: #00e676;
+  --sys-text: #7ef9c0;
+}
+
+.reader-content p[data-sys-box] {
+  position: relative;
+  display: block;
+  border-radius: 2px;
+  text-align: left !important;
+  text-indent: 0 !important;
+  hyphens: none !important;
+  -webkit-hyphens: none !important;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.62;
+  color: #eef2ff;
+  border-left: 3.5px solid rgb(var(--sys-rgb));
+  border-right: 1.5px solid rgba(var(--sys-rgb), 0.72);
+  border-top: 1.5px solid rgba(var(--sys-rgb), 0.72);
+  border-bottom: 1.5px solid rgba(var(--sys-rgb), 0.72);
+  background-color: #110f1d;
+  background-image:
+    repeating-linear-gradient(
+      0deg,
+      rgba(var(--sys-rgb), 0.035) 0px,
+      rgba(var(--sys-rgb), 0.035) 1px,
+      transparent 1px,
+      transparent 4px
+    ),
+    linear-gradient(
+      135deg,
+      rgba(var(--sys-rgb), 0.24) 0%,
+      rgba(var(--sys-rgb-2), 0.12) 55%,
+      rgba(14, 12, 26, 0.96) 100%
+    );
+  box-shadow:
+    0 0 22px -4px rgba(var(--sys-rgb), 0.42),
+    0 8px 24px -10px rgba(0, 0, 0, 0.55),
+    inset 0 0 18px rgba(var(--sys-rgb), 0.14);
+}
+
+/* Seamless Multi-Paragraph HUD Grouping */
+.reader-content p[data-sys-box="single"] {
+  margin-top: 1.4em;
+  margin-bottom: 1.4em;
+  padding: 14px 16px 14px 18px;
+}
+
+.reader-content p[data-sys-box="start"] {
+  margin-top: 1.4em;
+  margin-bottom: 0;
+  padding: 14px 16px 8px 18px;
+  border-bottom: none;
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+  box-shadow:
+    0 -4px 20px -6px rgba(var(--sys-rgb), 0.36),
+    inset 0 10px 18px -10px rgba(var(--sys-rgb), 0.18),
+    inset 10px 0 16px -10px rgba(var(--sys-rgb), 0.16),
+    inset -10px 0 16px -10px rgba(var(--sys-rgb), 0.12);
+}
+
+.reader-content p[data-sys-box="mid"] {
+  margin-top: 0;
+  margin-bottom: 0;
+  padding: 5px 16px 5px 18px;
+  border-top: none;
+  border-bottom: none;
+  border-radius: 0;
+  box-shadow:
+    inset 10px 0 16px -10px rgba(var(--sys-rgb), 0.16),
+    inset -10px 0 16px -10px rgba(var(--sys-rgb), 0.12);
+}
+
+.reader-content p[data-sys-box="end"] {
+  margin-top: 0;
+  margin-bottom: 1.4em;
+  padding: 8px 16px 14px 18px;
+  border-top: none;
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+  box-shadow:
+    0 8px 22px -6px rgba(var(--sys-rgb), 0.34),
+    0 10px 24px -12px rgba(0, 0, 0, 0.52),
+    inset 0 -10px 18px -10px rgba(var(--sys-rgb), 0.16),
+    inset 10px 0 16px -10px rgba(var(--sys-rgb), 0.16),
+    inset -10px 0 16px -10px rgba(var(--sys-rgb), 0.12);
+}
+
+/* Parallel view interleaved original block compatibility */
+.reader-content p[data-sys-box][data-parallel-tightened="true"] {
+  border-bottom: 1px solid rgba(var(--sys-rgb), 0.42);
+}
+
+/* Pure-CSS Sharp HUD Corner Brackets (Zero Extra DOM) */
+.reader-content p[data-sys-box="single"]::before,
+.reader-content p[data-sys-box="start"]::before {
+  content: '';
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 10px;
+  height: 10px;
+  border-top: 2px solid rgb(var(--sys-rgb));
+  border-right: 2px solid rgb(var(--sys-rgb));
+  pointer-events: none;
+}
+
+.reader-content p[data-sys-box="single"]::after,
+.reader-content p[data-sys-box="end"]::after {
+  content: '';
+  position: absolute;
+  bottom: 4px;
+  right: 4px;
+  width: 10px;
+  height: 10px;
+  border-bottom: 2px solid rgb(var(--sys-rgb));
+  border-right: 2px solid rgb(var(--sys-rgb));
+  pointer-events: none;
+}
+
+/* Header & Key-Value Typography inside HUD */
+.reader-content p[data-sys-box][data-sys-role="header"] {
+  letter-spacing: 0.06em;
+  font-weight: 700;
+  color: var(--sys-text);
+}
+
+.reader-content p[data-sys-box="start"][data-sys-role="header"] {
+  border-bottom: 1px solid rgba(var(--sys-rgb), 0.36);
+  padding-bottom: 9px;
+}
+
+.reader-content p[data-sys-box="start"][data-sys-role="header"] + p[data-sys-box] {
+  padding-top: 9px;
+}
+
+.reader-content p[data-sys-box] .sys-kv-key {
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--sys-text);
+}
+
+/* OLED Pure Black Theme Variant */
+html[data-theme="oled"] .reader-content p[data-sys-box] {
+  color: #f8fafc;
+  border-right-color: rgba(var(--sys-rgb), 0.85);
+  border-top-color: rgba(var(--sys-rgb), 0.85);
+  border-bottom-color: rgba(var(--sys-rgb), 0.85);
+  background-color: #040407;
+  background-image:
+    repeating-linear-gradient(
+      0deg,
+      rgba(var(--sys-rgb), 0.04) 0px,
+      rgba(var(--sys-rgb), 0.04) 1px,
+      transparent 1px,
+      transparent 4px
+    ),
+    linear-gradient(
+      135deg,
+      rgba(var(--sys-rgb), 0.16) 0%,
+      rgba(var(--sys-rgb-2), 0.08) 55%,
+      rgba(4, 4, 7, 0.98) 100%
+    );
+}
+
+html[data-theme="oled"] .reader-content p[data-sys-box="single"] {
+  box-shadow:
+    0 0 22px -4px rgba(var(--sys-rgb), 0.38),
+    inset 0 0 18px rgba(var(--sys-rgb), 0.13);
+}
+
+/* Cream / Paper Theme Variant */
+html[data-theme="cream"] .reader-content p[data-sys-box] {
+  color: #1c1714;
+  border-left-color: rgb(var(--sys-rgb));
+  border-right-color: rgba(var(--sys-rgb), 0.72);
+  border-top-color: rgba(var(--sys-rgb), 0.72);
+  border-bottom-color: rgba(var(--sys-rgb), 0.72);
+  background-color: #f7f0e4;
+  background-image:
+    repeating-linear-gradient(
+      0deg,
+      rgba(var(--sys-rgb), 0.03) 0px,
+      rgba(var(--sys-rgb), 0.03) 1px,
+      transparent 1px,
+      transparent 4px
+    ),
+    linear-gradient(
+      135deg,
+      rgba(var(--sys-rgb), 0.14) 0%,
+      rgba(var(--sys-rgb-2), 0.07) 58%,
+      rgba(248, 242, 231, 0.98) 100%
+    );
+}
+
+html[data-theme="cream"] .reader-content p[data-sys-box="single"] {
+  box-shadow:
+    0 6px 18px -8px rgba(var(--sys-rgb), 0.28),
+    inset 0 0 14px rgba(var(--sys-rgb), 0.08);
+}
+
+html[data-theme="cream"] .reader-content p[data-sys-box="start"] {
+  box-shadow:
+    0 -3px 14px -8px rgba(var(--sys-rgb), 0.22),
+    inset 0 8px 14px -10px rgba(var(--sys-rgb), 0.10),
+    inset 8px 0 14px -10px rgba(var(--sys-rgb), 0.09);
+}
+
+html[data-theme="cream"] .reader-content p[data-sys-box="mid"] {
+  box-shadow:
+    inset 8px 0 14px -10px rgba(var(--sys-rgb), 0.09);
+}
+
+html[data-theme="cream"] .reader-content p[data-sys-box="end"] {
+  box-shadow:
+    0 6px 18px -8px rgba(var(--sys-rgb), 0.24),
+    inset 0 -8px 14px -10px rgba(var(--sys-rgb), 0.10),
+    inset 8px 0 14px -10px rgba(var(--sys-rgb), 0.09);
+}
+
+/* Neon Green Theme Variant */
+html[data-theme="neon-green"] .reader-content p[data-sys-box] {
+  color: #edf7f1;
+  border-right-color: rgba(var(--sys-rgb), 0.78);
+  border-top-color: rgba(var(--sys-rgb), 0.78);
+  border-bottom-color: rgba(var(--sys-rgb), 0.78);
+  background-color: #08110d;
+  background-image:
+    repeating-linear-gradient(
+      0deg,
+      rgba(var(--sys-rgb), 0.038) 0px,
+      rgba(var(--sys-rgb), 0.038) 1px,
+      transparent 1px,
+      transparent 4px
+    ),
+    linear-gradient(
+      135deg,
+      rgba(var(--sys-rgb), 0.22) 0%,
+      rgba(var(--sys-rgb-2), 0.11) 55%,
+      rgba(8, 17, 13, 0.97) 100%
+    );
+}
+
+/* TTS Active Paragraph Compatibility inside HUD (Zero Margin Shift & Preserve Corner Brackets) */
+.reader-content p[data-sys-box].tts-active-paragraph {
+  margin-left: 0;
+  margin-right: 0;
+  border-left-width: 5px;
+  padding-left: 16.5px;
+  padding-right: 16px;
+  border-radius: 2px;
+  box-shadow:
+    0 0 26px -3px rgba(var(--sys-rgb), 0.56),
+    inset 16px 0 24px -10px rgba(var(--sys-rgb), 0.36),
+    inset 0 0 18px rgba(var(--sys-rgb), 0.18);
+}
+
+.reader-content p[data-sys-box="start"].tts-active-paragraph {
+  padding-top: 14px;
+  padding-bottom: 8px;
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.reader-content p[data-sys-box="mid"].tts-active-paragraph {
+  padding-top: 5px;
+  padding-bottom: 5px;
+  border-radius: 0;
+}
+
+.reader-content p[data-sys-box="end"].tts-active-paragraph {
+  padding-top: 8px;
+  padding-bottom: 14px;
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+
+.reader-content p[data-sys-box="single"].tts-active-paragraph {
+  padding-top: 14px;
+  padding-bottom: 14px;
+}
+
+/* Prevent generic .tts-active-paragraph::before left bar from colliding with HUD corner bracket */
+.reader-content p[data-sys-box="mid"].tts-active-paragraph::before,
+.reader-content p[data-sys-box="end"].tts-active-paragraph::before {
+  content: none;
+}
+
+.reader-content p[data-sys-box="single"].tts-active-paragraph::before,
+.reader-content p[data-sys-box="start"].tts-active-paragraph::before {
+  left: auto;
+  bottom: auto;
+  top: 4px;
+  right: 4px;
+  width: 10px;
+  height: 10px;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  border-top: 2px solid rgb(var(--sys-rgb));
+  border-right: 2px solid rgb(var(--sys-rgb));
+}
+
+/* Preserve User Highlights inside System Box without Breaking HUD Geometry */
+.reader-content p[data-sys-box].oblivion-hl-purple,
+.reader-content p[data-sys-box].oblivion-hl-amber,
+.reader-content p[data-sys-box].oblivion-hl-crimson,
+.reader-content p[data-sys-box].oblivion-hl-emerald {
+  margin-left: 0;
+  margin-right: 0;
+  border-radius: 2px;
+  border-left-width: 4px;
+  padding-left: 17.5px;
+  padding-right: 16px;
+}
+
+.reader-content p[data-sys-box="start"].oblivion-hl-purple,
+.reader-content p[data-sys-box="start"].oblivion-hl-amber,
+.reader-content p[data-sys-box="start"].oblivion-hl-crimson,
+.reader-content p[data-sys-box="start"].oblivion-hl-emerald {
+  padding-top: 14px;
+  padding-bottom: 8px;
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.reader-content p[data-sys-box="mid"].oblivion-hl-purple,
+.reader-content p[data-sys-box="mid"].oblivion-hl-amber,
+.reader-content p[data-sys-box="mid"].oblivion-hl-crimson,
+.reader-content p[data-sys-box="mid"].oblivion-hl-emerald {
+  padding-top: 5px;
+  padding-bottom: 5px;
+  border-radius: 0;
+}
+
+.reader-content p[data-sys-box="end"].oblivion-hl-purple,
+.reader-content p[data-sys-box="end"].oblivion-hl-amber,
+.reader-content p[data-sys-box="end"].oblivion-hl-crimson,
+.reader-content p[data-sys-box="end"].oblivion-hl-emerald {
+  padding-top: 8px;
+  padding-bottom: 14px;
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+
+.reader-content p[data-sys-box="single"].oblivion-hl-purple,
+.reader-content p[data-sys-box="single"].oblivion-hl-amber,
+.reader-content p[data-sys-box="single"].oblivion-hl-crimson,
+.reader-content p[data-sys-box="single"].oblivion-hl-emerald {
+  padding-top: 14px;
+  padding-bottom: 14px;
+}
+
 /* Warm Cream / Paper Theme Harmonization for Shared & Secondary Surfaces
    Scoped strictly to html[data-theme="cream"], zero !important, preserves text-white CTAs
    and yields cleanly to any explicit cream:* utility class. */
@@ -825,7 +1199,40 @@ html[data-theme="cream"] .reader-content .oblivion-hl-emerald {
   animation: secretVaultRise 340ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+@keyframes oblivionWavePlay {
+  0%,
+  100% {
+    transform: scaleY(var(--wave-min, 0.2));
+  }
+  42% {
+    transform: scaleY(var(--wave-max, 0.9));
+  }
+  68% {
+    transform: scaleY(calc((var(--wave-min, 0.2) + var(--wave-max, 0.9)) * 0.44));
+  }
+  84% {
+    transform: scaleY(calc(var(--wave-max, 0.9) * 0.74));
+  }
+}
+
+@keyframes oblivionWaveLoad {
+  0%,
+  100% {
+    transform: scaleY(0.18);
+    opacity: 0.42;
+  }
+  50% {
+    transform: scaleY(0.46);
+    opacity: 0.88;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .oblivion-audio-wave-bar {
+    animation: none !important;
+    transform: scaleY(var(--wave-rest, 0.28)) !important;
+  }
+
   *,
   *::before,
   *::after {
