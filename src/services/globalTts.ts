@@ -264,6 +264,9 @@ class GlobalTtsController {
   private lastIdbSaveAt = 0;
   private lastNotificationSyncAt = 0;
   private prefetchedInstantKey: string | null = null;
+  private isEmitting = false;
+  private pendingEmit = false;
+  private pendingEmitThrottle = true;
   private cachedSnapshot: GlobalTtsSnapshot;
 
   constructor() {
@@ -316,14 +319,36 @@ class GlobalTtsController {
   }
 
   private emit(options?: { throttleNotification?: boolean }): void {
-    this.cachedSnapshot = this.buildSnapshot();
-    this.syncNotification(!options?.throttleNotification);
-    for (const listener of this.listeners) {
-      try {
-        listener();
-      } catch {
-        // Ignore subscriber errors
-      }
+    const throttle = Boolean(options?.throttleNotification);
+    if (this.isEmitting) {
+      this.pendingEmit = true;
+      this.pendingEmitThrottle = this.pendingEmitThrottle && throttle;
+      return;
+    }
+
+    this.isEmitting = true;
+    let nextThrottle = throttle;
+    let passes = 0;
+    try {
+      do {
+        this.pendingEmit = false;
+        this.pendingEmitThrottle = true;
+        this.cachedSnapshot = this.buildSnapshot();
+        this.syncNotification(!nextThrottle);
+        for (const listener of this.listeners) {
+          try {
+            listener();
+          } catch {
+            // Ignore subscriber errors
+          }
+        }
+        nextThrottle = this.pendingEmitThrottle;
+        passes += 1;
+      } while (this.pendingEmit && passes < 4);
+    } finally {
+      this.isEmitting = false;
+      this.pendingEmit = false;
+      this.pendingEmitThrottle = true;
     }
   }
 

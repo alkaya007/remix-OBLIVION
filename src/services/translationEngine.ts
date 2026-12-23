@@ -740,7 +740,10 @@ function buildSmartChunks(paragraphs: string[]): string[] {
   const normalizedUnits: string[] = [];
   for (const para of paragraphs) {
     if (para.length > CHUNK_TARGET_MAX_CHARS) {
-      normalizedUnits.push(...splitLongParagraph(para, CHUNK_TARGET_MAX_CHARS - 200));
+      const splitParts = splitLongParagraph(para, CHUNK_TARGET_MAX_CHARS - 200);
+      for (const part of splitParts) {
+        normalizedUnits.push(part);
+      }
     } else {
       normalizedUnits.push(para);
     }

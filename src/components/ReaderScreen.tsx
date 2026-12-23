@@ -1070,7 +1070,9 @@ export function ReaderScreen({
               resolvedCached.blobUrls.forEach((url) => URL.revokeObjectURL(url));
               return;
             }
-            createdBlobUrls.push(...resolvedCached.blobUrls);
+            for (const url of resolvedCached.blobUrls) {
+              createdBlobUrls.push(url);
+            }
             cachedRenderHtml = resolvedCached.html;
           } else {
             cachedRenderHtml = sanitizeChapterHtml(cachedRenderHtml, {

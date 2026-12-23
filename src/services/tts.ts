@@ -960,7 +960,7 @@ class FenrirTTSEngine {
     return PITCH_PROFILES.find((p) => p.id === this.pitchProfile)?.pitch ?? 1.0;
   }
 
-  refreshVoices(): SpeechSynthesisVoice[] {
+  refreshVoices(notify = true): SpeechSynthesisVoice[] {
     if (!synth) return [];
     const raw = synth.getVoices() || [];
     const turkishOnly = raw.filter(isTurkishVoice);
@@ -969,11 +969,24 @@ class FenrirTTSEngine {
       if (gDiff !== 0) return gDiff;
       return (a.name || '').localeCompare(b.name || '', 'tr');
     });
-    this.voices = sorted;
+
+    const prev = this.voices;
+    const voicesChanged =
+      prev.length !== sorted.length ||
+      sorted.some(
+        (v, idx) =>
+          v.voiceURI !== prev[idx]?.voiceURI ||
+          v.name !== prev[idx]?.name ||
+          v.lang !== prev[idx]?.lang
+      );
+
+    if (voicesChanged) {
+      this.voices = sorted;
+    }
 
     if (!isPersistentAudioVoiceId(this.voiceURI)) {
-      if (sorted.length > 0) {
-        const exists = sorted.some((v) => v.voiceURI === this.voiceURI);
+      if (this.voices.length > 0) {
+        const exists = this.voices.some((v) => v.voiceURI === this.voiceURI);
         if (!exists && this.voiceURI !== 'browser:default') {
           this.voiceURI = FREE_CLOUD_VOICE_ID;
         }
@@ -982,16 +995,18 @@ class FenrirTTSEngine {
       }
     }
 
-    this.callbacks.onVoicesChanged?.(sorted);
-    return sorted;
+    if (notify && voicesChanged) {
+      this.callbacks.onVoicesChanged?.(this.voices);
+    }
+    return this.voices;
   }
 
   getVoices(): SpeechSynthesisVoice[] {
-    return this.voices.length ? this.voices : this.refreshVoices();
+    return this.voices.length ? this.voices : this.refreshVoices(false);
   }
 
   private getSelectedBrowserVoice(overrideUri?: string): SpeechSynthesisVoice | null {
-    if (!this.voices.length) this.refreshVoices();
+    if (!this.voices.length) this.refreshVoices(false);
     if (!this.voices.length) return null;
     const targetUri = overrideUri || this.voiceURI;
     return this.voices.find((v) => v.voiceURI === targetUri) || this.voices[0] || null;

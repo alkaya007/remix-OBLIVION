@@ -865,11 +865,15 @@ async function ensurePreviousServerJobsStopped(
 
   const bookPending = pendingStopsByBookId.get(record.bookId);
   if (bookPending) {
-    waitList.push(...Array.from(bookPending));
+    for (const p of bookPending) {
+      waitList.push(p);
+    }
   }
   const hostPending = pendingStopsByHost.get(record.host);
   if (hostPending) {
-    waitList.push(...Array.from(hostPending));
+    for (const p of hostPending) {
+      waitList.push(p);
+    }
   }
 
   if (waitList.length === 0 || signal.aborted) return;

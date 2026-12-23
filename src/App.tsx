@@ -1374,7 +1374,9 @@ export default function App() {
               parsed.book.autoDownloadTranslatedEpub = autoDownloadTranslatedEpubOnImport;
             }
             if (Array.isArray(parsed.warnings) && parsed.warnings.length > 0) {
-              importWarnings.push(...parsed.warnings);
+              for (const warning of parsed.warnings) {
+                importWarnings.push(warning);
+              }
             }
             const savedId = await FenrirDB.saveBook(parsed.book, parsed.chapters, {
               coverBlob: parsed.coverBlob,

@@ -639,155 +639,154 @@ interface ParagraphMeta {
 export function decorateSystemBoxesInHtml(html: string): string {
   if (!html || typeof DOMParser === 'undefined') return html;
 
-  let doc: Document;
   try {
     const parser = new DOMParser();
-    doc = parser.parseFromString(html, 'text/html');
+    const doc = parser.parseFromString(html, 'text/html');
+
+    const body = doc.body;
+    if (!body) return html;
+
+    const allParagraphs = Array.from(body.querySelectorAll<HTMLElement>('p'));
+    if (allParagraphs.length === 0) return html;
+
+    const metas: ParagraphMeta[] = allParagraphs.map((el) => {
+      if (
+        el.hasAttribute('data-oblivion-parallel-original') ||
+        el.closest('[data-oblivion-parallel-original]') ||
+        el.querySelector('img, svg, video, audio')
+      ) {
+        return { el, trimmed: '', kind: 'none', eligible: false };
+      }
+
+      const trimmed = (el.textContent || '').trim();
+      if (trimmed.length < 3) {
+        return { el, trimmed, kind: 'none', eligible: false };
+      }
+
+      if (isFullBracketedSystemLine(trimmed)) {
+        return { el, trimmed, kind: 'bracket', eligible: true };
+      }
+
+      const headerKind = classifyHeaderLine(trimmed);
+      if (headerKind === 'strong') {
+        return { el, trimmed, kind: 'header-strong', eligible: true };
+      }
+      if (headerKind === 'bare') {
+        return { el, trimmed, kind: 'header-bare', eligible: true };
+      }
+
+      if (isStatusKeyValueLine(trimmed)) {
+        return { el, trimmed, kind: 'kv', eligible: true };
+      }
+
+      return { el, trimmed, kind: 'none', eligible: false };
+    });
+
+    // Helper to check if metas[i] and metas[i+1] are strictly adjacent DOM siblings
+    const areDirectSiblings = (a: ParagraphMeta, b: ParagraphMeta): boolean =>
+      Boolean(a.el.parentElement && a.el.parentElement === b.el.parentElement && a.el.nextElementSibling === b.el);
+
+    // Determine which paragraphs qualify as System Boxes
+    const isSystem: boolean[] = new Array(metas.length).fill(false);
+
+    for (let i = 0; i < metas.length; i += 1) {
+      const m = metas[i];
+      if (!m.eligible) continue;
+
+      if (m.kind === 'bracket' || m.kind === 'header-strong') {
+        isSystem[i] = true;
+        continue;
+      }
+
+      if (m.kind === 'header-bare') {
+        // Only promote bare single-word headers ("Durum", "Status", "Sistem") when immediately followed by a KV or bracket line
+        const next = metas[i + 1];
+        if (
+          next &&
+          areDirectSiblings(m, next) &&
+          (next.kind === 'kv' || next.kind === 'bracket')
+        ) {
+          isSystem[i] = true;
+        }
+        continue;
+      }
+
+      if (m.kind === 'kv') {
+        // Promote KV line if:
+        // 1) Immediately preceded by an already-active system paragraph (header, bracket, or prior KV), OR
+        // 2) Immediately followed by another adjacent KV line (creating a >=2 consecutive KV block)
+        const prev = i > 0 ? metas[i - 1] : null;
+        const next = i + 1 < metas.length ? metas[i + 1] : null;
+
+        const precededBySystem = Boolean(prev && isSystem[i - 1] && areDirectSiblings(prev, m));
+        const followedByKv = Boolean(next && next.kind === 'kv' && areDirectSiblings(m, next));
+
+        if (precededBySystem || followedByKv) {
+          isSystem[i] = true;
+        }
+      }
+    }
+
+    let anyDecorated = false;
+
+    // Group consecutive active sibling system paragraphs into single / start / mid / end
+    let i = 0;
+    while (i < metas.length) {
+      if (!isSystem[i]) {
+        i += 1;
+        continue;
+      }
+
+      const groupIndices: number[] = [i];
+      let cursor = i;
+      while (
+        cursor + 1 < metas.length &&
+        isSystem[cursor + 1] &&
+        areDirectSiblings(metas[cursor], metas[cursor + 1])
+      ) {
+        cursor += 1;
+        groupIndices.push(cursor);
+      }
+
+      anyDecorated = true;
+      const groupLen = groupIndices.length;
+
+      for (let pos = 0; pos < groupLen; pos += 1) {
+        const idx = groupIndices[pos];
+        const meta = metas[idx];
+        const { el, trimmed, kind } = meta;
+
+        if (groupLen === 1) {
+          el.setAttribute('data-sys-box', 'single');
+        } else if (pos === 0) {
+          el.setAttribute('data-sys-box', 'start');
+        } else if (pos === groupLen - 1) {
+          el.setAttribute('data-sys-box', 'end');
+        } else {
+          el.setAttribute('data-sys-box', 'mid');
+        }
+
+        const isHeaderRole =
+          kind === 'header-strong' ||
+          kind === 'header-bare' ||
+          (kind === 'bracket' &&
+            pos === 0 &&
+            isBracketedHeaderCandidate(trimmed, groupLen > 1));
+
+        if (isHeaderRole) {
+          el.setAttribute('data-sys-role', 'header');
+        }
+
+        if (kind === 'kv') {
+          wrapKvKeyInPureTextParagraph(doc, el);
+        }
+      }
+
+      i = cursor + 1;
+    }
+
+    return anyDecorated ? body.innerHTML : html;
   } catch {
     return html;
   }
-
-  const body = doc.body;
-  if (!body) return html;
-
-  const allParagraphs = Array.from(body.querySelectorAll<HTMLElement>('p'));
-  if (allParagraphs.length === 0) return html;
-
-  const metas: ParagraphMeta[] = allParagraphs.map((el) => {
-    if (
-      el.hasAttribute('data-oblivion-parallel-original') ||
-      el.closest('[data-oblivion-parallel-original]') ||
-      el.querySelector('img, svg, video, audio')
-    ) {
-      return { el, trimmed: '', kind: 'none', eligible: false };
-    }
-
-    const trimmed = (el.textContent || '').trim();
-    if (trimmed.length < 3) {
-      return { el, trimmed, kind: 'none', eligible: false };
-    }
-
-    if (isFullBracketedSystemLine(trimmed)) {
-      return { el, trimmed, kind: 'bracket', eligible: true };
-    }
-
-    const headerKind = classifyHeaderLine(trimmed);
-    if (headerKind === 'strong') {
-      return { el, trimmed, kind: 'header-strong', eligible: true };
-    }
-    if (headerKind === 'bare') {
-      return { el, trimmed, kind: 'header-bare', eligible: true };
-    }
-
-    if (isStatusKeyValueLine(trimmed)) {
-      return { el, trimmed, kind: 'kv', eligible: true };
-    }
-
-    return { el, trimmed, kind: 'none', eligible: false };
-  });
-
-  // Helper to check if metas[i] and metas[i+1] are strictly adjacent DOM siblings
-  const areDirectSiblings = (a: ParagraphMeta, b: ParagraphMeta): boolean =>
-    Boolean(a.el.parentElement && a.el.parentElement === b.el.parentElement && a.el.nextElementSibling === b.el);
-
-  // Determine which paragraphs qualify as System Boxes
-  const isSystem: boolean[] = new Array(metas.length).fill(false);
-
-  for (let i = 0; i < metas.length; i += 1) {
-    const m = metas[i];
-    if (!m.eligible) continue;
-
-    if (m.kind === 'bracket' || m.kind === 'header-strong') {
-      isSystem[i] = true;
-      continue;
-    }
-
-    if (m.kind === 'header-bare') {
-      // Only promote bare single-word headers ("Durum", "Status", "Sistem") when immediately followed by a KV or bracket line
-      const next = metas[i + 1];
-      if (
-        next &&
-        areDirectSiblings(m, next) &&
-        (next.kind === 'kv' || next.kind === 'bracket')
-      ) {
-        isSystem[i] = true;
-      }
-      continue;
-    }
-
-    if (m.kind === 'kv') {
-      // Promote KV line if:
-      // 1) Immediately preceded by an already-active system paragraph (header, bracket, or prior KV), OR
-      // 2) Immediately followed by another adjacent KV line (creating a >=2 consecutive KV block)
-      const prev = i > 0 ? metas[i - 1] : null;
-      const next = i + 1 < metas.length ? metas[i + 1] : null;
-
-      const precededBySystem = Boolean(prev && isSystem[i - 1] && areDirectSiblings(prev, m));
-      const followedByKv = Boolean(next && next.kind === 'kv' && areDirectSiblings(m, next));
-
-      if (precededBySystem || followedByKv) {
-        isSystem[i] = true;
-      }
-    }
-  }
-
-  let anyDecorated = false;
-
-  // Group consecutive active sibling system paragraphs into single / start / mid / end
-  let i = 0;
-  while (i < metas.length) {
-    if (!isSystem[i]) {
-      i += 1;
-      continue;
-    }
-
-    const groupIndices: number[] = [i];
-    let cursor = i;
-    while (
-      cursor + 1 < metas.length &&
-      isSystem[cursor + 1] &&
-      areDirectSiblings(metas[cursor], metas[cursor + 1])
-    ) {
-      cursor += 1;
-      groupIndices.push(cursor);
-    }
-
-    anyDecorated = true;
-    const groupLen = groupIndices.length;
-
-    for (let pos = 0; pos < groupLen; pos += 1) {
-      const idx = groupIndices[pos];
-      const meta = metas[idx];
-      const { el, trimmed, kind } = meta;
-
-      if (groupLen === 1) {
-        el.setAttribute('data-sys-box', 'single');
-      } else if (pos === 0) {
-        el.setAttribute('data-sys-box', 'start');
-      } else if (pos === groupLen - 1) {
-        el.setAttribute('data-sys-box', 'end');
-      } else {
-        el.setAttribute('data-sys-box', 'mid');
-      }
-
-      const isHeaderRole =
-        kind === 'header-strong' ||
-        kind === 'header-bare' ||
-        (kind === 'bracket' &&
-          pos === 0 &&
-          isBracketedHeaderCandidate(trimmed, groupLen > 1));
-
-      if (isHeaderRole) {
-        el.setAttribute('data-sys-role', 'header');
-      }
-
-      if (kind === 'kv') {
-        wrapKvKeyInPureTextParagraph(doc, el);
-      }
-    }
-
-    i = cursor + 1;
-  }
-
-  return anyDecorated ? body.innerHTML : html;
 }
