@@ -85,15 +85,22 @@ export function BackgroundDownloadBanner({
   const hasAnyServerQueued = effectiveJobs.some(
     (j) => j.status === 'running' && Boolean(j.serverQueued)
   );
+  const hasAnyCooldown = effectiveJobs.some(
+    (j) =>
+      j.status === 'running' &&
+      typeof j.cooldownUntil === 'number' &&
+      j.cooldownUntil > Date.now()
+  );
+  const needsLiveTimer = hasAnyServerQueued || hasAnyCooldown;
 
   useEffect(() => {
-    if (!hasAnyServerQueued) return;
+    if (!needsLiveTimer) return;
     setNowMs(Date.now());
     const id = window.setInterval(() => {
       setNowMs(Date.now());
     }, 1000);
     return () => window.clearInterval(id);
-  }, [hasAnyServerQueued]);
+  }, [needsLiveTimer]);
 
   const hasAnyActive = effectiveJobs.some(
     (j) => j.status === 'running' || j.status === 'queued'
@@ -339,7 +346,15 @@ export function BackgroundDownloadBanner({
                     {isRunning ? (
                       <>
                         {item.host !== 'unknown' ? `${item.host} · ` : ''}
-                        {item.savedCount > 0 ? (
+                        {typeof item.cooldownUntil === 'number' && item.cooldownUntil > nowMs ? (
+                          <>
+                            {item.savedCount > 0 ? `${item.savedCount} bölüm hazır · ` : ''}
+                            {`Site hız sınırı — ${Math.max(
+                              1,
+                              Math.ceil((item.cooldownUntil - nowMs) / 1000)
+                            )} sn sonra otomatik devam ediyor...`}
+                          </>
+                        ) : item.savedCount > 0 ? (
                           <>
                             {`${item.savedCount} bölüm kütüphanede hazır · `}
                             {item.currentTitle}

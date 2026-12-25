@@ -56,6 +56,7 @@ export interface BackgroundDownloadJob {
   serverQueued?: boolean;
   serverQueuePosition?: number | null;
   serverQueuedSince?: number | null;
+  cooldownUntil?: number | null;
   usedRelay: boolean;
   blockedByCloudflare?: boolean;
   alsoDownloadEpub: boolean;
@@ -136,12 +137,67 @@ const SERVER_STOP_TIMEOUT_MS = 3_000;
 const REATTACH_ACTIVE_WINDOW_MS = 30_000;
 const REATTACH_PROBE_TIMEOUT_MS = 8_000;
 
+const CF_COOLDOWN_BACKOFF_MS = [12_000, 25_000, 45_000, 75_000] as const;
+const CF_COOLDOWN_JITTER_MIN_MS = 1_000;
+const CF_COOLDOWN_JITTER_MAX_MS = 3_000;
+const PACED_DELAY_STEPS_MS = [2_200, 2_700, 4_300, 5_800] as const;
+const PACED_RELAX_EVERY_CLEAN_SAVES = 10;
+
+class ScraperRateLimitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ScraperRateLimitError';
+  }
+}
+
+function isCloudflareOrRateLimitError(msg?: string | null): boolean {
+  if (!msg) return false;
+  return /cloudflare|captcha|\b403\b|\b429\b|too many requests|rate\s*limit|istek sınırı|hız sınırı|koruma duvarı|doğrulama duvarı/i.test(
+    msg
+  );
+}
+
+function randomIntInclusive(min: number, max: number): number {
+  return min + Math.floor(Math.random() * (max - min + 1));
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  if (ms <= 0) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+    };
+    const onDone = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    const timer = window.setTimeout(onDone, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 const recordsById = new Map<string, DownloadJobRecord>();
 const currentTitleById = new Map<string, string>();
 const serverQueuedById = new Map<
   string,
   { queued: boolean; queuePosition: number | null; queuedSince: number }
 >();
+const cooldownUntilById = new Map<string, number>();
 const pendingReattachIds = new Set<string>();
 const restartingJobIds = new Set<string>();
 const runningControllers = new Map<string, AbortController>();
@@ -239,6 +295,9 @@ function toBackgroundDownloadJob(record: DownloadJobRecord): BackgroundDownloadJ
   );
   const fallbackTitle = nextPending?.title || record.chapters[record.chapters.length - 1]?.title || '';
   const serverQueueInfo = serverQueuedById.get(record.id);
+  const rawCooldownUntil = cooldownUntilById.get(record.id) ?? null;
+  const activeCooldownUntil =
+    rawCooldownUntil && rawCooldownUntil > Date.now() ? rawCooldownUntil : null;
   const liveTitle = currentTitleById.get(record.id) || fallbackTitle;
   const hideUncreatedBookId =
     record.mode === 'new' &&
@@ -266,6 +325,7 @@ function toBackgroundDownloadJob(record: DownloadJobRecord): BackgroundDownloadJ
     serverQueued: Boolean(serverQueueInfo?.queued),
     serverQueuePosition: serverQueueInfo?.queuePosition ?? null,
     serverQueuedSince: serverQueueInfo?.queued ? serverQueueInfo.queuedSince : null,
+    cooldownUntil: activeCooldownUntil,
     usedRelay: record.usedRelay,
     blockedByCloudflare: Boolean(record.blockedByCloudflare),
     alsoDownloadEpub: record.alsoDownloadEpub,
@@ -586,6 +646,7 @@ export async function forceClearAndRestartDownloadJob(jobId: string): Promise<vo
 
   pendingReattachIds.delete(jobId);
   serverQueuedById.delete(jobId);
+  cooldownUntilById.delete(jobId);
   currentTitleById.delete(jobId);
 
   const runningCtrl = runningControllers.get(jobId);
@@ -650,6 +711,7 @@ export function cancelDownloadIfBookMatches(bookId: string): void {
     }
     recordsById.delete(jobId);
     serverQueuedById.delete(jobId);
+    cooldownUntilById.delete(jobId);
     dismissedBannerIds.delete(jobId);
     void FenrirDB.deleteDownloadJob(jobId).catch(() => {});
   }
@@ -665,6 +727,7 @@ export async function dismissInterruptedDownloadJob(jobId: string): Promise<void
     }
     recordsById.delete(jobId);
     serverQueuedById.delete(jobId);
+    cooldownUntilById.delete(jobId);
     dismissedBannerIds.delete(jobId);
   }
   await FenrirDB.deleteDownloadJob(jobId).catch(() => {});
@@ -892,21 +955,28 @@ async function ensurePreviousServerJobsStopped(
 
 async function createServerJobForPending(
   record: DownloadJobRecord,
-  signal: AbortSignal
+  signal: AbortSignal,
+  options?: { maxTargets?: number }
 ): Promise<string> {
   await ensurePreviousServerJobsStopped(record, signal);
   if (signal.aborted) {
     throw new DOMException('Aborted', 'AbortError');
   }
 
-  const pendingTargets = record.chapters
-    .filter((ch) => ch.status === 'pending' || ch.status === 'fetching')
-    .map((ch) => ({
-      index: ch.index,
-      url: ch.url,
-      title: ch.title,
-      isGeneratedPlaceholder: ch.isGeneratedPlaceholder
-    }));
+  const allPendingChapters = record.chapters.filter(
+    (ch) => ch.status === 'pending' || ch.status === 'fetching'
+  );
+  const selectedChapters =
+    typeof options?.maxTargets === 'number' && options.maxTargets > 0
+      ? allPendingChapters.slice(0, options.maxTargets)
+      : allPendingChapters;
+
+  const pendingTargets = selectedChapters.map((ch) => ({
+    index: ch.index,
+    url: ch.url,
+    title: ch.title,
+    isGeneratedPlaceholder: ch.isGeneratedPlaceholder
+  }));
 
   if (pendingTargets.length === 0) {
     throw new Error('İndirilecek bekleyen bölüm bulunamadı.');
@@ -934,7 +1004,12 @@ async function createServerJobForPending(
   }>(res);
   const resolvedJobId = data.serverJobId || data.jobId;
   if (!res.ok || !resolvedJobId) {
-    throw new Error(data.error || `Sunucu indirme kuyruğu başlatılamadı (HTTP ${res.status}).`);
+    const errMsg =
+      data.error || `Sunucu indirme kuyruğu başlatılamadı (HTTP ${res.status}).`;
+    if (res.status === 429) {
+      throw new ScraperRateLimitError(errMsg);
+    }
+    throw new Error(errMsg);
   }
 
   record.serverJobId = resolvedJobId;
@@ -951,8 +1026,9 @@ async function createServerJobForPending(
   } else {
     serverQueuedById.delete(record.id);
   }
+  const selectedIndices = new Set(selectedChapters.map((ch) => ch.index));
   for (const ch of record.chapters) {
-    if (ch.status === 'pending') {
+    if (selectedIndices.has(ch.index) && ch.status === 'pending') {
       ch.status = 'fetching';
     }
   }
@@ -985,6 +1061,23 @@ async function executeServerBackedJob(
   const bufferedIndices = new Set<number>();
   let lastFlushFailed = false;
 
+  let consecutiveCfHits = 0;
+  let pacedMode = false;
+  let pacedStepIndex = 1;
+  let cleanSavesSinceCf = 0;
+
+  const onRealChaptersPersisted = (count: number) => {
+    if (count <= 0) return;
+    consecutiveCfHits = 0;
+    if (pacedMode) {
+      cleanSavesSinceCf += count;
+      while (cleanSavesSinceCf >= PACED_RELAX_EVERY_CLEAN_SAVES) {
+        pacedStepIndex = Math.max(0, pacedStepIndex - 1);
+        cleanSavesSinceCf -= PACED_RELAX_EVERY_CLEAN_SAVES;
+      }
+    }
+  };
+
   const flushBufferedChapters = async (options?: { finalFlush?: boolean }): Promise<boolean> => {
     lastFlushFailed = false;
     if (bufferedChapters.length === 0) {
@@ -1002,6 +1095,7 @@ async function executeServerBackedJob(
 
     const commitBufferedStatuses = () => {
       const now = Date.now();
+      let newlySavedReal = 0;
       for (const entry of toSave) {
         if (entry.isPlaceholder) {
           entry.item.status = 'failed';
@@ -1013,10 +1107,14 @@ async function executeServerBackedJob(
           entry.item.status = 'saved';
           entry.item.error = undefined;
           entry.item.updatedAt = now;
+          newlySavedReal++;
         }
         bufferedIndices.delete(entry.item.index);
       }
       bufferedChapters.splice(0, toSave.length);
+      if (newlySavedReal > 0) {
+        onRealChaptersPersisted(newlySavedReal);
+      }
     };
 
     // Avoid creating an empty book containing only failed placeholders if nothing real succeeded yet.
@@ -1100,10 +1198,99 @@ async function executeServerBackedJob(
     let serverRecreates = 0;
     let transientErrors = 0;
     let blockedByCloudflare = false;
+    let roundCfHit = false;
+    let roundCfErrorMessage: string | null = null;
     let bookInitializedInDb =
       record.mode !== 'new' || record.chapters.some((c) => c.status === 'saved');
     let cachedActiveTerms: BookTermRule[] = record.termDictionary || [];
     let termsFetchedFromBook = false;
+
+    const handleAutomaticCloudflareCooldown = async (
+      cfErrorMsg: string | null
+    ): Promise<'retry' | 'blocked' | 'done'> => {
+      for (let i = bufferedChapters.length - 1; i >= 0; i--) {
+        const entry = bufferedChapters[i];
+        if (entry.isPlaceholder && isCloudflareOrRateLimitError(entry.errorMessage)) {
+          entry.item.status = 'pending';
+          entry.item.error = undefined;
+          bufferedIndices.delete(entry.item.index);
+          bufferedChapters.splice(i, 1);
+        }
+      }
+
+      if (bufferedChapters.length > 0) {
+        const flushed = await flushBufferedChapters();
+        if (flushed) bookInitializedInDb = true;
+      }
+
+      for (const ch of record.chapters) {
+        if (ch.status === 'fetching') {
+          ch.status = 'pending';
+        }
+      }
+
+      record.serverJobId = null;
+      record.serverCursor = 0;
+      serverQueuedById.delete(record.id);
+
+      const hasMorePending = record.chapters.some((ch) => ch.status === 'pending');
+      if (!hasMorePending) {
+        return 'done';
+      }
+
+      consecutiveCfHits += 1;
+      if (consecutiveCfHits > CF_COOLDOWN_BACKOFF_MS.length) {
+        if (cfErrorMsg) {
+          record.errorMessage = cfErrorMsg;
+        }
+        return 'blocked';
+      }
+
+      if (!pacedMode) {
+        pacedMode = true;
+        pacedStepIndex = 1;
+      } else if (consecutiveCfHits === 1) {
+        pacedStepIndex = Math.min(PACED_DELAY_STEPS_MS.length - 1, pacedStepIndex + 1);
+      }
+      cleanSavesSinceCf = 0;
+
+      const baseBackoffMs = CF_COOLDOWN_BACKOFF_MS[consecutiveCfHits - 1];
+      const jitterMs = randomIntInclusive(CF_COOLDOWN_JITTER_MIN_MS, CF_COOLDOWN_JITTER_MAX_MS);
+      const cooldownMs = baseBackoffMs + jitterMs;
+      const cooldownUntil = Date.now() + cooldownMs;
+      const initialSec = Math.max(1, Math.ceil(cooldownMs / 1000));
+
+      cooldownUntilById.set(record.id, cooldownUntil);
+      currentTitleById.set(
+        record.id,
+        `Site hız sınırı — ${initialSec} sn sonra otomatik devam ediyor...`
+      );
+      record.errorMessage = null;
+      record.updatedAt = Date.now();
+      await persistRecord(record);
+      emitJobChange();
+
+      try {
+        await sleepAbortable(cooldownMs, signal);
+      } finally {
+        cooldownUntilById.delete(record.id);
+      }
+
+      if (signal.aborted || deletedBookIds.has(record.bookId)) {
+        return 'done';
+      }
+
+      const nextPending = record.chapters.find(
+        (c) => c.status === 'pending' || c.status === 'fetching'
+      );
+      if (nextPending?.title) {
+        currentTitleById.set(record.id, nextPending.title);
+      } else {
+        currentTitleById.delete(record.id);
+      }
+      emitJobChange();
+      return 'retry';
+    };
 
     // If resuming after a page refresh (F5), check if the previous serverJobId is still actively running (<30s)
     if (pendingReattachIds.delete(record.id) && record.serverJobId && !signal.aborted) {
@@ -1155,8 +1342,26 @@ async function executeServerBackedJob(
       }
 
       if (!record.serverJobId) {
-        await createServerJobForPending(record, signal);
-        emitJobChange();
+        roundCfHit = false;
+        roundCfErrorMessage = null;
+        try {
+          await createServerJobForPending(
+            record,
+            signal,
+            pacedMode ? { maxTargets: 1 } : undefined
+          );
+          emitJobChange();
+        } catch (createErr) {
+          if (createErr instanceof ScraperRateLimitError && !signal.aborted) {
+            const action = await handleAutomaticCloudflareCooldown(createErr.message);
+            if (action === 'retry') continue;
+            if (action === 'blocked') {
+              blockedByCloudflare = true;
+            }
+            break;
+          }
+          throw createErr;
+        }
       }
 
       const serverJobId = record.serverJobId!;
@@ -1205,6 +1410,11 @@ async function executeServerBackedJob(
         if (serverRecreates > 3) {
           throw new Error('Sunucu indirme oturumu yeniden başlatılamadı.');
         }
+        continue;
+      }
+
+      if (pollRes.status === 429) {
+        await sleepAbortable(randomIntInclusive(3_500, 5_500), signal);
         continue;
       }
 
@@ -1325,9 +1535,20 @@ async function executeServerBackedJob(
             }
           } else {
             const errMsg = upd.error || '[Bölüm alınamadı]';
+            const isCfOrRateLimit =
+              Boolean(snapshot.blockedByCloudflare) || isCloudflareOrRateLimitError(errMsg);
 
-            // In missing/append mode, do NOT write broken placeholder HTML so failed chapters remain genuinely missing & retryable
-            if (record.mode !== 'append' && !snapshot.blockedByCloudflare && upd.contentHtml) {
+            if (isCfOrRateLimit) {
+              roundCfHit = true;
+              if (!roundCfErrorMessage && errMsg !== '[Bölüm alınamadı]') {
+                roundCfErrorMessage = errMsg;
+              }
+              // Keep chapter pending so automatic cooldown retries it cleanly without writing broken placeholders
+              item.status = 'pending';
+              item.error = undefined;
+              item.updatedAt = Date.now();
+            } else if (record.mode !== 'append' && !snapshot.blockedByCloudflare && upd.contentHtml) {
+              // In missing/append mode, do NOT write broken placeholder HTML so failed chapters remain genuinely missing & retryable
               bufferedIndices.add(item.index);
               bufferedChapters.push({
                 item,
@@ -1367,8 +1588,11 @@ async function executeServerBackedJob(
         emitJobChange();
       }
 
-      if (snapshot.blockedByCloudflare) {
-        blockedByCloudflare = true;
+      if (snapshot.blockedByCloudflare || isCloudflareOrRateLimitError(snapshot.errorMessage)) {
+        roundCfHit = true;
+        if (snapshot.errorMessage) {
+          roundCfErrorMessage = snapshot.errorMessage;
+        }
       }
 
       if (
@@ -1377,6 +1601,44 @@ async function executeServerBackedJob(
           snapshot.status === 'error') &&
         !snapshot.hasMore
       ) {
+        if (roundCfHit) {
+          const action = await handleAutomaticCloudflareCooldown(
+            roundCfErrorMessage || snapshot.errorMessage || null
+          );
+          if (action === 'retry') {
+            continue;
+          }
+          if (action === 'blocked') {
+            blockedByCloudflare = true;
+          }
+          break;
+        }
+
+        if (pacedMode) {
+          if (bufferedChapters.length > 0) {
+            const flushed = await flushBufferedChapters();
+            if (flushed) bookInitializedInDb = true;
+          }
+          for (const ch of record.chapters) {
+            if (ch.status === 'fetching') ch.status = 'pending';
+          }
+          record.serverJobId = null;
+          record.serverCursor = 0;
+          record.updatedAt = Date.now();
+          await persistRecord(record);
+          emitJobChange();
+
+          const hasMorePending = record.chapters.some((ch) => ch.status === 'pending');
+          if (!hasMorePending) {
+            break;
+          }
+
+          const baseDelayMs = PACED_DELAY_STEPS_MS[pacedStepIndex] ?? 2_700;
+          const pacingJitterMs = randomIntInclusive(200, 900);
+          await sleepAbortable(baseDelayMs + pacingJitterMs, signal);
+          continue;
+        }
+
         if (snapshot.status === 'error' && snapshot.errorMessage) {
           record.errorMessage = snapshot.errorMessage;
         }
@@ -1591,6 +1853,7 @@ async function executeServerBackedJob(
     }
     currentTitleById.delete(record.id);
     serverQueuedById.delete(record.id);
+    cooldownUntilById.delete(record.id);
     if (record.status === 'completed' || record.status === 'stopped' || record.status === 'error') {
       tocOrderHintsByJobId.delete(record.id);
     }
@@ -1632,6 +1895,7 @@ export async function clearStaleDownloadJobsForBook(bookId: string): Promise<voi
     dismissedBannerIds.delete(id);
     currentTitleById.delete(id);
     serverQueuedById.delete(id);
+    cooldownUntilById.delete(id);
     pendingReattachIds.delete(id);
     tocOrderHintsByJobId.delete(id);
     await FenrirDB.deleteDownloadJob(id).catch(() => {});
