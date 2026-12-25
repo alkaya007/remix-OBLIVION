@@ -253,6 +253,7 @@ class MediaSessionManager {
       this.handlers.onPause?.();
     });
     bind('stop', () => {
+      if (this.transitioningChapter) return;
       this.handlers.onStop?.();
     });
     bind('nexttrack', () => {

@@ -257,16 +257,19 @@ export function isPersistentAudioVoiceId(voiceURI: string): boolean {
 }
 
 const WAV_SAMPLE_RATE = 8000;
+const WAKE_CONFIRM_SAMPLE_RATE = 22050;
 // Inaudible ~-84 dB 16-bit PCM micro-dither (peak ±2 / 32767) so Android Chrome's
 // silence detector never treats the track as pure digital zero and drops MediaSession focus.
 const MICRO_DITHER_PATTERN = [-2, 2, -1, 1] as const;
 
 let cachedKeepAliveBridgeWavUrl: string | null = null;
+let cachedWakeConfirmChimeWavUrl: string | null = null;
 const cachedWakeCheckWavUrls = new Map<string, string>();
 
 function isProtectedSystemWavUrl(url: string | null | undefined): boolean {
   if (!url) return false;
   if (url === cachedKeepAliveBridgeWavUrl) return true;
+  if (url === cachedWakeConfirmChimeWavUrl) return true;
   for (const cached of cachedWakeCheckWavUrls.values()) {
     if (cached === url) return true;
   }
@@ -383,6 +386,64 @@ export function getWakeCheckWavUrl(durationSec = 20, includeChime = true): strin
   const url = URL.createObjectURL(blob);
   cachedWakeCheckWavUrls.set(cacheKey, url);
   return url;
+}
+
+/**
+ * Generates and caches once (for the whole session, never revoked) a ~320 ms 22050 Hz 16-bit mono
+ * pure PCM WAV confirmation chime for wake-check approval over lock-screen & Bluetooth:
+ * - Note 1: C5 (~523.25 Hz), 0..115 ms with smooth 10 ms fade-in & exponential decay
+ * - Note 2: E5 (~659.25 Hz), 105..315 ms with smooth 10 ms fade-in & exponential decay
+ * - Gentle peak amplitude (~0.24) so it is warm and comfortable at night with zero click/pop.
+ */
+export function getWakeConfirmChimeWavUrl(): string {
+  if (cachedWakeConfirmChimeWavUrl) {
+    return cachedWakeConfirmChimeWavUrl;
+  }
+
+  const durationSec = 0.32;
+  const numSamples = Math.round(WAKE_CONFIRM_SAMPLE_RATE * durationSec);
+  const buffer = new ArrayBuffer(44 + numSamples * 2);
+  const view = new DataView(buffer);
+  writeMonoPcm16WavHeader(view, WAKE_CONFIRM_SAMPLE_RATE, numSamples);
+
+  const twoPi = Math.PI * 2;
+  const fadeInSec = 0.01;
+
+  for (let i = 0; i < numSamples; i++) {
+    const t = i / WAKE_CONFIRM_SAMPLE_RATE;
+    let chimeFloat = 0;
+
+    // Note 1: C5 (523.25 Hz) — 0.000s to 0.115s
+    if (t >= 0.0 && t <= 0.115) {
+      const localT = t;
+      const dur = 0.115;
+      const attack = localT < fadeInSec ? 0.5 * (1 - Math.cos((Math.PI * localT) / fadeInSec)) : 1;
+      const decay = Math.exp(-5.5 * Math.max(0, localT - fadeInSec));
+      const tailWindow = 0.025;
+      const release = localT > dur - tailWindow ? Math.max(0, (dur - localT) / tailWindow) : 1;
+      chimeFloat += Math.sin(twoPi * 523.25 * localT) * 0.20 * attack * decay * release;
+    }
+
+    // Note 2: E5 (659.25 Hz) — 0.105s to 0.315s (gentle overlap for warm ascending feel)
+    if (t >= 0.105 && t <= 0.315) {
+      const localT = t - 0.105;
+      const dur = 0.21;
+      const attack = localT < fadeInSec ? 0.5 * (1 - Math.cos((Math.PI * localT) / fadeInSec)) : 1;
+      const decay = Math.exp(-6.2 * Math.max(0, localT - fadeInSec));
+      const tailWindow = 0.035;
+      const release = localT > dur - tailWindow ? Math.max(0, (dur - localT) / tailWindow) : 1;
+      chimeFloat += Math.sin(twoPi * 659.25 * localT) * 0.24 * attack * decay * release;
+    }
+
+    const dither = MICRO_DITHER_PATTERN[i & 3];
+    const pcm = Math.round(chimeFloat * 32767) + dither;
+    const clamped = Math.max(-32767, Math.min(32767, pcm));
+    view.setInt16(44 + i * 2, clamped, true);
+  }
+
+  const blob = new Blob([buffer], { type: 'audio/wav' });
+  cachedWakeConfirmChimeWavUrl = URL.createObjectURL(blob);
+  return cachedWakeConfirmChimeWavUrl;
 }
 
 const ABBREVIATIONS = new Set([
@@ -545,7 +606,7 @@ const MAX_CACHE_ENTRIES = 16;
 const PREFETCH_BATCH_DEPTH = 10;
 const PREFETCH_CONCURRENCY = 2;
 const AI_FETCH_TIMEOUT_MS = 15_000;
-const AI_FETCH_MAX_RETRIES = 1;
+const AI_FETCH_MAX_RETRIES = 2;
 const BRIDGE_DELAY_MS = 300;
 const BLOCK_TARGET_MIN_CHARS = 1400;
 const BLOCK_TARGET_MAX_CHARS = 1800;
@@ -796,10 +857,14 @@ class TtsHttpError extends Error {
   }
 }
 
-function isRetryableTtsNetworkOrTimeoutError(err: unknown): boolean {
+function isRetryableTtsNetworkOrTimeoutError(err: unknown, parentAborted = false): boolean {
   if (err instanceof AiFetchTimeoutError) return true;
-  if (err instanceof TtsHttpError) return false;
-  if (err instanceof DOMException && err.name === 'AbortError') return false;
+  if (err instanceof TtsHttpError) {
+    return err.status === 429 || err.status === 408 || err.status === 425 || err.status >= 500;
+  }
+  if (err instanceof DOMException && err.name === 'AbortError') {
+    return !parentAborted;
+  }
   if (err instanceof TypeError) return true;
   if (err instanceof Error) {
     const msg = err.message.toLowerCase();
@@ -814,6 +879,36 @@ function isRetryableTtsNetworkOrTimeoutError(err: unknown): boolean {
     );
   }
   return false;
+}
+
+function splitBrowserSpokenTextChunks(text: string, maxLen = 155): string[] {
+  const cleaned = text.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return [];
+  if (cleaned.length <= maxLen) return [cleaned];
+
+  const chunks: string[] = [];
+  let remaining = cleaned;
+  while (remaining.length > maxLen) {
+    let splitIdx = -1;
+    const minSearch = Math.floor(maxLen * 0.45);
+    // Prefer natural clause boundary (comma, semicolon, colon, dash)
+    for (let i = maxLen; i >= minSearch; i--) {
+      const ch = remaining[i];
+      if ((ch === ',' || ch === ';' || ch === ':' || ch === '—' || ch === '–' || ch === ')') && i + 1 < remaining.length) {
+        splitIdx = i + 1;
+        break;
+      }
+    }
+    if (splitIdx === -1) {
+      const lastSpace = remaining.lastIndexOf(' ', maxLen);
+      splitIdx = lastSpace >= minSearch ? lastSpace : maxLen;
+    }
+    const piece = remaining.slice(0, splitIdx).trim();
+    if (piece) chunks.push(piece);
+    remaining = remaining.slice(splitIdx).trim();
+  }
+  if (remaining) chunks.push(remaining);
+  return chunks.length > 0 ? chunks : [cleaned];
 }
 
 class FenrirTTSEngine {
@@ -842,7 +937,10 @@ class FenrirTTSEngine {
   private utteranceRetried = 0;
   private sentenceRetryCount = 0;
   private speechDispatchTimer: number | null = null;
+  private speechRetryTimer: number | null = null;
   private browserHeartbeatTimer: number | null = null;
+  private browserSubChunks: string[] = [];
+  private browserSubChunkIndex = 0;
 
   private voices: SpeechSynthesisVoice[] = [];
   private callbacks: TtsCallbacks = {};
@@ -857,7 +955,7 @@ class FenrirTTSEngine {
   private currentSpeechUrl: string | null = null;
   private currentSpeechCacheKey: string | null = null;
   private retiredBlobUrls = new Set<string>();
-  private audioMode: 'idle' | 'bridge' | 'speech' | 'preview' | 'wake_check' = 'idle';
+  private audioMode: 'idle' | 'bridge' | 'speech' | 'preview' | 'wake_check' | 'wake_confirm' = 'idle';
   private activeAudioPlaybackId = '';
   private activeAudioEpoch = 0;
   private activeAudioSentence: SpeechSentence | null = null;
@@ -886,6 +984,8 @@ class FenrirTTSEngine {
   private wakeCheckLastReportedSec = -1;
   private wakeCheckOnTick: ((secLeft: number) => void) | null = null;
   private wakeCheckOnExpired: (() => void) | null = null;
+  private wakeConfirmResolver: (() => void) | null = null;
+  private wakeConfirmTimer: number | null = null;
 
   private lastOutputIds = new Set<string>();
   private lastOutputCount = 0;
@@ -1040,10 +1140,16 @@ class FenrirTTSEngine {
       window.clearTimeout(this.speechDispatchTimer);
       this.speechDispatchTimer = null;
     }
+    if (this.speechRetryTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.speechRetryTimer);
+      this.speechRetryTimer = null;
+    }
     if (this.browserHeartbeatTimer !== null && typeof window !== 'undefined') {
       window.clearInterval(this.browserHeartbeatTimer);
       this.browserHeartbeatTimer = null;
     }
+    this.browserSubChunks = [];
+    this.browserSubChunkIndex = 0;
   }
 
   private scaleDelayByRate(baseDelayMs: number, minDelayMs = 0): number {
@@ -1088,12 +1194,24 @@ class FenrirTTSEngine {
     }
   }
 
+  clearWakeCheck(): void {
+    this.clearWakeCheckCallbacks();
+  }
+
+  isLiveNetworkBusy(): boolean {
+    return (
+      this.activeAbortController !== null ||
+      this.activePrefetchCount > 0 ||
+      this.pendingFetches.size > 0
+    );
+  }
+
   private hasWakeCheckWallClockExpired(): boolean {
     if (!this.wakeCheckBridgeActive || this.wakeCheckStartedAt <= 0) return false;
     return Date.now() - this.wakeCheckStartedAt >= this.wakeCheckDurationSec * 1000;
   }
 
-  private beginInternalSrcSwap(): number {
+  private beginInternalSrcSwap(timeoutMs = 1200): number {
     const token = ++this.srcSwapToken;
     this.isInternalSrcSwap = true;
     this.lastAudioSrcSwapAt = Date.now();
@@ -1107,7 +1225,7 @@ class FenrirTTSEngine {
           this.internalSrcSwapTimer = null;
           this.isInternalSrcSwap = false;
         }
-      }, 1200);
+      }, timeoutMs);
     }
     return token;
   }
@@ -1297,20 +1415,41 @@ class FenrirTTSEngine {
         this.utteranceStartedFired &&
         elapsedSinceStart < Math.min(1200, this.utteranceExpectedMs * 0.45);
 
+      const advanceBrowserChunkOrSentence = () => {
+        if (
+          this.browserSubChunks.length > 0 &&
+          this.browserSubChunkIndex + 1 < this.browserSubChunks.length
+        ) {
+          this.detachUtterance(utterance);
+          this.speakWithBrowser(
+            sentence,
+            formatTextForSpeech(sentence.text, this.activeBookId),
+            playbackId,
+            false,
+            this.browserSubChunkIndex + 1,
+            this.browserSubChunks
+          );
+          return;
+        }
+        this.handleBrowserSentenceComplete(sentence, utterance, playbackId);
+      };
+
       if (tooEarlyForCompletion && this.sentenceRetryCount < 3) {
         this.sentenceRetryCount++;
         this.speakWithBrowser(
           sentence,
           formatTextForSpeech(sentence.text, this.activeBookId),
           playbackId,
-          false
+          false,
+          this.browserSubChunkIndex,
+          this.browserSubChunks.length > 0 ? this.browserSubChunks : undefined
         );
         return;
       }
 
       const backgroundDropThresholdMs = Math.max(2200, this.utteranceExpectedMs * 1.15);
       if (elapsedSinceStart > backgroundDropThresholdMs) {
-        this.handleBrowserSentenceComplete(sentence, utterance, playbackId);
+        advanceBrowserChunkOrSentence();
         return;
       }
     }
@@ -1323,7 +1462,22 @@ class FenrirTTSEngine {
       } catch {
         // Ignore
       }
-      this.handleBrowserSentenceComplete(sentence, utterance, playbackId);
+      if (
+        this.browserSubChunks.length > 0 &&
+        this.browserSubChunkIndex + 1 < this.browserSubChunks.length
+      ) {
+        this.detachUtterance(utterance);
+        this.speakWithBrowser(
+          sentence,
+          formatTextForSpeech(sentence.text, this.activeBookId),
+          playbackId,
+          false,
+          this.browserSubChunkIndex + 1,
+          this.browserSubChunks
+        );
+      } else {
+        this.handleBrowserSentenceComplete(sentence, utterance, playbackId);
+      }
     }
   }
 
@@ -1395,7 +1549,14 @@ class FenrirTTSEngine {
               ? this.activeAudioBatchEndIndex
               : this.currentIndex;
           this.prefetchNextAiSegments(fromEnd);
-        } else if (synth && !synth.speaking && !synth.pending && !synth.paused && this.speechDispatchTimer === null) {
+        } else if (
+          synth &&
+          !synth.speaking &&
+          !synth.pending &&
+          !synth.paused &&
+          this.speechDispatchTimer === null &&
+          Date.now() - this.utteranceQueuedAt > 1500
+        ) {
           this.cancelSpeechInternal(false);
           this.isPaused = true;
           this.emitState('paused');
@@ -1547,7 +1708,11 @@ class FenrirTTSEngine {
   private syncPersistentAudioRate(audio: HTMLAudioElement): void {
     if (this.audioMode === 'speech' || this.audioMode === 'preview') {
       this.applyAudioRate(audio, this.rate);
-    } else if (this.audioMode === 'bridge' || this.audioMode === 'wake_check') {
+    } else if (
+      this.audioMode === 'bridge' ||
+      this.audioMode === 'wake_check' ||
+      this.audioMode === 'wake_confirm'
+    ) {
       this.applyAudioRate(audio, 1);
     }
   }
@@ -1557,7 +1722,13 @@ class FenrirTTSEngine {
     this.persistentAudioBound = true;
 
     audio.addEventListener('play', () => {
-      if (this.isInternalSrcSwap || this.audioMode === 'preview') return;
+      if (
+        this.isInternalSrcSwap ||
+        this.audioMode === 'preview' ||
+        this.audioMode === 'wake_confirm'
+      ) {
+        return;
+      }
       if (!this.isPaused && (this.status === 'playing' || this.wakeCheckBridgeActive)) return;
 
       // OS / Bluetooth directly triggered DOM play while engine was paused/stopped
@@ -1686,13 +1857,16 @@ class FenrirTTSEngine {
 
     audio.addEventListener('pause', () => {
       // Ignore our own pause(), src-swap transient pauses, active Bluetooth resume handshake ghost pauses,
-      // preview pauses, and natural track-end pauses.
+      // preview/bridge/wake_confirm pauses, foreground fetch transitions, and natural track-end pauses.
       if (
         this.expectedAudioPause ||
         this.isInternalSrcSwap ||
         this.isResuming ||
         this.audioMode === 'idle' ||
         this.audioMode === 'preview' ||
+        this.audioMode === 'bridge' ||
+        this.audioMode === 'wake_confirm' ||
+        this.activeAbortController !== null ||
         audio.ended
       ) {
         return;
@@ -1733,6 +1907,21 @@ class FenrirTTSEngine {
         return;
       }
 
+      if (mode === 'wake_confirm') {
+        this.resolveWakeConfirmChime();
+        queueMicrotask(() => {
+          if (
+            this.audioMode === 'wake_confirm' &&
+            !this.isPaused &&
+            this.activeAudioEpoch === endedEpoch &&
+            isPersistentAudioVoiceId(this.voiceURI)
+          ) {
+            this.switchToSilentBridge(endedPlaybackId);
+          }
+        });
+        return;
+      }
+
       if (mode === 'bridge') {
         if (!this.isPaused && this.status === 'playing' && endedEpoch === this.playbackEpoch) {
           this.enforceNavigatorPlayingState();
@@ -1756,6 +1945,10 @@ class FenrirTTSEngine {
 
     audio.addEventListener('error', () => {
       if (this.audioMode === 'idle' || this.isInternalSrcSwap) return;
+      if (this.audioMode === 'wake_confirm') {
+        this.resolveWakeConfirmChime();
+        return;
+      }
       if (this.audioMode === 'bridge' || this.audioMode === 'wake_check') return;
       if (this.activeAudioPlaybackId !== this.activePlaybackId) return;
 
@@ -1767,6 +1960,16 @@ class FenrirTTSEngine {
       }
 
       if (this.audioMode === 'speech') {
+        const failedEpoch = this.activeAudioEpoch;
+        const failedCacheKey = this.currentSpeechCacheKey;
+        if (
+          failedEpoch === this.playbackEpoch &&
+          !this.isPaused &&
+          this.status === 'playing' &&
+          this.scheduleSpeechRecoveryRetry(failedEpoch, failedCacheKey)
+        ) {
+          return;
+        }
         this.isPaused = true;
         this.playbackEpoch++;
         this.pausePersistentAudioToIdle();
@@ -1829,6 +2032,141 @@ class FenrirTTSEngine {
       this.switchToSilentBridge(`transition_${this.playbackEpoch}`);
     }
     FenrirMediaSession.reinforcePlayingState();
+  }
+
+  private resolveWakeConfirmChime(): void {
+    if (this.wakeConfirmTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.wakeConfirmTimer);
+      this.wakeConfirmTimer = null;
+    }
+    const resolver = this.wakeConfirmResolver;
+    this.wakeConfirmResolver = null;
+    resolver?.();
+  }
+
+  /**
+   * Plays the soft ~320 ms PCM WAV confirmation chime immediately on the single persistent <audio>
+   * element at a guaranteed 1.0x rate (preservesPitch = true), even if the user reads at 3.5x.
+   * Always resolves on ended, error, cancellation, or within a 450 ms hard safety timeout.
+   */
+  playWakeConfirmChime(): Promise<void> {
+    this.resolveWakeConfirmChime();
+    this.clearWakeCheckCallbacks();
+    this.isPaused = false;
+
+    const audio = this.ensurePersistentAudio();
+    if (!audio) {
+      return Promise.resolve();
+    }
+
+    const chimeUrl = getWakeConfirmChimeWavUrl();
+    const epoch = ++this.playbackEpoch;
+    const playbackId = `wake_confirm_${Date.now()}_${++this.playbackCounter}`;
+    this.activePlaybackId = playbackId;
+
+    const swapToken = this.swapPersistentAudioSource(
+      audio,
+      chimeUrl,
+      {
+        mode: 'wake_confirm',
+        loop: false,
+        playbackRate: 1,
+        volume: 1.0,
+        playbackId,
+        epoch,
+        sentence: null
+      },
+      true
+    );
+
+    // Strictly enforce 1.0x playbackRate & preservesPitch = true before playing
+    this.applyAudioRate(audio, 1);
+    try {
+      audio.currentTime = 0;
+    } catch {
+      // Ignore seek errors before metadata loads
+    }
+
+    FenrirMediaSession.setPlaybackState('playing');
+    FenrirMediaSession.reinforcePlayingState();
+
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        if (this.wakeConfirmTimer !== null && typeof window !== 'undefined') {
+          window.clearTimeout(this.wakeConfirmTimer);
+          this.wakeConfirmTimer = null;
+        }
+        if (this.wakeConfirmResolver === finish) {
+          this.wakeConfirmResolver = null;
+        }
+        resolve();
+      };
+
+      this.wakeConfirmResolver = finish;
+
+      if (typeof window !== 'undefined') {
+        this.wakeConfirmTimer = window.setTimeout(() => {
+          this.wakeConfirmTimer = null;
+          finish();
+          queueMicrotask(() => {
+            if (
+              this.audioMode === 'wake_confirm' &&
+              !this.isPaused &&
+              this.activeAudioEpoch === epoch &&
+              isPersistentAudioVoiceId(this.voiceURI)
+            ) {
+              this.switchToSilentBridge(playbackId);
+            }
+          });
+        }, 450);
+      }
+
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.then === 'function') {
+        void playPromise
+          .then(() => {
+            this.endInternalSrcSwap(swapToken);
+            if (this.audioMode === 'wake_confirm') {
+              this.applyAudioRate(audio, 1);
+            }
+          })
+          .catch(() => {
+            this.endInternalSrcSwap(swapToken);
+            finish();
+          });
+      } else {
+        this.endInternalSrcSwap(swapToken);
+      }
+    });
+  }
+
+  /**
+   * Starts fetching/warming the audio batch for `sentenceIndex` (default 0) in the background
+   * without disturbing the persistent <audio> element (used during parallel wake-confirm chime).
+   */
+  prefetchSentenceAudio(sentenceIndex = 0): void {
+    if (!isPersistentAudioVoiceId(this.voiceURI) || this.sentences.length === 0 || this.isPaused) {
+      return;
+    }
+    const targetIdx = this.findNextNonEmptyIndex(sentenceIndex);
+    if (targetIdx === -1) return;
+    const { batch } = this.getCanonicalAiBatchForSentence(targetIdx);
+    if (!this.getCachedAiAudioUrl(batch.cacheKey) && !this.hasLivePendingFetch(batch.cacheKey)) {
+      if (!this.prefetchAbortController || this.prefetchAbortController.signal.aborted) {
+        this.prefetchAbortController = new AbortController();
+      }
+      const signal = this.prefetchAbortController.signal;
+      void this.fetchAiAudioUrlWithRetry(
+        batch,
+        signal,
+        AI_FETCH_MAX_RETRIES,
+        AI_FETCH_TIMEOUT_MS
+      ).catch(() => {});
+    }
+    this.prefetchNextAiSegments(batch.endIndex);
   }
 
   /**
@@ -2084,6 +2422,12 @@ class FenrirTTSEngine {
     return false;
   }
 
+  private isUrlBoundToAudioElement(url: string): boolean {
+    const audio = this.persistentAudio;
+    if (!audio) return false;
+    return audio.src === url || audio.currentSrc === url;
+  }
+
   private flushRetiredBlobUrls(): void {
     if (this.retiredBlobUrls.size === 0) return;
     const preservedPausedUrl = this.pausedResumeSnapshot?.url ?? null;
@@ -2091,6 +2435,7 @@ class FenrirTTSEngine {
       if (
         url !== this.currentSpeechUrl &&
         url !== preservedPausedUrl &&
+        !this.isUrlBoundToAudioElement(url) &&
         !isProtectedSystemWavUrl(url) &&
         !this.isUrlHeldInCache(url)
       ) {
@@ -2107,7 +2452,12 @@ class FenrirTTSEngine {
   private retireOrRevokeBlobUrl(url: string | null | undefined): void {
     if (!url || !url.startsWith('blob:') || isProtectedSystemWavUrl(url)) return;
     const preservedPausedUrl = this.pausedResumeSnapshot?.url ?? null;
-    if (url === this.currentSpeechUrl || url === preservedPausedUrl || this.isUrlHeldInCache(url)) {
+    if (
+      url === this.currentSpeechUrl ||
+      url === preservedPausedUrl ||
+      this.isUrlBoundToAudioElement(url) ||
+      this.isUrlHeldInCache(url)
+    ) {
       this.retiredBlobUrls.add(url);
       return;
     }
@@ -2131,7 +2481,7 @@ class FenrirTTSEngine {
     audio: HTMLAudioElement,
     nextSrc: string,
     options: {
-      mode: 'bridge' | 'speech' | 'preview' | 'wake_check';
+      mode: 'bridge' | 'speech' | 'preview' | 'wake_check' | 'wake_confirm';
       loop: boolean;
       playbackRate: number;
       volume: number;
@@ -2149,7 +2499,7 @@ class FenrirTTSEngine {
     const prevSpeechUrl = this.currentSpeechUrl;
     const prevSpeechCacheKey = this.currentSpeechCacheKey;
     const nextSpeechCacheKey = options.mode === 'speech' ? (options.cacheKey ?? null) : null;
-    const swapToken = this.beginInternalSrcSwap();
+    const swapToken = this.beginInternalSrcSwap(holdSwapGuardUntilPlaySettles ? 4000 : 1200);
     this.expectedAudioPause = false;
     this.rateSyncAttemptsForSrc = 0;
     this.audioMode = options.mode;
@@ -2177,7 +2527,11 @@ class FenrirTTSEngine {
         : -1;
     this.activeAudioBatchSlices = options.batchSlices ? options.batchSlices.slice() : [];
     this.currentSpeechUrl =
-      options.mode === 'bridge' || options.mode === 'wake_check' ? null : nextSrc;
+      options.mode === 'bridge' ||
+      options.mode === 'wake_check' ||
+      options.mode === 'wake_confirm'
+        ? null
+        : nextSrc;
     this.currentSpeechCacheKey = nextSpeechCacheKey;
 
     // Release already-played speech chunk from audioCache so its Blob URL is promptly revoked
@@ -2823,11 +3177,21 @@ class FenrirTTSEngine {
           throw new DOMException('Aborted', 'AbortError');
         }
         const canRetry =
-          attempt < maxRetries && isRetryableTtsNetworkOrTimeoutError(err);
+          attempt < maxRetries &&
+          isRetryableTtsNetworkOrTimeoutError(err, parentSignal.aborted);
         if (!canRetry) {
           throw err;
         }
-        await this.waitAbortableMs(450, parentSignal);
+        const isRateLimit = err instanceof TtsHttpError && err.status === 429;
+        const retryDelayMs =
+          attempt === 0
+            ? isRateLimit
+              ? 1600
+              : 1200
+            : isRateLimit
+              ? 3000
+              : 2500;
+        await this.waitAbortableMs(retryDelayMs, parentSignal);
       } finally {
         parentSignal.removeEventListener('abort', onParentAbort);
       }
@@ -3100,7 +3464,12 @@ class FenrirTTSEngine {
                 if (epoch !== this.playbackEpoch || this.isPaused || playbackId !== this.activePlaybackId) {
                   return;
                 }
-                if (err instanceof DOMException && err.name === 'AbortError') return;
+                if (err instanceof DOMException && err.name === 'AbortError' && !audio.paused) {
+                  return;
+                }
+                if (this.scheduleSpeechRecoveryRetry(epoch, nextBatch.cacheKey)) {
+                  return;
+                }
                 this.isPaused = true;
                 this.playbackEpoch++;
                 this.pausePersistentAudioToIdle();
@@ -3346,7 +3715,12 @@ class FenrirTTSEngine {
         if (epoch !== this.playbackEpoch || this.isPaused || playbackId !== this.activePlaybackId) {
           return;
         }
-        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (err instanceof DOMException && err.name === 'AbortError' && !audio.paused) {
+          return;
+        }
+        if (this.scheduleSpeechRecoveryRetry(epoch, batch.cacheKey)) {
+          return;
+        }
         this.isPaused = true;
         this.playbackEpoch++;
         this.pausePersistentAudioToIdle();
@@ -3363,11 +3737,56 @@ class FenrirTTSEngine {
     await this.awaitAndPlayAiBatch(audio, batch, playbackId, epoch, initialSeekFraction);
   }
 
+  private scheduleSpeechRecoveryRetry(
+    epoch: number,
+    evictCacheKey?: string | null
+  ): boolean {
+    if (
+      epoch !== this.playbackEpoch ||
+      this.isPaused ||
+      this.status !== 'playing' ||
+      this.sentenceRetryCount >= 2 ||
+      typeof window === 'undefined'
+    ) {
+      return false;
+    }
+    this.sentenceRetryCount++;
+    const retryDelayMs = this.sentenceRetryCount === 1 ? 1200 : 2500;
+
+    if (evictCacheKey) {
+      const evictedUrl = this.audioCache.get(evictCacheKey);
+      this.audioCache.delete(evictCacheKey);
+      if (evictedUrl) {
+        this.retiredBlobUrls.add(evictedUrl);
+      }
+    }
+
+    if (this.speechRetryTimer !== null) {
+      window.clearTimeout(this.speechRetryTimer);
+      this.speechRetryTimer = null;
+    }
+
+    if (isPersistentAudioVoiceId(this.voiceURI)) {
+      this.switchToSilentBridge(`retry_${epoch}_${this.sentenceRetryCount}`);
+    }
+
+    this.speechRetryTimer = window.setTimeout(() => {
+      this.speechRetryTimer = null;
+      if (epoch !== this.playbackEpoch || this.isPaused || this.status !== 'playing') {
+        return;
+      }
+      this.speakCurrent(false, true);
+    }, retryDelayMs);
+    return true;
+  }
+
   private speakWithBrowser(
     sentence: SpeechSentence,
     spokenText: string,
     playbackId: string,
-    delayBeforeSpeak: boolean
+    delayBeforeSpeak: boolean,
+    subChunkIndex = 0,
+    subChunksOverride?: string[]
   ): void {
     if (!hasSpeech || !synth) {
       this.emitState('stopped');
@@ -3379,7 +3798,14 @@ class FenrirTTSEngine {
       return;
     }
 
-    const utterance = new SpeechSynthesisUtterance(spokenText);
+    // Sub-chunk long sentences (<=155 chars) strictly for Web Speech Synthesis so Chrome/Android's
+    // ~15-second silent utterance cutoff never truncates speech, without altering SpeechSentence indices.
+    const chunks = subChunksOverride ?? splitBrowserSpokenTextChunks(spokenText, 155);
+    const activeChunkText = chunks[subChunkIndex] ?? spokenText;
+    this.browserSubChunks = chunks;
+    this.browserSubChunkIndex = subChunkIndex;
+
+    const utterance = new SpeechSynthesisUtterance(activeChunkText);
 
     // Dialogue separation subtly adjusts tone/rate for quoted dialogue when enabled
     let effectivePitch = this.getSelectedPitchValue();
@@ -3423,9 +3849,11 @@ class FenrirTTSEngine {
     this.utteranceRetried = 0;
     this.utteranceQueuedAt = Date.now();
     this.utteranceStartedAt = 0;
+    const chunkWeightRatio =
+      spokenText.length > 0 ? Math.max(0.15, Math.min(1, activeChunkText.length / spokenText.length)) : 1;
     this.utteranceExpectedMs = Math.max(
-      2000,
-      Math.round((sentence.baseDurationSec / Math.max(0.5, effectiveRate)) * 1000)
+      1800,
+      Math.round(((sentence.baseDurationSec * chunkWeightRatio) / Math.max(0.5, effectiveRate)) * 1000)
     );
     if (typeof window !== 'undefined') {
       window.__oblivionActiveUtterance = utterance;
@@ -3439,6 +3867,12 @@ class FenrirTTSEngine {
     };
 
     utterance.onend = () => {
+      if (playbackId !== this.activePlaybackId || this.status !== 'playing') return;
+      if (subChunkIndex + 1 < chunks.length) {
+        this.detachUtterance(utterance);
+        this.speakWithBrowser(sentence, spokenText, playbackId, false, subChunkIndex + 1, chunks);
+        return;
+      }
       this.handleBrowserSentenceComplete(sentence, utterance, playbackId);
     };
 
@@ -3454,7 +3888,7 @@ class FenrirTTSEngine {
           this.speechDispatchTimer = window.setTimeout(() => {
             this.speechDispatchTimer = null;
             if (playbackId !== this.activePlaybackId || this.status !== 'playing') return;
-            this.speakWithBrowser(sentence, spokenText, playbackId, false);
+            this.speakWithBrowser(sentence, spokenText, playbackId, false, subChunkIndex, chunks);
           }, this.scaleDelayByRate(260, 45));
         }
         return;
@@ -3467,7 +3901,9 @@ class FenrirTTSEngine {
     };
 
     this.emitState('playing');
-    this.emitSentenceProgress(sentence, true);
+    if (subChunkIndex === 0) {
+      this.emitSentenceProgress(sentence, true);
+    }
     this.startBrowserHeartbeat(playbackId);
 
     const dispatchSpeak = () => {
@@ -3486,7 +3922,7 @@ class FenrirTTSEngine {
 
     const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
     const scaledDelayMs = this.scaleDelayByRate(35, 0);
-    if (delayBeforeSpeak && !isHidden && scaledDelayMs > 0 && typeof window !== 'undefined') {
+    if (delayBeforeSpeak && subChunkIndex === 0 && !isHidden && scaledDelayMs > 0 && typeof window !== 'undefined') {
       this.speechDispatchTimer = window.setTimeout(() => {
         this.speechDispatchTimer = null;
         dispatchSpeak();
@@ -3496,7 +3932,7 @@ class FenrirTTSEngine {
     }
   }
 
-  private speakCurrent(delayBeforeSpeak: boolean): void {
+  private speakCurrent(delayBeforeSpeak: boolean, preserveRetryCount = false): void {
     this.clearWakeCheckCallbacks();
     if (this.isPaused) return;
     const nextIdx = this.findNextNonEmptyIndex(this.currentIndex);
@@ -3510,7 +3946,9 @@ class FenrirTTSEngine {
     }
 
     this.currentIndex = nextIdx;
-    this.sentenceRetryCount = 0;
+    if (!preserveRetryCount) {
+      this.sentenceRetryCount = 0;
+    }
     const sentence = this.sentences[nextIdx];
     const playbackId = `pb_${Date.now()}_${++this.playbackCounter}`;
     const epoch = this.playbackEpoch;
@@ -4310,6 +4748,7 @@ class FenrirTTSEngine {
     this.isPaused = true;
     this.playbackEpoch++;
     this.clearWakeCheckCallbacks();
+    this.resolveWakeConfirmChime();
 
     if (this.isPreview) {
       this.stopPreview();
@@ -4334,6 +4773,7 @@ class FenrirTTSEngine {
     this.playbackEpoch++;
     this.lastPauseHandledAt = Date.now();
     this.clearWakeCheckCallbacks();
+    this.resolveWakeConfirmChime();
     this.finishPreview();
     this.cancelSpeechInternal(false, true, false);
     FenrirMediaSession.endChapterTransition(false);

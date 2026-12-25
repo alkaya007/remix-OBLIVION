@@ -1348,9 +1348,10 @@ export async function autoCacheSingleChapterSilent(params: {
   voiceSettings: OfflineVoiceSettings;
   interChunkDelayMs?: number;
   signal: AbortSignal;
+  shouldYieldForLivePlayback?: () => boolean;
 }): Promise<AutoCacheChapterOutcome> {
-  const { bookId, chapterMeta, voiceSettings, signal } = params;
-  const interChunkDelayMs = params.interChunkDelayMs ?? 700;
+  const { bookId, chapterMeta, voiceSettings, signal, shouldYieldForLivePlayback } = params;
+  const interChunkDelayMs = params.interChunkDelayMs ?? 1100;
 
   const isAbortedOrSuperseded = () => signal.aborted || downloadSnapshot.running;
 
@@ -1431,6 +1432,16 @@ export async function autoCacheSingleChapterSilent(params: {
     // Respect the 250 MB cap strictly in silent mode so auto-cache never evicts manual downloads
     if (calculateStoreTotalBytes(readMetaStore()) >= OFFLINE_AUDIO_MAX_BYTES) {
       return 'stopped_quota_or_error';
+    }
+
+    // Always yield network priority to live playback & foreground prefetch so Block 2 never hits 429
+    if (shouldYieldForLivePlayback) {
+      let yieldWaitMs = 0;
+      while (shouldYieldForLivePlayback() && yieldWaitMs < 12_000) {
+        await abortableDelay(500, signal);
+        if (isAbortedOrSuperseded()) return 'aborted';
+        yieldWaitMs += 500;
+      }
     }
 
     let blob: Blob;

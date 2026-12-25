@@ -53,11 +53,12 @@ const CHAPTER_END_SLEEP_CHECK_KEY = 'oblivion_tts_chapter_end_sleep_check';
 const CHAPTER_END_CHIME_KEY = 'oblivion_tts_chapter_end_chime';
 const AUTO_CACHE_NEXT3_KEY = 'oblivion_tts_auto_cache_next3';
 const WAKE_CHECK_DURATION_MS = 20_000;
+const WAKE_CONFIRM_DOUBLE_SKIP_GUARD_MS = 1200;
 const DEFAULT_WORD_SEEK_STEP = 12;
 const LISTENING_FLUSH_INTERVAL_SEC = 30;
 const MAX_LISTENING_FLUSH_SEC = 600;
-const AUTO_CACHE_START_DELAY_MS = 4000;
-const AUTO_CACHE_INTER_CHUNK_DELAY_MS = 700;
+const AUTO_CACHE_START_DELAY_MS = 6000;
+const AUTO_CACHE_INTER_CHUNK_DELAY_MS = 1100;
 
 export interface TtsSession {
   bookId: string;
@@ -231,6 +232,7 @@ class GlobalTtsController {
   private wakeCheckNextChapterIndex: number | null = null;
   private wakeCheckNextChapterTitle: string | null = null;
   private wakeCheckStartedAt = 0;
+  private wakeCheckEpoch = 0;
   private wakeCheckFallbackTimerId: number | null = null;
   private wakeActivityCleanup: (() => void) | null = null;
   private shakeListenerReason: 'wake_check' | 'sleep_timer' | null = null;
@@ -261,6 +263,7 @@ class GlobalTtsController {
   private chapterLoadCounter = 0;
   private lastPauseCommandAt = 0;
   private lastPlayCommandAt = 0;
+  private lastWakeConfirmAt = 0;
   private lastIdbSaveAt = 0;
   private lastNotificationSyncAt = 0;
   private prefetchedInstantKey: string | null = null;
@@ -524,11 +527,17 @@ class GlobalTtsController {
           this.cancelWakeCheckAndStop();
           return;
         }
-        this.stop();
+        // Android Chrome / OS screen-off audio focus transitions can emit spurious MediaSession 'stop'.
+        // Safely pause instead of destroying the session so lock-screen resume & progress remain intact;
+        // explicit UI Stop / notification panel Stop still invoke GlobalTts.stop() directly.
+        this.pause();
       },
       onNextTrack: () => {
         if (this.wakeCheckActive) {
           this.confirmWakeCheckAndContinue();
+          return;
+        }
+        if (Date.now() - this.lastWakeConfirmAt < WAKE_CONFIRM_DOUBLE_SKIP_GUARD_MS) {
           return;
         }
         void this.goToChapterOffset(1);
@@ -1061,7 +1070,8 @@ class GlobalTtsController {
           chapterMeta: chMeta,
           voiceSettings,
           interChunkDelayMs: AUTO_CACHE_INTER_CHUNK_DELAY_MS,
-          signal
+          signal,
+          shouldYieldForLivePlayback: () => FenrirTTS.isLiveNetworkBusy()
         });
 
         if (runId !== this.autoCacheRunId || signal.aborted) {
@@ -1472,6 +1482,13 @@ class GlobalTtsController {
 
     const loadToken = ++this.chapterLoadCounter;
     this.clearWakeCheckState();
+    // Clear any already-expired sleep timer left over from an earlier paused/stopped session
+    if (this.sleepDeadline !== null && this.sleepDeadline <= Date.now()) {
+      this.sleepTimerMode = 'off';
+      this.sleepDeadline = null;
+      this.sleepRemainingSec = 0;
+      this.stopSleepInterval();
+    }
     this.prefetchedInstantKey = null;
 
     const chaptersList =
@@ -1632,7 +1649,10 @@ class GlobalTtsController {
   private async loadChapterIntoActiveSession(
     targetChapterIndex: number,
     autoPlay: boolean,
-    notifyReader: boolean
+    notifyReader: boolean,
+    options?: {
+      waitBeforeAudioPlay?: Promise<void>;
+    }
   ): Promise<boolean> {
     if (!this.session) return false;
     const { bookId, chaptersList } = this.session;
@@ -1642,6 +1662,7 @@ class GlobalTtsController {
 
     this.flushListeningDuration({ minSeconds: 1, keepTracking: autoPlay });
     this.cancelAutoCacheNext3({ resetStatus: true, silentEmit: true });
+    this.clearWakeCheckState();
 
     const loadToken = ++this.chapterLoadCounter;
     const epoch = this.playbackEpoch;
@@ -1721,6 +1742,21 @@ class GlobalTtsController {
     );
     const sentencesVersionKey = FenrirTTS.getSentencesIdentity().versionKey;
     const firstParagraphIdx = builtSentences[0]?.paragraphIndex ?? 0;
+
+    // If a wake-confirmation chime is currently playing (~320 ms), warm Block 1 from Cache API / cloud
+    // in parallel, then wait for the chime to finish right before committing & playing speech audio.
+    if (autoPlay && options?.waitBeforeAudioPlay) {
+      FenrirTTS.prefetchSentenceAudio(0);
+      await options.waitBeforeAudioPlay;
+      if (
+        loadToken !== this.chapterLoadCounter ||
+        epoch !== this.playbackEpoch ||
+        !this.session ||
+        this.session.bookId !== bookId
+      ) {
+        return false;
+      }
+    }
 
     const nextChapterTitle = resolved.title;
     const isExplicitFirstChapterReset = targetChapterIndex === 0;
@@ -1887,10 +1923,12 @@ class GlobalTtsController {
     this.wakeCheckNextChapterIndex = null;
     this.wakeCheckNextChapterTitle = null;
     this.wakeCheckStartedAt = 0;
+    this.wakeCheckEpoch = 0;
     if (this.wakeCheckFallbackTimerId !== null && typeof window !== 'undefined') {
       window.clearTimeout(this.wakeCheckFallbackTimerId);
       this.wakeCheckFallbackTimerId = null;
     }
+    FenrirTTS.clearWakeCheck();
     this.stopManagedShakeListener('wake_check');
     if (this.wakeActivityCleanup) {
       this.wakeActivityCleanup();
@@ -1899,7 +1937,13 @@ class GlobalTtsController {
   }
 
   private checkWakeCheckWallClockExpired(): boolean {
-    if (!this.wakeCheckActive || this.wakeCheckStartedAt <= 0) return false;
+    if (
+      !this.wakeCheckActive ||
+      this.wakeCheckStartedAt <= 0 ||
+      this.wakeCheckEpoch !== this.playbackEpoch
+    ) {
+      return false;
+    }
     const elapsedMs = Date.now() - this.wakeCheckStartedAt;
     if (elapsedMs >= WAKE_CHECK_DURATION_MS) {
       this.expireWakeCheckAndSleep();
@@ -1926,6 +1970,7 @@ class GlobalTtsController {
     const durationSec = Math.round(WAKE_CHECK_DURATION_MS / 1000);
 
     this.wakeCheckActive = true;
+    this.wakeCheckEpoch = wakeEpoch;
     this.wakeCheckStartedAt = Date.now();
     this.wakeCheckRemainingSec = durationSec;
     this.wakeCheckNextChapterIndex = nextChapterIndex;
@@ -2038,17 +2083,26 @@ class GlobalTtsController {
   confirmWakeCheckAndContinue(): void {
     if (!this.wakeCheckActive || this.wakeCheckNextChapterIndex === null) return;
     const nextIdx = this.wakeCheckNextChapterIndex;
+
+    // 1. Synchronously disarm 20s wake-check state & timers FIRST so approval at 19.8s can never sleep
     this.clearWakeCheckState();
     this.playbackEpoch++;
-    this.lastPlayCommandAt = Date.now();
+    const now = Date.now();
+    this.lastPlayCommandAt = now;
+    this.lastWakeConfirmAt = now;
 
-    // Seamlessly switch to 15s dither loading bridge without ever setting MediaSession to 'none'
-    FenrirTTS.keepAliveBridgeForTransition();
+    // 2. Keep MediaSession 'playing' and immediately play the 1.0x soft PCM WAV confirmation chime
     FenrirMediaSession.beginChapterTransition();
+    const chimePromise = FenrirTTS.playWakeConfirmChime();
 
     this.uiHooks.onShowToast?.('Devam ediliyor, sonraki bölüme geçildi.');
     this.emit();
-    void this.loadChapterIntoActiveSession(nextIdx, true, true);
+
+    // 3. Load next chapter from IndexedDB & warm Block 1 IN PARALLEL while chime plays,
+    //    only waiting for chimePromise right before starting the next chapter's speech audio
+    void this.loadChapterIntoActiveSession(nextIdx, true, true, {
+      waitBeforeAudioPlay: chimePromise
+    });
   }
 
   cancelWakeCheckAndStop(): void {
@@ -2116,6 +2170,7 @@ class GlobalTtsController {
 
     this.lastPlayCommandAt = now;
     this.playbackEpoch++;
+    this.clearWakeCheckState();
 
     // Ensure FenrirTTS currently holds this session's exact sentences & paragraph mapping
     this.ensureSessionSentencesSynced();
@@ -2189,6 +2244,10 @@ class GlobalTtsController {
     this.flushListeningDuration({ minSeconds: 1, keepTracking: false });
     this.cancelAutoCacheNext3({ resetStatus: false, silentEmit: true });
     this.clearWakeCheckState();
+    this.sleepTimerMode = 'off';
+    this.sleepDeadline = null;
+    this.sleepRemainingSec = 0;
+    this.stopSleepInterval();
     this.stopManagedShakeListener();
     this.persistCurrentSessionProgress();
     FenrirTTS.cancelPreview();
@@ -2325,6 +2384,9 @@ class GlobalTtsController {
 
   async goToChapterOffset(delta: -1 | 1): Promise<void> {
     if (!this.session) return;
+    if (delta > 0 && Date.now() - this.lastWakeConfirmAt < WAKE_CONFIRM_DOUBLE_SKIP_GUARD_MS) {
+      return;
+    }
     this.clearWakeCheckState();
 
     const targetIdx = this.session.chapterIndex + delta;
