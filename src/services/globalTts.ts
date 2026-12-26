@@ -378,7 +378,24 @@ class GlobalTtsController {
           this.flushListeningDuration({ minSeconds: 1, keepTracking: false });
         }
         if (this.session) {
-          this.session = { ...this.session, status };
+          const engineSentenceIdx = FenrirTTS.getCurrentSentenceIndex();
+          const hasValidEngineIdx =
+            engineSentenceIdx >= 0 && engineSentenceIdx < this.session.sentences.length;
+          const nextSentenceIdx = hasValidEngineIdx
+            ? engineSentenceIdx
+            : this.session.currentSentenceIndex;
+          const nextParagraphIdx =
+            this.session.sentences[nextSentenceIdx]?.paragraphIndex ??
+            this.session.currentParagraphIndex;
+          this.session = {
+            ...this.session,
+            currentSentenceIndex: nextSentenceIdx,
+            currentParagraphIndex: nextParagraphIdx,
+            status
+          };
+          if (status === 'paused') {
+            this.persistCurrentSessionProgress();
+          }
         }
         this.syncListeningTimerState();
         this.scheduleAutoCacheEvaluation();
@@ -714,6 +731,20 @@ class GlobalTtsController {
           });
         }
         if (this.session) {
+          const engineSentenceIdx = FenrirTTS.getCurrentSentenceIndex();
+          if (
+            engineSentenceIdx >= 0 &&
+            engineSentenceIdx < this.session.sentences.length &&
+            engineSentenceIdx !== this.session.currentSentenceIndex
+          ) {
+            this.session = {
+              ...this.session,
+              currentSentenceIndex: engineSentenceIdx,
+              currentParagraphIndex:
+                this.session.sentences[engineSentenceIdx]?.paragraphIndex ??
+                this.session.currentParagraphIndex
+            };
+          }
           if (Date.now() - this.lastIdbSaveAt > 500) {
             this.persistCurrentSessionProgress();
           }
@@ -2212,8 +2243,18 @@ class GlobalTtsController {
 
     FenrirTTS.pause();
     if (this.session) {
+      const engineSentenceIdx = FenrirTTS.getCurrentSentenceIndex();
+      const safeSentenceIdx =
+        engineSentenceIdx >= 0 && engineSentenceIdx < this.session.sentences.length
+          ? engineSentenceIdx
+          : this.session.currentSentenceIndex;
+      const safeParagraphIdx =
+        this.session.sentences[safeSentenceIdx]?.paragraphIndex ??
+        this.session.currentParagraphIndex;
       this.session = {
         ...this.session,
+        currentSentenceIndex: safeSentenceIdx,
+        currentParagraphIndex: safeParagraphIdx,
         status: 'paused'
       };
       // Keep active MediaSession metadata + 'paused' state (NEVER 'none') so headset Play stays bound
@@ -2231,6 +2272,25 @@ class GlobalTtsController {
     }
     if (!this.session) return;
     if (this.session.status === 'playing') {
+      // Self-heal zombie 'playing' state in 1 tap instead of requiring Pause then Play
+      if (!FenrirTTS.isEffectivelyPlaying()) {
+        const engineSentenceIdx = FenrirTTS.getCurrentSentenceIndex();
+        if (
+          engineSentenceIdx >= 0 &&
+          engineSentenceIdx < this.session.sentences.length &&
+          engineSentenceIdx !== this.session.currentSentenceIndex
+        ) {
+          this.session = {
+            ...this.session,
+            currentSentenceIndex: engineSentenceIdx,
+            currentParagraphIndex:
+              this.session.sentences[engineSentenceIdx]?.paragraphIndex ??
+              this.session.currentParagraphIndex
+          };
+        }
+        this.playOrResume();
+        return;
+      }
       this.pause();
     } else {
       this.playOrResume();

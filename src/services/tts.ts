@@ -605,7 +605,9 @@ export function splitParagraphsIntoSentences(
 const MAX_CACHE_ENTRIES = 16;
 const PREFETCH_BATCH_DEPTH = 10;
 const PREFETCH_CONCURRENCY = 2;
-const AI_FETCH_TIMEOUT_MS = 15_000;
+const FREE_CLOUD_PREFETCH_CONCURRENCY = 3;
+const AI_FETCH_TIMEOUT_MS = 12_000;
+const AI_OVERALL_FETCH_GUARD_MS = 26_000;
 const AI_FETCH_MAX_RETRIES = 2;
 const BRIDGE_DELAY_MS = 300;
 const BLOCK_TARGET_MIN_CHARS = 1400;
@@ -973,6 +975,7 @@ class FenrirTTSEngine {
   private resumeGuardTimer: number | null = null;
   private lastPauseHandledAt = 0;
   private lastPlayHandledAt = 0;
+  private speechPausedDetectedAt = 0;
   private isApplyingAudioRate = false;
   private rateSyncAttemptsForSrc = 0;
   private activeAiVoiceName = 'Fenrir';
@@ -1157,12 +1160,18 @@ class FenrirTTSEngine {
     return Math.max(minDelayMs, Math.round(baseDelayMs / effectiveRate));
   }
 
+  private isAudioAtOrNearEnd(audio: HTMLAudioElement): boolean {
+    if (audio.ended) return true;
+    const duration = audio.duration;
+    return Number.isFinite(duration) && duration > 0.2 && audio.currentTime >= duration - 0.15;
+  }
+
   private syncProgressFromActiveAudioTime(audio: HTMLAudioElement, emitProgress = true): void {
     if (
       this.audioMode !== 'speech' ||
       this.status !== 'playing' ||
       this.activeAudioPlaybackId !== this.activePlaybackId ||
-      this.activeAudioBatchSlices.length <= 1
+      this.activeAudioBatchSlices.length === 0
     ) {
       return;
     }
@@ -1177,6 +1186,108 @@ class FenrirTTSEngine {
       this.activeAudioSentence = matched.sentence;
       if (emitProgress) {
         this.emitSentenceProgress(matched.sentence, false);
+      }
+    }
+  }
+
+  private transitionToTruthfulPausedFromZombie(): void {
+    const audio = this.persistentAudio;
+    if (audio && this.audioMode === 'speech') {
+      this.syncProgressFromActiveAudioTime(audio, true);
+      if (this.isAudioAtOrNearEnd(audio)) {
+        const searchFrom =
+          (this.activeAudioBatchEndIndex >= this.currentIndex
+            ? this.activeAudioBatchEndIndex
+            : this.currentIndex) + 1;
+        const nextIdx = this.findNextNonEmptyIndex(searchFrom);
+        if (nextIdx !== -1) {
+          this.currentIndex = nextIdx;
+          const nextSentence = this.sentences[nextIdx];
+          if (nextSentence) {
+            this.emitSentenceProgress(nextSentence, true);
+          }
+        }
+      }
+    }
+    this.speechPausedDetectedAt = 0;
+    const preservePausedBlob = this.capturePausedResumeSnapshot();
+    this.isPaused = true;
+    this.playbackEpoch++;
+    this.clearSpeechTimers();
+    this.clearWakeCheckCallbacks();
+    this.pausePersistentAudioToIdle(preservePausedBlob);
+    FenrirMediaSession.endChapterTransition(false, 'paused');
+    this.emitState('paused');
+  }
+
+  private attemptSelfHealZombiePlayback(audio: HTMLAudioElement): void {
+    if (
+      this.status !== 'playing' ||
+      this.isPaused ||
+      this.wakeCheckBridgeActive ||
+      this.audioMode === 'wake_confirm' ||
+      this.activeAbortController !== null ||
+      this.isInternalSrcSwap ||
+      this.isResuming
+    ) {
+      return;
+    }
+
+    if (this.audioMode === 'speech') {
+      this.syncProgressFromActiveAudioTime(audio, true);
+      if (this.isAudioAtOrNearEnd(audio)) {
+        this.speechPausedDetectedAt = 0;
+        this.handleSpeechAudioEnded(
+          audio,
+          this.activeAudioPlaybackId,
+          this.activeAudioSentence,
+          this.activeAudioEpoch
+        );
+        return;
+      }
+    }
+
+    if (this.speechRetryTimer !== null) {
+      if (typeof window !== 'undefined') {
+        window.clearTimeout(this.speechRetryTimer);
+      }
+      this.speechRetryTimer = null;
+      this.speechPausedDetectedAt = 0;
+      this.speakCurrent(false, true);
+      return;
+    }
+
+    if (this.audioMode === 'idle') {
+      this.transitionToTruthfulPausedFromZombie();
+      return;
+    }
+
+    if (audio.paused) {
+      const epoch = this.playbackEpoch;
+      const playbackId = this.activePlaybackId;
+      this.speechPausedDetectedAt = 0;
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.then === 'function') {
+        void playPromise
+          .then(() => {
+            if (epoch !== this.playbackEpoch || this.isPaused) return;
+            this.syncPersistentAudioRate(audio);
+            this.enforceNavigatorPlayingState();
+          })
+          .catch(() => {
+            if (
+              epoch !== this.playbackEpoch ||
+              this.isPaused ||
+              playbackId !== this.activePlaybackId ||
+              this.status !== 'playing'
+            ) {
+              return;
+            }
+            if (!audio.paused && !this.isAudioAtOrNearEnd(audio)) {
+              return;
+            }
+            this.transitionToTruthfulPausedFromZombie();
+          });
       }
     }
   }
@@ -1344,12 +1455,45 @@ class FenrirTTSEngine {
     if (this.status !== 'playing') return;
 
     if (isPersistentAudioVoiceId(this.voiceURI)) {
+      const audio = this.persistentAudio;
+      if (!audio) return;
+
+      if (this.audioMode === 'speech') {
+        this.syncProgressFromActiveAudioTime(audio, true);
+        // 4x speed Android Chrome safety net: <audio> can stop 0.05-0.15s before duration without firing 'ended'
+        if (
+          !this.isInternalSrcSwap &&
+          !this.isResuming &&
+          this.activeAbortController === null &&
+          (audio.ended || (audio.paused && this.isAudioAtOrNearEnd(audio)))
+        ) {
+          this.speechPausedDetectedAt = 0;
+          this.handleSpeechAudioEnded(
+            audio,
+            this.activeAudioPlaybackId,
+            this.activeAudioSentence,
+            this.activeAudioEpoch
+          );
+          return;
+        }
+      }
+
       if (
-        this.persistentAudio &&
-        !this.persistentAudio.paused &&
-        !(typeof document !== 'undefined' && document.hidden)
+        !this.wakeCheckBridgeActive &&
+        this.audioMode !== 'wake_confirm' &&
+        this.activeAbortController === null &&
+        !this.isInternalSrcSwap &&
+        !this.isResuming &&
+        (audio.paused || this.audioMode === 'idle')
       ) {
-        this.syncProgressFromActiveAudioTime(this.persistentAudio, true);
+        const now = Date.now();
+        if (this.speechPausedDetectedAt === 0) {
+          this.speechPausedDetectedAt = now;
+        } else if (now - this.speechPausedDetectedAt >= 2000) {
+          this.attemptSelfHealZombiePlayback(audio);
+        }
+      } else {
+        this.speechPausedDetectedAt = 0;
       }
       return;
     }
@@ -1525,30 +1669,42 @@ class FenrirTTSEngine {
           const audio = this.persistentAudio;
           if (audio) {
             this.syncPersistentAudioRate(audio);
-            if (audio.ended && this.audioMode === 'speech') {
+            if (this.audioMode === 'speech') {
+              this.syncProgressFromActiveAudioTime(audio, false);
+            }
+            if (this.audioMode === 'speech' && this.isAudioAtOrNearEnd(audio)) {
+              this.speechPausedDetectedAt = 0;
               this.handleSpeechAudioEnded(
                 audio,
                 this.activeAudioPlaybackId,
                 this.activeAudioSentence,
                 this.activeAudioEpoch
               );
-            } else if (audio.paused && this.audioMode !== 'idle' && !this.isPaused) {
-              void audio.play().catch(() => {});
-            } else if (this.audioMode === 'speech') {
-              this.syncProgressFromActiveAudioTime(audio, false);
+            } else if (
+              this.speechRetryTimer !== null ||
+              ((audio.paused || this.audioMode === 'idle') &&
+                !this.isPaused &&
+                this.activeAbortController === null &&
+                !this.isInternalSrcSwap &&
+                !this.isResuming &&
+                this.audioMode !== 'wake_confirm')
+            ) {
+              this.attemptSelfHealZombiePlayback(audio);
             }
           }
-          this.enforceNavigatorPlayingState();
-          this.syncMediaSessionPosition();
-          const activeSentence = this.sentences[this.currentIndex];
-          if (activeSentence) {
-            this.emitSentenceProgress(activeSentence, true);
+          if (this.status === 'playing' && !this.isPaused) {
+            this.enforceNavigatorPlayingState();
+            this.syncMediaSessionPosition();
+            const activeSentence = this.sentences[this.currentIndex];
+            if (activeSentence) {
+              this.emitSentenceProgress(activeSentence, true);
+            }
+            const fromEnd =
+              this.activeAudioBatchEndIndex >= this.currentIndex
+                ? this.activeAudioBatchEndIndex
+                : this.currentIndex;
+            this.prefetchNextAiSegments(fromEnd);
           }
-          const fromEnd =
-            this.activeAudioBatchEndIndex >= this.currentIndex
-              ? this.activeAudioBatchEndIndex
-              : this.currentIndex;
-          this.prefetchNextAiSegments(fromEnd);
         } else if (
           synth &&
           !synth.speaking &&
@@ -1849,10 +2005,26 @@ class FenrirTTSEngine {
         this.syncWakeCheckProgressFromAudio(audio);
         return;
       }
-      if (typeof document !== 'undefined' && document.hidden) {
-        return;
+      if (this.audioMode === 'speech' && this.status === 'playing') {
+        if (!audio.paused) {
+          this.speechPausedDetectedAt = 0;
+        }
+        // Always update live sentence index even when screen is off (GlobalTts already skips React re-renders while hidden)
+        this.syncProgressFromActiveAudioTime(audio, true);
+        if (
+          !this.isInternalSrcSwap &&
+          !this.isResuming &&
+          this.activeAbortController === null &&
+          (audio.ended || (audio.paused && this.isAudioAtOrNearEnd(audio)))
+        ) {
+          this.handleSpeechAudioEnded(
+            audio,
+            this.activeAudioPlaybackId,
+            this.activeAudioSentence,
+            this.activeAudioEpoch
+          );
+        }
       }
-      this.syncProgressFromActiveAudioTime(audio, true);
     });
 
     audio.addEventListener('pause', () => {
@@ -1883,10 +2055,25 @@ class FenrirTTSEngine {
         return;
       }
 
+      if (this.audioMode === 'speech') {
+        this.syncProgressFromActiveAudioTime(audio, true);
+        // At 3.5x-4x speed on Android Chrome, pause can fire right at duration - 0.15s instead of ended
+        if (this.isAudioAtOrNearEnd(audio)) {
+          this.handleSpeechAudioEnded(
+            audio,
+            this.activeAudioPlaybackId,
+            this.activeAudioSentence,
+            this.activeAudioEpoch
+          );
+          return;
+        }
+      }
+
       // Preserve active blob & exact timestamp BEFORE transitioning to idle so headset Play resumes instantly
       const preservePausedBlob = this.capturePausedResumeSnapshot();
 
       // Immediately synchronize engine, abort in-flight fetches, and notify globalTts
+      this.speechPausedDetectedAt = 0;
       this.isPaused = true;
       this.playbackEpoch++;
       this.clearWakeCheckCallbacks();
@@ -3218,7 +3405,10 @@ class FenrirTTSEngine {
     }
     const signal = this.prefetchAbortController.signal;
 
-    while (this.activePrefetchCount < PREFETCH_CONCURRENCY && this.prefetchQueue.length > 0) {
+    const maxConcurrency = isFreeCloudVoiceId(this.voiceURI)
+      ? FREE_CLOUD_PREFETCH_CONCURRENCY
+      : PREFETCH_CONCURRENCY;
+    while (this.activePrefetchCount < maxConcurrency && this.prefetchQueue.length > 0) {
       if (
         this.isPaused ||
         epoch !== this.playbackEpoch ||
@@ -3397,15 +3587,22 @@ class FenrirTTSEngine {
 
     this.currentIndex = nextIdx;
     this.sentenceRetryCount = 0;
+    this.speechPausedDetectedAt = 0;
     const { batch: nextBatch } = this.getCanonicalAiBatchForSentence(nextIdx);
     const playbackId = `pb_${Date.now()}_${++this.playbackCounter}`;
     const epoch = this.playbackEpoch;
     this.activePlaybackId = playbackId;
+    const nextLeadSentence = nextBatch.sentences[0] ?? this.sentences[nextIdx];
+    if (nextLeadSentence) {
+      this.activeAudioSentence = nextLeadSentence;
+      // CRITICAL: Commit & broadcast Block 2's starting sentence IMMEDIATELY BEFORE cache/fetch/play
+      // so any subsequent network or autoplay pause NEVER falls back to Block 1 / Sentence 1 (00:00).
+      this.emitSentenceProgress(nextLeadSentence, true);
+    }
 
     const cachedUrl = this.getCachedAiAudioUrl(nextBatch.cacheKey);
     if (cachedUrl) {
       // Zero-bridge direct transition inside the ended event call stack (no awaits, no bridge WAV)
-      this.emitSentenceProgress(nextBatch.sentences[0], true);
       this.enforceNavigatorPlayingState();
       const swapToken = this.swapPersistentAudioSource(
         audio,
@@ -3467,16 +3664,21 @@ class FenrirTTSEngine {
                 if (err instanceof DOMException && err.name === 'AbortError' && !audio.paused) {
                   return;
                 }
-                if (this.scheduleSpeechRecoveryRetry(epoch, nextBatch.cacheKey)) {
+                const isNotAllowed = err instanceof DOMException && err.name === 'NotAllowedError';
+                if (!isNotAllowed && this.scheduleSpeechRecoveryRetry(epoch, nextBatch.cacheKey)) {
                   return;
                 }
+                // Truthful pause at the ALREADY-COMMITTED Block 2 sentence (never zombie 'playing')
                 this.isPaused = true;
                 this.playbackEpoch++;
                 this.pausePersistentAudioToIdle();
+                FenrirMediaSession.endChapterTransition(false, 'paused');
                 this.emitState('paused');
-                this.callbacks.onError?.(
-                  err instanceof Error ? err : new Error('Ses dosyası oynatılamadı.')
-                );
+                if (!isNotAllowed) {
+                  this.callbacks.onError?.(
+                    err instanceof Error ? err : new Error('Ses dosyası oynatılamadı.')
+                  );
+                }
               });
           });
       } else {
@@ -3486,7 +3688,6 @@ class FenrirTTSEngine {
     }
 
     // Next segment is not in cache yet: await directly and only activate 15s bridge if wait exceeds 300ms
-    this.emitSentenceProgress(nextBatch.sentences[0], true);
     this.prefetchNextAiSegments(nextBatch.endIndex);
     void this.awaitAndPlayAiBatch(audio, nextBatch, playbackId, epoch);
   }
@@ -3528,6 +3729,8 @@ class FenrirTTSEngine {
     const controller = new AbortController();
     this.activeAbortController = controller;
     let bridgeTimer: number | null = null;
+    let overallGuardTimer: number | null = null;
+    let overallTimedOut = false;
 
     const clearBridgeTimer = () => {
       if (bridgeTimer !== null && typeof window !== 'undefined') {
@@ -3535,6 +3738,21 @@ class FenrirTTSEngine {
         bridgeTimer = null;
       }
     };
+
+    const clearOverallGuardTimer = () => {
+      if (overallGuardTimer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(overallGuardTimer);
+        overallGuardTimer = null;
+      }
+    };
+
+    if (typeof window !== 'undefined') {
+      overallGuardTimer = window.setTimeout(() => {
+        overallGuardTimer = null;
+        overallTimedOut = true;
+        controller.abort();
+      }, AI_OVERALL_FETCH_GUARD_MS);
+    }
 
     // Only engage the 15s dither keep-alive bridge if the chunk takes longer than 300ms to arrive
     if (typeof window !== 'undefined' && this.audioMode !== 'bridge') {
@@ -3563,6 +3781,7 @@ class FenrirTTSEngine {
         );
       } finally {
         clearBridgeTimer();
+        clearOverallGuardTimer();
       }
 
       if (
@@ -3621,21 +3840,36 @@ class FenrirTTSEngine {
       }
     } catch (err: unknown) {
       clearBridgeTimer();
+      clearOverallGuardTimer();
       if (epoch !== this.playbackEpoch || this.isPaused || playbackId !== this.activePlaybackId) {
         return;
       }
-      if (err instanceof DOMException && err.name === 'AbortError' && controller.signal.aborted) {
+      if (
+        !overallTimedOut &&
+        err instanceof DOMException &&
+        err.name === 'AbortError' &&
+        controller.signal.aborted
+      ) {
         return;
       }
+      const isNotAllowed = err instanceof DOMException && err.name === 'NotAllowedError';
       this.isPaused = true;
       this.playbackEpoch++;
       this.pausePersistentAudioToIdle();
+      FenrirMediaSession.endChapterTransition(false, 'paused');
       this.emitState('paused');
-      this.callbacks.onError?.(
-        err instanceof Error ? err : new Error('Yapay zeka seslendirme hatası.')
-      );
+      if (!isNotAllowed) {
+        this.callbacks.onError?.(
+          overallTimedOut
+            ? new AiFetchTimeoutError()
+            : err instanceof Error
+              ? err
+              : new Error('Yapay zeka seslendirme hatası.')
+        );
+      }
     } finally {
       clearBridgeTimer();
+      clearOverallGuardTimer();
       if (this.activeAbortController === controller) {
         this.activeAbortController = null;
       }
@@ -3718,16 +3952,20 @@ class FenrirTTSEngine {
         if (err instanceof DOMException && err.name === 'AbortError' && !audio.paused) {
           return;
         }
-        if (this.scheduleSpeechRecoveryRetry(epoch, batch.cacheKey)) {
+        const isNotAllowed = err instanceof DOMException && err.name === 'NotAllowedError';
+        if (!isNotAllowed && this.scheduleSpeechRecoveryRetry(epoch, batch.cacheKey)) {
           return;
         }
         this.isPaused = true;
         this.playbackEpoch++;
         this.pausePersistentAudioToIdle();
+        FenrirMediaSession.endChapterTransition(false, 'paused');
         this.emitState('paused');
-        this.callbacks.onError?.(
-          err instanceof Error ? err : new Error('Yapay zeka seslendirme hatası.')
-        );
+        if (!isNotAllowed) {
+          this.callbacks.onError?.(
+            err instanceof Error ? err : new Error('Yapay zeka seslendirme hatası.')
+          );
+        }
       }
       return;
     }
@@ -3751,7 +3989,8 @@ class FenrirTTSEngine {
       return false;
     }
     this.sentenceRetryCount++;
-    const retryDelayMs = this.sentenceRetryCount === 1 ? 1200 : 2500;
+    const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+    const retryDelayMs = isHidden ? 0 : this.sentenceRetryCount === 1 ? 900 : 1800;
 
     if (evictCacheKey) {
       const evictedUrl = this.audioCache.get(evictCacheKey);
@@ -3764,6 +4003,17 @@ class FenrirTTSEngine {
     if (this.speechRetryTimer !== null) {
       window.clearTimeout(this.speechRetryTimer);
       this.speechRetryTimer = null;
+    }
+
+    // When screen is off, never rely on a long setTimeout that Android Doze freezes while audio is silent
+    if (retryDelayMs === 0) {
+      queueMicrotask(() => {
+        if (epoch !== this.playbackEpoch || this.isPaused || this.status !== 'playing') {
+          return;
+        }
+        this.speakCurrent(false, true);
+      });
+      return true;
     }
 
     if (isPersistentAudioVoiceId(this.voiceURI)) {
@@ -4189,12 +4439,14 @@ class FenrirTTSEngine {
       !this.isPreview &&
       this.audioMode === 'speech' &&
       this.persistentAudio &&
+      !this.isAudioAtOrNearEnd(this.persistentAudio) &&
       this.currentSpeechUrl &&
       this.currentSpeechCacheKey &&
       this.activeAudioSentence &&
       this.activeAudioBatchSlices.length > 0 &&
       isPersistentAudioVoiceId(this.voiceURI)
     ) {
+      this.syncProgressFromActiveAudioTime(this.persistentAudio, false);
       const currentVoice = this.resolveEffectiveAiVoice(Boolean(this.activeAudioSentence.isDialogue));
       if (this.pausedResumeSnapshot && this.pausedResumeSnapshot.url !== this.currentSpeechUrl) {
         this.clearPausedResumeSnapshot();
@@ -4205,7 +4457,7 @@ class FenrirTTSEngine {
         time: Number.isFinite(this.persistentAudio.currentTime)
           ? this.persistentAudio.currentTime
           : 0,
-        batchStartIndex: this.activeAudioSentence.index,
+        batchStartIndex: this.activeAudioBatchSlices[0]?.sentence.index ?? this.activeAudioSentence.index,
         batchEndIndex: this.activeAudioBatchEndIndex,
         batchStartParagraphIndex: this.activeAudioBatchStartParagraphIndex,
         batchEndParagraphIndex: this.activeAudioBatchEndParagraphIndex,
@@ -4224,7 +4476,7 @@ class FenrirTTSEngine {
     if (!snap || !audio || !isPersistentAudioVoiceId(this.voiceURI)) {
       return false;
     }
-    if (audio.src !== snap.url || audio.readyState < 1) {
+    if (audio.src !== snap.url || audio.readyState < 1 || this.isAudioAtOrNearEnd(audio)) {
       return false;
     }
     const targetIdx = typeof sentenceIndex === 'number' ? sentenceIndex : this.currentIndex;
@@ -4236,7 +4488,12 @@ class FenrirTTSEngine {
     if (!isPersistentAudioVoiceId(this.voiceURI)) return true;
     const audio = this.persistentAudio;
     if (!audio) return false;
-    if (!audio.paused) return true;
+    if (!audio.paused && !audio.ended) {
+      if (this.audioMode === 'speech' && this.isAudioAtOrNearEnd(audio)) {
+        return false;
+      }
+      return true;
+    }
     // Allow brief loading window while an active fetch or src swap is genuinely in progress
     return this.activeAbortController !== null || this.isInternalSrcSwap;
   }
@@ -4337,7 +4594,13 @@ class FenrirTTSEngine {
       return false;
     }
     const audio = this.persistentAudio;
-    if (!audio || !audio.src || audio.src !== snap.url || audio.readyState < 1) {
+    if (
+      !audio ||
+      !audio.src ||
+      audio.src !== snap.url ||
+      audio.readyState < 1 ||
+      this.isAudioAtOrNearEnd(audio)
+    ) {
       this.clearPausedResumeSnapshot();
       return false;
     }
@@ -4738,7 +5001,26 @@ class FenrirTTSEngine {
     }
     const now = Date.now();
     this.lastPauseHandledAt = now;
+    this.speechPausedDetectedAt = 0;
     this.endResumeGuard();
+
+    if (this.persistentAudio && this.audioMode === 'speech') {
+      this.syncProgressFromActiveAudioTime(this.persistentAudio, true);
+      if (this.isAudioAtOrNearEnd(this.persistentAudio)) {
+        const searchFrom =
+          (this.activeAudioBatchEndIndex >= this.currentIndex
+            ? this.activeAudioBatchEndIndex
+            : this.currentIndex) + 1;
+        const nextIdx = this.findNextNonEmptyIndex(searchFrom);
+        if (nextIdx !== -1) {
+          this.currentIndex = nextIdx;
+          const nextSentence = this.sentences[nextIdx];
+          if (nextSentence) {
+            this.emitSentenceProgress(nextSentence, true);
+          }
+        }
+      }
+    }
 
     // Preserve active speech audio blob & exact timestamp on the single persistent <audio>
     // so headset Play resumes directly in 1 tap without recreating <audio> or clearing src
