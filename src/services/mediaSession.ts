@@ -50,6 +50,8 @@ function resolveAbsoluteUrl(src: string): string {
   return src;
 }
 
+const CHAPTER_TRANSITION_FAILSAFE_MS = 20_000;
+
 class MediaSessionManager {
   private wakeLockSentinel: WakeLockSentinelLike | null = null;
   private visibilityListenerBound = false;
@@ -59,12 +61,20 @@ class MediaSessionManager {
   private tickTimerId: number | null = null;
   private currentPlaybackState: 'playing' | 'paused' | 'none' = 'none';
   private transitioningChapter = false;
+  private transitioningChapterTimerId: number | null = null;
   private lastMetadata: MediaSessionMetadataInput | null = null;
   private lastAppliedMetadataSignature: string | null = null;
   private lastPositionState: MediaSessionPositionInput | null = null;
   private lastAvrcpAction: 'play' | 'pause' | null = null;
   private lastAvrcpActionAt = 0;
   private lastRealPauseAt = 0;
+
+  private clearTransitionFailsafeTimer(): void {
+    if (this.transitioningChapterTimerId !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.transitioningChapterTimerId);
+      this.transitioningChapterTimerId = null;
+    }
+  }
 
   private startTickTimer(): void {
     if (typeof window === 'undefined' || this.tickTimerId !== null) return;
@@ -298,6 +308,16 @@ class MediaSessionManager {
 
   beginChapterTransition(): void {
     this.transitioningChapter = true;
+    this.clearTransitionFailsafeTimer();
+    if (typeof window !== 'undefined') {
+      this.transitioningChapterTimerId = window.setTimeout(() => {
+        this.transitioningChapterTimerId = null;
+        this.transitioningChapter = false;
+        if (this.currentPlaybackState !== 'playing') {
+          this.stopTickTimer();
+        }
+      }, CHAPTER_TRANSITION_FAILSAFE_MS);
+    }
     this.startTickTimer();
     this.registerMediaSessionHandlers();
     if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
@@ -309,10 +329,15 @@ class MediaSessionManager {
     }
   }
 
+  isTransitioningChapter(): boolean {
+    return this.transitioningChapter;
+  }
+
   endChapterTransition(
     stillPlaying: boolean,
     fallbackState: 'paused' | 'none' = 'none'
   ): void {
+    this.clearTransitionFailsafeTimer();
     this.transitioningChapter = false;
     if (!stillPlaying) {
       if (fallbackState === 'paused' || this.currentPlaybackState === 'paused') {
@@ -469,7 +494,9 @@ class MediaSessionManager {
     this.bindVisibilityListener();
 
     if (state === 'playing') {
-      this.transitioningChapter = false;
+      // Do NOT clear transitioningChapter here: bridge, wake_check, and wake_confirm also call
+      // setPlaybackState('playing') during chapter handoffs. Only genuine speech start calls
+      // endChapterTransition(true) (or pause/stop/20s failsafe clears it).
       this.registerMediaSessionHandlers();
       if (this.lastMetadata) {
         this.updateMetadata(this.lastMetadata);
@@ -500,6 +527,7 @@ class MediaSessionManager {
       if (prevState !== 'paused' || this.lastRealPauseAt === 0) {
         this.lastRealPauseAt = Date.now();
       }
+      this.clearTransitionFailsafeTimer();
       this.transitioningChapter = false;
       this.registerMediaSessionHandlers();
       if (this.lastMetadata) {
@@ -518,6 +546,8 @@ class MediaSessionManager {
       this.stopTickTimer();
       this.releaseWakeLock();
     } else {
+      this.clearTransitionFailsafeTimer();
+      this.transitioningChapter = false;
       if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
         try {
           navigator.mediaSession.playbackState = 'none';

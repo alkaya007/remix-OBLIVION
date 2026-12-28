@@ -498,7 +498,12 @@ export function ReaderScreen({
   const longPressTimerRef = useRef<number | null>(null);
   const longPressStartRef = useRef<{ x: number; y: number; paragraphIndex: number } | null>(null);
   const suppressNextClickRef = useRef(false);
+  const bookRef = useRef(book);
+  bookRef.current = book;
+  const initialTargetRef = useRef(initialTarget);
+  initialTargetRef.current = initialTarget;
   const initializedRef = useRef(false);
+  const lastInitializedKeyRef = useRef<string | null>(null);
   const unmountedRef = useRef(false);
   const warnedBrowserBgRef = useRef(false);
   const loadChapterTokenRef = useRef(0);
@@ -1117,6 +1122,9 @@ export function ReaderScreen({
     [book.id, onShowToast, pruneAdjacentChapterCache, replaceActiveChapterBlobUrls]
   );
 
+  const loadChapterRef = useRef(loadChapter);
+  loadChapterRef.current = loadChapter;
+
   const isInstantModeApplicable =
     (instantTranslateEnabled && !chapterIsPermanentlyTranslated) ||
     forcedOriginalInstantActive;
@@ -1621,71 +1629,85 @@ export function ReaderScreen({
     applySavedHighlightsToDom(currentChapterIndex, highlights);
   }, [applySavedHighlightsToDom, currentChapterIndex, highlights]);
 
-  // Initial chapter load gated on independent readingProgress store + localStorage mirror
+  const initialTargetKey = initialTarget
+    ? `${initialTarget.chapterIndex}:${initialTarget.paragraphIndex ?? ''}:${
+        initialTarget.scrollPercent ?? ''
+      }:${initialTarget.flash ? 1 : 0}`
+    : 'none';
+
+  // Initial chapter load gated on independent readingProgress store + localStorage mirror.
+  // Only re-runs when book.id or an explicit initialTarget changes (never when background book
+  // metadata like readChapters, lastReadAt, or scrollProgress updates in place).
   useEffect(() => {
-    if (initializedRef.current) return;
+    const initKey = `${book.id}|${initialTargetKey}`;
+    if (lastInitializedKeyRef.current === initKey) return;
+    lastInitializedKeyRef.current = initKey;
     initializedRef.current = true;
     isProgressLoadedRef.current = false;
     let cancelled = false;
 
     void (async () => {
+      const currentBook = bookRef.current;
+      const currentTarget = initialTargetRef.current;
+      const currentChaptersList = chaptersListRef.current;
+
       let storedProgress: ReadingProgressRecord | null = null;
       try {
-        storedProgress = await FenrirDB.getReadingProgress(book.id);
+        storedProgress = await FenrirDB.getReadingProgress(currentBook.id);
       } catch {
-        storedProgress = FenrirDB.readReadingProgressMirror(book.id);
+        storedProgress = FenrirDB.readReadingProgressMirror(currentBook.id);
       }
       if (cancelled || unmountedRef.current) return;
       authoritativeProgressRef.current = storedProgress;
-      FenrirDB.touchBookActivity(book.id);
+      FenrirDB.touchBookActivity(currentBook.id);
 
       const snap = GlobalTts.getSnapshot();
       const activeSameBook =
-        !initialTarget &&
+        !currentTarget &&
         snap.session &&
-        snap.session.bookId === book.id &&
+        snap.session.bookId === currentBook.id &&
         (snap.session.status === 'playing' ||
           snap.session.status === 'paused' ||
           snap.wakeCheckActive)
           ? snap.session
           : null;
 
-      const maxChapterIdx = Math.max(0, chaptersList.length - 1);
+      const maxChapterIdx = Math.max(0, currentChaptersList.length - 1);
       const savedIndex =
-        initialTarget && typeof initialTarget.chapterIndex === 'number'
-          ? Math.max(0, Math.min(maxChapterIdx, initialTarget.chapterIndex))
+        currentTarget && typeof currentTarget.chapterIndex === 'number'
+          ? Math.max(0, Math.min(maxChapterIdx, currentTarget.chapterIndex))
           : activeSameBook
           ? Math.max(0, Math.min(maxChapterIdx, activeSameBook.chapterIndex))
           : storedProgress
           ? Math.max(0, Math.min(maxChapterIdx, storedProgress.chapterIndex))
-          : Math.max(0, Math.min(maxChapterIdx, book.currentChapterIndex || 0));
+          : Math.max(0, Math.min(maxChapterIdx, currentBook.currentChapterIndex || 0));
 
-      const savedScroll = initialTarget
-        ? initialTarget.scrollPercent ?? 0
+      const savedScroll = currentTarget
+        ? currentTarget.scrollPercent ?? 0
         : activeSameBook
         ? 0
         : storedProgress
         ? storedProgress.scrollPercent
-        : book.scrollProgress || 0;
+        : currentBook.scrollProgress || 0;
 
       const savedParagraph =
-        initialTarget && typeof initialTarget.paragraphIndex === 'number'
-          ? initialTarget.paragraphIndex
+        currentTarget && typeof currentTarget.paragraphIndex === 'number'
+          ? currentTarget.paragraphIndex
           : activeSameBook
           ? activeSameBook.currentParagraphIndex
           : storedProgress
           ? storedProgress.paragraphIndex
-          : typeof book.lastParagraphIndex === 'number'
-          ? book.lastParagraphIndex
+          : typeof currentBook.lastParagraphIndex === 'number'
+          ? currentBook.lastParagraphIndex
           : null;
 
-      await loadChapter(
+      await loadChapterRef.current(
         savedIndex,
         savedScroll,
         savedParagraph,
         false,
-        Boolean(initialTarget?.flash),
-        Boolean(initialTarget),
+        Boolean(currentTarget?.flash),
+        Boolean(currentTarget),
         true
       );
     })();
@@ -1693,15 +1715,7 @@ export function ReaderScreen({
     return () => {
       cancelled = true;
     };
-  }, [
-    book.currentChapterIndex,
-    book.id,
-    book.lastParagraphIndex,
-    book.scrollProgress,
-    chaptersList.length,
-    initialTarget,
-    loadChapter
-  ]);
+  }, [book.id, initialTargetKey]);
 
   // Keep Recap Intro preview cleanup on unmount WITHOUT stopping GlobalTts playback
   useEffect(() => {
@@ -2035,20 +2049,37 @@ export function ReaderScreen({
     }
     const nextIdx = currentChapterIndex + 1;
     const snap = GlobalTts.getSnapshot();
-    const keepPlaying = Boolean(
-      snap.session && snap.session.bookId === book.id && snap.session.status === 'playing'
+    const isActiveTtsForBook = Boolean(
+      snap.session &&
+        snap.session.bookId === book.id &&
+        (snap.session.status === 'playing' ||
+          snap.wakeCheckActive ||
+          FenrirTTS.isChapterTransitionInFlight())
     );
     const finishedMeta = chaptersListRef.current[currentChapterIndex];
     if (!book.isHidden) {
       recordChapterRead(book.id, finishedMeta?.id || currentChapterIndex);
     }
-    await markChapterAsRead(currentChapterIndex, true);
     FenrirDB.touchBookActivity(book.id);
+
+    if (isActiveTtsForBook && snap.session) {
+      // Route through GlobalTts bridge + transition shield + lookahead cache;
+      // subscribeGlobalTtsChapterAutoAdvanced syncs ReaderScreen view automatically.
+      void markChapterAsRead(currentChapterIndex, true);
+      if (snap.session.chapterIndex === currentChapterIndex) {
+        await GlobalTts.goToChapterOffset(1);
+      } else {
+        await GlobalTts.goToChapterIndex(nextIdx, 1);
+      }
+      return;
+    }
+
+    await markChapterAsRead(currentChapterIndex, true);
     void saveCurrentProgress(0, 0, {
       chapterIndexOverride: nextIdx,
       chapterTitleOverride: chaptersListRef.current[nextIdx]?.title || `Bölüm ${nextIdx + 1}`
     });
-    await loadChapter(nextIdx, 0, 0, keepPlaying, false, true, false);
+    await loadChapter(nextIdx, 0, 0, false, false, true, false);
   }, [book.id, book.isHidden, chaptersList.length, currentChapterIndex, loadChapter, markChapterAsRead, saveCurrentProgress]);
 
   const handlePrevChapter = useCallback(async () => {
@@ -2059,16 +2090,30 @@ export function ReaderScreen({
     }
     const prevIdx = currentChapterIndex - 1;
     const snap = GlobalTts.getSnapshot();
-    const keepPlaying = Boolean(
-      snap.session && snap.session.bookId === book.id && snap.session.status === 'playing'
+    const isActiveTtsForBook = Boolean(
+      snap.session &&
+        snap.session.bookId === book.id &&
+        (snap.session.status === 'playing' ||
+          snap.wakeCheckActive ||
+          FenrirTTS.isChapterTransitionInFlight())
     );
     FenrirDB.touchBookActivity(book.id);
+
+    if (isActiveTtsForBook && snap.session) {
+      if (snap.session.chapterIndex === currentChapterIndex) {
+        await GlobalTts.goToChapterOffset(-1);
+      } else {
+        await GlobalTts.goToChapterIndex(prevIdx, -1);
+      }
+      return;
+    }
+
     void saveCurrentProgress(0, 0, {
       chapterIndexOverride: prevIdx,
       chapterTitleOverride: chaptersListRef.current[prevIdx]?.title || `Bölüm ${prevIdx + 1}`,
       explicitReset: prevIdx === 0
     });
-    await loadChapter(prevIdx, 0, 0, keepPlaying, false, true, false);
+    await loadChapter(prevIdx, 0, 0, false, false, true, false);
   }, [book.id, currentChapterIndex, loadChapter, saveCurrentProgress]);
 
   // Keyboard navigation (guarded against editable inputs and external modals)

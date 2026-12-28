@@ -1377,6 +1377,13 @@ export async function autoCacheSingleChapterSilent(params: {
   if (isAbortedOrSuperseded()) return 'aborted';
   if (!chapterData) return 'skipped';
 
+  if (shouldYieldForLivePlayback) {
+    while (shouldYieldForLivePlayback()) {
+      await abortableDelay(1500, signal);
+      if (isAbortedOrSuperseded()) return 'aborted';
+    }
+  }
+
   const paragraphs = await resolveChapterParagraphsForOffline(bookId, chapterData, {
     strictInstantTranslate: true,
     signal
@@ -1434,13 +1441,26 @@ export async function autoCacheSingleChapterSilent(params: {
       return 'stopped_quota_or_error';
     }
 
-    // Always yield network priority to live playback & foreground prefetch so Block 2 never hits 429
+    // Always yield network priority to live playback, chapter transitions, and next-chapter lookahead.
+    // Wait respectfully in 1.5s intervals until the live engine is idle or this task is aborted/superseded.
+    let didYield = false;
     if (shouldYieldForLivePlayback) {
-      let yieldWaitMs = 0;
-      while (shouldYieldForLivePlayback() && yieldWaitMs < 12_000) {
-        await abortableDelay(500, signal);
+      while (shouldYieldForLivePlayback()) {
+        didYield = true;
+        await abortableDelay(1500, signal);
         if (isAbortedOrSuperseded()) return 'aborted';
-        yieldWaitMs += 500;
+      }
+    }
+
+    // Re-check Cache API after yielding so if live lookahead just cached this exact block, we never refetch it
+    if (didYield) {
+      const freshlyCachedBlob = await getCachedAudioBlob(exactCacheUrl);
+      if (isAbortedOrSuperseded()) return 'aborted';
+      if (freshlyCachedBlob && freshlyCachedBlob.size > 0) {
+        chapterKeys.push(exactCacheUrl);
+        chapterFallbackPairs.push({ fallbackUrl: fallbackCacheUrl, exactUrl: exactCacheUrl });
+        chapterBytes += freshlyCachedBlob.size;
+        continue;
       }
     }
 
