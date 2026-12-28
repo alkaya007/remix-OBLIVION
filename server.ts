@@ -26,6 +26,7 @@ import {
   InstantTranslateError
 } from './server/instantTranslate.ts';
 import {
+  discoverAvailableTextModels,
   extractGlossaryTermsV2,
   isValidTranslationModelName,
   MAX_CHUNK_CHARS_V2,
@@ -292,9 +293,174 @@ function recordKeyEventsHeader(res: express.Response, newEvents: ServerKeyEvent[
   }
 }
 
+function resolveRateLimitCooldownMs(err: unknown): number {
+  const defaultMs = 90_000;
+  if (err && typeof err === 'object') {
+    const obj = err as {
+      retryAfterSec?: unknown;
+      headers?: { get?: (k: string) => string | null; [key: string]: unknown };
+      response?: { headers?: { get?: (k: string) => string | null; [key: string]: unknown } };
+    };
+    const directSec = Number(obj.retryAfterSec);
+    if (Number.isFinite(directSec) && directSec > 0) {
+      return Math.max(10, Math.min(300, Math.ceil(directSec))) * 1000;
+    }
+    const headerSource = obj.headers || obj.response?.headers;
+    const rawHeader =
+      typeof headerSource?.get === 'function'
+        ? headerSource.get('retry-after')
+        : headerSource?.['retry-after'] ?? headerSource?.['Retry-After'];
+    if (typeof rawHeader === 'string' || typeof rawHeader === 'number') {
+      const parsedHeader = Number(String(rawHeader).trim());
+      if (Number.isFinite(parsedHeader) && parsedHeader > 0) {
+        return Math.max(10, Math.min(300, Math.ceil(parsedHeader))) * 1000;
+      }
+    }
+  }
+  const detail = classifyRateLimitDetail(err);
+  if (Number.isFinite(detail.retryAfterSec) && detail.retryAfterSec > 0) {
+    return Math.max(10, Math.min(300, Math.ceil(detail.retryAfterSec))) * 1000;
+  }
+  return defaultMs;
+}
+
+const INVALID_SERVER_KEY_COOLDOWN_MS = 10 * 60_000;
+const STATIC_TEXT_MODEL_FALLBACKS = ['gemini-helium', 'gemini-3.5-flash-lite'] as const;
+const STATIC_TTS_MODEL_FALLBACKS = ['gemini-3.8-flash-tts'] as const;
+const TTS_MODEL_DISCOVERY_TTL_MS = 30 * 60_000;
+const ttsModelDiscoveryCache = new Map<string, { models: string[]; expiresAt: number }>();
+
+function isGeminiModelNotFoundError(err: unknown): boolean {
+  const status = extractGeminiStatus(err);
+  if (status === 404) return true;
+  const msg = extractErrorMessageText(err);
+  return /NOT_FOUND|models\/[^\s]+ is not found|model[^\n]*not found|not supported for generateContent|unsupported model|is not supported for/i.test(
+    msg
+  );
+}
+
+async function discoverAvailableTtsModels(apiKey: string): Promise<string[]> {
+  const keyHash = crypto.createHash('sha256').update(apiKey).digest('hex').slice(0, 16);
+  const now = Date.now();
+  const cached = ttsModelDiscoveryCache.get(keyHash);
+  if (cached && now < cached.expiresAt) {
+    return cached.models.slice();
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const url = new URL('https://generativelanguage.googleapis.com/v1beta/models');
+    url.searchParams.set('pageSize', '100');
+    const resp = await fetch(url.toString(), {
+      method: 'GET',
+      headers: { 'x-goog-api-key': apiKey },
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      return [];
+    }
+    const payload = (await resp.json()) as {
+      models?: Array<{ name?: unknown; supportedGenerationMethods?: unknown }>;
+    };
+    const found: string[] = [];
+    for (const item of payload.models || []) {
+      const rawName = typeof item?.name === 'string' ? item.name.replace(/^models\//i, '').trim() : '';
+      const methods = Array.isArray(item?.supportedGenerationMethods)
+        ? item.supportedGenerationMethods.filter((m): m is string => typeof m === 'string')
+        : [];
+      if (
+        rawName &&
+        /^gemini-/i.test(rawName) &&
+        /tts/i.test(rawName) &&
+        !/^gemini-(?:1\.5|2\.0)\b/i.test(rawName) &&
+        (methods.length === 0 || methods.includes('generateContent'))
+      ) {
+        if (!found.includes(rawName)) {
+          found.push(rawName);
+        }
+      }
+    }
+    ttsModelDiscoveryCache.set(keyHash, {
+      models: found.slice(),
+      expiresAt: now + TTS_MODEL_DISCOVERY_TTL_MS,
+    });
+    return found;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function resolveFallbackModelsForEndpoint(
+  mode: 'text' | 'tts',
+  primaryModel: string,
+  apiKey: string
+): Promise<string[]> {
+  const candidates: string[] = [];
+  const pushUnique = (name: string) => {
+    const clean = name.replace(/^models\//i, '').trim();
+    if (!clean || clean === primaryModel || candidates.includes(clean)) return;
+    if (/^gemini-(?:1\.5|2\.0)\b/i.test(clean)) return;
+    candidates.push(clean);
+  };
+
+  if (mode === 'tts') {
+    for (const m of STATIC_TTS_MODEL_FALLBACKS) {
+      pushUnique(m);
+    }
+    const discovered = await discoverAvailableTtsModels(apiKey).catch(() => []);
+    for (const m of discovered) {
+      pushUnique(m);
+    }
+    return candidates.slice(0, 3);
+  }
+
+  const discoveredText = await discoverAvailableTextModels(apiKey).catch(() => []);
+  for (const m of discoveredText) {
+    // Recap routes require structured JSON + systemInstruction; stay on Gemini models.
+    if (/^gemini-/i.test(m)) {
+      pushUnique(m);
+    }
+  }
+  for (const m of STATIC_TEXT_MODEL_FALLBACKS) {
+    pushUnique(m);
+  }
+  return candidates.slice(0, 3);
+}
+
+async function executeWithModelFallback<T>(
+  mode: 'text' | 'tts',
+  primaryModel: string,
+  apiKey: string,
+  invoke: (model: string) => Promise<T>
+): Promise<T> {
+  try {
+    return await invoke(primaryModel);
+  } catch (primaryErr) {
+    if (!isGeminiModelNotFoundError(primaryErr)) {
+      throw primaryErr;
+    }
+    const fallbacks = await resolveFallbackModelsForEndpoint(mode, primaryModel, apiKey);
+    let lastError: unknown = primaryErr;
+    for (const fallbackModel of fallbacks) {
+      try {
+        return await invoke(fallbackModel);
+      } catch (fallbackErr) {
+        lastError = fallbackErr;
+        if (!isGeminiModelNotFoundError(fallbackErr)) {
+          throw fallbackErr;
+        }
+      }
+    }
+    throw lastError;
+  }
+}
+
 async function executeWithKeyPool<T>(
   mode: 'text' | 'tts',
-  operation: (ai: GoogleGenAI) => Promise<T>
+  operation: (ai: GoogleGenAI, apiKey: string) => Promise<T>
 ): Promise<T> {
   refreshPoolStatuses();
   if (geminiKeyPool.length === 0) {
@@ -302,23 +468,30 @@ async function executeWithKeyPool<T>(
   }
 
   let attempts = 0;
+  let invalidAttempts = 0;
+  let rateLimitAttempts = 0;
   let lastError: unknown;
+  const triedIndices = new Set<number>();
 
   while (attempts < geminiKeyPool.length) {
     refreshPoolStatuses();
     let candidateIdx = -1;
     for (let offset = 0; offset < geminiKeyPool.length; offset++) {
       const idx = (activePoolIndex + offset) % geminiKeyPool.length;
-      if (geminiKeyPool[idx].status !== 'rate_limited') {
+      if (!triedIndices.has(idx) && geminiKeyPool[idx].status !== 'rate_limited') {
         candidateIdx = idx;
         break;
       }
     }
 
     if (candidateIdx === -1) {
+      if (invalidAttempts > 0 && rateLimitAttempts === 0 && attempts >= geminiKeyPool.length) {
+        throw lastError;
+      }
       throw new PoolExhaustedError();
     }
 
+    triedIndices.add(candidateIdx);
     activePoolIndex = candidateIdx;
     const entry = geminiKeyPool[candidateIdx];
     entry.status = 'active';
@@ -329,14 +502,23 @@ async function executeWithKeyPool<T>(
     });
 
     try {
-      return await operation(mode === 'tts' ? entry.ttsAi : entry.textAi);
+      return await operation(mode === 'tts' ? entry.ttsAi : entry.textAi, entry.apiKey);
     } catch (err) {
       lastError = err;
       const status = extractGeminiStatus(err);
       if (status === 429) {
         entry.status = 'rate_limited';
-        entry.cooldownUntil = Date.now() + 90_000;
+        entry.cooldownUntil = Date.now() + resolveRateLimitCooldownMs(err);
         activePoolIndex = (candidateIdx + 1) % geminiKeyPool.length;
+        rateLimitAttempts++;
+        attempts++;
+        continue;
+      }
+      if (isLikelyInvalidApiKeyError(err, status)) {
+        entry.status = 'rate_limited';
+        entry.cooldownUntil = Date.now() + INVALID_SERVER_KEY_COOLDOWN_MS;
+        activePoolIndex = (candidateIdx + 1) % geminiKeyPool.length;
+        invalidAttempts++;
         attempts++;
         continue;
       }
@@ -344,7 +526,7 @@ async function executeWithKeyPool<T>(
     }
   }
 
-  if (extractGeminiStatus(lastError) === 429) {
+  if (extractGeminiStatus(lastError) === 429 || rateLimitAttempts > 0) {
     throw new PoolExhaustedError();
   }
   throw lastError;
@@ -354,7 +536,8 @@ async function executeWithRequestKeyPool<T>(
   req: express.Request,
   res: express.Response,
   mode: 'text' | 'tts',
-  operation: (ai: GoogleGenAI) => Promise<T>
+  operation: (ai: GoogleGenAI, apiKey: string) => Promise<T>,
+  options?: { collectEvents?: ServerKeyEvent[]; skipResponseHeader?: boolean }
 ): Promise<T> {
   const clientKeys = parseClientApiKeysFromRequest(req);
   const hasLocalKeys = hasRequestLocalKeysFlag(req);
@@ -383,7 +566,7 @@ async function executeWithRequestKeyPool<T>(
       });
 
       try {
-        const result = await operation(ai);
+        const result = await operation(ai, candidate.key);
         events.push({ index: candidate.index, status: 'active' });
         return result;
       } catch (err) {
@@ -417,7 +600,12 @@ async function executeWithRequestKeyPool<T>(
     }
     throw lastError;
   } finally {
-    recordKeyEventsHeader(res, events);
+    if (options?.collectEvents && events.length > 0) {
+      options.collectEvents.push(...events);
+    }
+    if (!options?.skipResponseHeader) {
+      recordKeyEventsHeader(res, events);
+    }
   }
 }
 
@@ -799,38 +987,40 @@ async function startServer() {
         .filter(Boolean)
         .join('\n');
 
-      const response = await executeWithRequestKeyPool(req, res, 'text', (ai) =>
-        withGeminiTimeout((abortSignal) =>
-          ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
-            contents: prompt,
-            config: {
-              abortSignal,
-              systemInstruction:
-                'Sen deneyimli bir fantastik/web-novel editörüsün. Verilen son bölümlere dayanarak okuyucuya "Nerede Kalmıştım?" özeti hazırla. Yalnızca verilen metindeki gerçek olaylara sadık kal, asla tahmin veya ekleme yapma. Türkçe olarak 1 kısa başlık, 5 veya 6 net madde (olay örgüsü, ana karakter ile önemli karakterlerin güncel konumu/durumu, yarım kalan çatışmalar/tehditler) ve 1 cümlelik sonraki bölüme geçiş merakı (cliffhanger) üret.',
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  headline: {
-                    type: Type.STRING,
-                    description: 'Durumu özetleyen kısa ve net Türkçe başlık.',
+      const response = await executeWithRequestKeyPool(req, res, 'text', (ai, apiKey) =>
+        executeWithModelFallback('text', 'gemini-4-hydrogen', apiKey, (model) =>
+          withGeminiTimeout((abortSignal) =>
+            ai.models.generateContent({
+              model,
+              contents: prompt,
+              config: {
+                abortSignal,
+                systemInstruction:
+                  'Sen deneyimli bir fantastik/web-novel editörüsün. Verilen son bölümlere dayanarak okuyucuya "Nerede Kalmıştım?" özeti hazırla. Yalnızca verilen metindeki gerçek olaylara sadık kal, asla tahmin veya ekleme yapma. Türkçe olarak 1 kısa başlık, 5 veya 6 net madde (olay örgüsü, ana karakter ile önemli karakterlerin güncel konumu/durumu, yarım kalan çatışmalar/tehditler) ve 1 cümlelik sonraki bölüme geçiş merakı (cliffhanger) üret.',
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    headline: {
+                      type: Type.STRING,
+                      description: 'Durumu özetleyen kısa ve net Türkçe başlık.',
+                    },
+                    bullets: {
+                      type: Type.ARRAY,
+                      items: { type: Type.STRING },
+                      description:
+                        'Olay örgüsü, karakter konumları ve yarım kalan çatışmaları hatırlatan 5-6 madde.',
+                    },
+                    cliffhanger: {
+                      type: Type.STRING,
+                      description: 'Bir sonraki bölüme geçerken bekleyen ana gerilim veya soru.',
+                    },
                   },
-                  bullets: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                    description:
-                      'Olay örgüsü, karakter konumları ve yarım kalan çatışmaları hatırlatan 5-6 madde.',
-                  },
-                  cliffhanger: {
-                    type: Type.STRING,
-                    description: 'Bir sonraki bölüme geçerken bekleyen ana gerilim veya soru.',
-                  },
+                  required: ['headline', 'bullets', 'cliffhanger'],
                 },
-                required: ['headline', 'bullets', 'cliffhanger'],
               },
-            },
-          })
+            })
+          )
         )
       );
 
@@ -967,37 +1157,39 @@ async function startServer() {
         return;
       }
 
-      const response = await executeWithRequestKeyPool(req, res, 'text', (ai) =>
-        withGeminiTimeout((abortSignal) =>
-          ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
-            contents: [
-              `Kitap: ${bookTitle}`,
-              chapterTitle ? `Son Okunan Bölüm: ${chapterTitle}` : '',
-              'Aşağıdaki metinden okuyucuya sesli okuma öncesinde dinletilecek, "Önceki bölümde..." havasında TAM 3 cümlelik akıcı bir Türkçe özet hazırla:',
-              '',
-              text,
-            ]
-              .filter(Boolean)
-              .join('\n'),
-            config: {
-              abortSignal,
-              systemInstruction:
-                'Sen bir sesli roman anlatıcısı ve editörüsün. Verilen son bölüm metninden, dizi özeti ("Önceki bölümde...") tadında, doğrudan sesli okunmaya uygun, TAM 3 cümlelik kısa ve sürükleyici bir Türkçe özet oluştur. Yalnızca metindeki gerçek olaylara sadık kal.',
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  sentences: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                    description: 'Sesli okumaya uygun tam 3 cümlelik özet.',
+      const response = await executeWithRequestKeyPool(req, res, 'text', (ai, apiKey) =>
+        executeWithModelFallback('text', 'gemini-4-hydrogen', apiKey, (model) =>
+          withGeminiTimeout((abortSignal) =>
+            ai.models.generateContent({
+              model,
+              contents: [
+                `Kitap: ${bookTitle}`,
+                chapterTitle ? `Son Okunan Bölüm: ${chapterTitle}` : '',
+                'Aşağıdaki metinden okuyucuya sesli okuma öncesinde dinletilecek, "Önceki bölümde..." havasında TAM 3 cümlelik akıcı bir Türkçe özet hazırla:',
+                '',
+                text,
+              ]
+                .filter(Boolean)
+                .join('\n'),
+              config: {
+                abortSignal,
+                systemInstruction:
+                  'Sen bir sesli roman anlatıcısı ve editörüsün. Verilen son bölüm metninden, dizi özeti ("Önceki bölümde...") tadında, doğrudan sesli okunmaya uygun, TAM 3 cümlelik kısa ve sürükleyici bir Türkçe özet oluştur. Yalnızca metindeki gerçek olaylara sadık kal.',
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    sentences: {
+                      type: Type.ARRAY,
+                      items: { type: Type.STRING },
+                      description: 'Sesli okumaya uygun tam 3 cümlelik özet.',
+                    },
                   },
+                  required: ['sentences'],
                 },
-                required: ['sentences'],
               },
-            },
-          })
+            })
+          )
         )
       );
 
@@ -1045,6 +1237,8 @@ async function startServer() {
     apiKey: string | null;
     source: 'body' | 'header' | 'server' | 'none';
     serverPoolIndex: number | null;
+    rateLimited?: boolean;
+    retryAfterSec?: number;
   } => {
     const bodyKey =
       typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
@@ -1059,13 +1253,31 @@ async function startServer() {
 
     if (!hasRequestLocalKeysFlag(req) && geminiKeyPool.length > 0) {
       refreshPoolStatuses();
-      let chosenIdx = activePoolIndex % geminiKeyPool.length;
+      let chosenIdx = -1;
       for (let offset = 0; offset < geminiKeyPool.length; offset++) {
         const idx = (activePoolIndex + offset) % geminiKeyPool.length;
         if (geminiKeyPool[idx].status !== 'rate_limited') {
           chosenIdx = idx;
           break;
         }
+      }
+      if (chosenIdx === -1) {
+        const now = Date.now();
+        const nearestRemainingMs = geminiKeyPool.reduce((minMs, entry) => {
+          const remaining = entry.cooldownUntil > now ? entry.cooldownUntil - now : 1000;
+          return Math.min(minMs, remaining);
+        }, Number.POSITIVE_INFINITY);
+        const retryAfterSec = Math.max(
+          1,
+          Math.ceil((Number.isFinite(nearestRemainingMs) ? nearestRemainingMs : 60_000) / 1000)
+        );
+        return {
+          apiKey: null,
+          source: 'server',
+          serverPoolIndex: null,
+          rateLimited: true,
+          retryAfterSec,
+        };
       }
       activePoolIndex = chosenIdx;
       refreshPoolStatuses();
@@ -1088,6 +1300,17 @@ async function startServer() {
       try {
         const resolved = resolveV2TranslationApiKey(req);
         resolvedServerPoolIndex = resolved.serverPoolIndex;
+        if (resolved.rateLimited) {
+          const retryAfterSec = resolved.retryAfterSec || 60;
+          res.setHeader('Retry-After', String(retryAfterSec));
+          res.status(429).json({
+            code: 'RATE_LIMIT',
+            error: `Sunucu havuzundaki tüm Gemini API anahtarları geçici hız limitinde. ${retryAfterSec} sn sonra tekrar denenebilir.`,
+            detail: 'All server pool Gemini API keys are currently rate_limited',
+            retryAfterSec,
+          });
+          return;
+        }
         if (!resolved.apiKey) {
           res.status(503).json({
             code: 'NO_API_KEY',
@@ -1190,6 +1413,18 @@ async function startServer() {
       try {
         const resolved = resolveV2TranslationApiKey(req);
         resolvedServerPoolIndex = resolved.serverPoolIndex;
+        if (resolved.rateLimited) {
+          const retryAfterSec = resolved.retryAfterSec || 60;
+          res.setHeader('Retry-After', String(retryAfterSec));
+          res.status(429).json({
+            code: 'RATE_LIMIT',
+            error: `Sunucu havuzundaki tüm Gemini API anahtarları geçici hız limitinde. ${retryAfterSec} sn sonra tekrar denenebilir.`,
+            detail: 'All server pool Gemini API keys are currently rate_limited',
+            terms: [],
+            retryAfterSec,
+          });
+          return;
+        }
         if (!resolved.apiKey) {
           res.status(503).json({
             code: 'NO_API_KEY',
@@ -1283,6 +1518,21 @@ async function startServer() {
       try {
         const resolved = resolveV2TranslationApiKey(req);
         resolvedServerPoolIndex = resolved.serverPoolIndex;
+        if (resolved.rateLimited) {
+          const retryAfterSec = resolved.retryAfterSec || 60;
+          res.setHeader('Retry-After', String(retryAfterSec));
+          res.status(429).json({
+            ok: false,
+            workingModel: null,
+            availableModels: [],
+            diagnostics: [],
+            code: 'RATE_LIMIT',
+            error: `Sunucu havuzundaki tüm Gemini API anahtarları geçici hız limitinde. ${retryAfterSec} sn sonra tekrar denenebilir.`,
+            detail: 'All server pool Gemini API keys are currently rate_limited',
+            retryAfterSec,
+          });
+          return;
+        }
         if (!resolved.apiKey) {
           res.status(503).json({
             ok: false,
@@ -1735,9 +1985,15 @@ async function startServer() {
     keyEvents: ServerKeyEvent[];
   }
 
-  const inFlightAiTtsRequests = new Map<string, Promise<InFlightAiTtsResult>>();
+  interface InFlightAiTtsEntry {
+    promise: Promise<InFlightAiTtsResult>;
+    keyEvents: ServerKeyEvent[];
+  }
+
+  const inFlightAiTtsRequests = new Map<string, InFlightAiTtsEntry>();
 
   app.post('/api/tts', ttsRateLimiter, requireOptionalAccessPin, async (req, res) => {
+    let activeKeyEvents: ServerKeyEvent[] | null = null;
     try {
       if (!hasAnyExecutionKeySource(req)) {
         res.status(503).json({
@@ -1773,37 +2029,45 @@ async function startServer() {
         .update(`${clientKeyScope}|${voiceName}|${pitchProfile}|${text}`)
         .digest('hex');
 
-      let inFlightPromise = inFlightAiTtsRequests.get(dedupKey);
-      if (!inFlightPromise) {
+      let inFlightEntry = inFlightAiTtsRequests.get(dedupKey);
+      if (!inFlightEntry) {
+        const sharedKeyEvents: ServerKeyEvent[] = [];
         const jobPromise = (async (): Promise<InFlightAiTtsResult> => {
-          const response = await executeWithRequestKeyPool(req, res, 'tts', (ai) =>
-            withGeminiTimeout((abortSignal) =>
-              ai.models.generateContent({
-                model: 'gemini-3.8-flash-lite-tts',
-                contents: [
-                  {
-                    role: 'user',
-                    parts: [
+          const response = await executeWithRequestKeyPool(
+            req,
+            res,
+            'tts',
+            (ai, apiKey) =>
+              executeWithModelFallback('tts', 'gemini-3.8-flash-lite-tts', apiKey, (model) =>
+                withGeminiTimeout((abortSignal) =>
+                  ai.models.generateContent({
+                    model,
+                    contents: [
                       {
-                        text,
-                        speechMetadata: {
-                          style,
-                        },
-                      } as { text: string; speechMetadata: { style: string } },
+                        role: 'user',
+                        parts: [
+                          {
+                            text,
+                            speechMetadata: {
+                              style,
+                            },
+                          } as { text: string; speechMetadata: { style: string } },
+                        ],
+                      },
                     ],
-                  },
-                ],
-                config: {
-                  abortSignal,
-                  responseModalities: ['AUDIO'],
-                  speechConfig: {
-                    voiceConfig: {
-                      prebuiltVoiceConfig: { voiceName },
+                    config: {
+                      abortSignal,
+                      responseModalities: ['AUDIO'],
+                      speechConfig: {
+                        voiceConfig: {
+                          prebuiltVoiceConfig: { voiceName },
+                        },
+                      },
                     },
-                  },
-                },
-              })
-            )
+                  })
+                )
+              ),
+            { collectEvents: sharedKeyEvents, skipResponseHeader: true }
           );
 
           const inlineData = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
@@ -1820,29 +2084,31 @@ async function startServer() {
             rawAudioBuffer,
             inlineData?.mimeType || 'audio/wav'
           );
-          const keyEvents = Array.isArray(res.locals._oblivionKeyEvents)
-            ? (res.locals._oblivionKeyEvents as ServerKeyEvent[])
-            : [];
 
-          return { buffer, contentType, keyEvents };
+          return { buffer, contentType, keyEvents: sharedKeyEvents.slice() };
         })();
 
-        inFlightPromise = jobPromise;
-        inFlightAiTtsRequests.set(dedupKey, jobPromise);
+        const entry: InFlightAiTtsEntry = {
+          promise: jobPromise,
+          keyEvents: sharedKeyEvents,
+        };
+        inFlightEntry = entry;
+        inFlightAiTtsRequests.set(dedupKey, entry);
         void jobPromise
           .catch(() => {})
           .finally(() => {
-            if (inFlightAiTtsRequests.get(dedupKey) === jobPromise) {
+            if (inFlightAiTtsRequests.get(dedupKey) === entry) {
               inFlightAiTtsRequests.delete(dedupKey);
             }
           });
       }
 
-      const result = await inFlightPromise;
+      activeKeyEvents = inFlightEntry.keyEvents;
+      const result = await inFlightEntry.promise;
       if (res.headersSent || res.writableEnded) return;
 
-      if (result.keyEvents.length > 0 && !res.getHeader('X-Oblivion-Key-Events')) {
-        res.setHeader('X-Oblivion-Key-Events', JSON.stringify(result.keyEvents));
+      if (result.keyEvents.length > 0) {
+        recordKeyEventsHeader(res, result.keyEvents);
       }
 
       res.setHeader('Content-Type', result.contentType);
@@ -1851,7 +2117,10 @@ async function startServer() {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.status(200).send(result.buffer);
     } catch (err: unknown) {
-      if (res.writableEnded) return;
+      if (res.headersSent || res.writableEnded) return;
+      if (activeKeyEvents && activeKeyEvents.length > 0) {
+        recordKeyEventsHeader(res, activeKeyEvents);
+      }
       console.error('TTS API error:', err);
       const status = extractGeminiStatus(err);
       const message =
@@ -2135,14 +2404,21 @@ async function startServer() {
           const workerCount = Math.min(FREE_TTS_CONCURRENCY, chunks.length);
           await Promise.all(
             Array.from({ length: workerCount }, async () => {
-              while (!sharedController.signal.aborted) {
-                const idx = nextIdx++;
-                if (idx >= chunks.length) break;
-                rawBuffers[idx] = await fetchFreeTtsChunkWithRetry(
-                  chunks[idx],
-                  lang,
-                  sharedController.signal
-                );
+              try {
+                while (!sharedController.signal.aborted) {
+                  const idx = nextIdx++;
+                  if (idx >= chunks.length) break;
+                  rawBuffers[idx] = await fetchFreeTtsChunkWithRetry(
+                    chunks[idx],
+                    lang,
+                    sharedController.signal
+                  );
+                }
+              } catch (workerErr) {
+                if (!sharedController.signal.aborted) {
+                  sharedController.abort();
+                }
+                throw workerErr;
               }
             })
           );
@@ -2479,7 +2755,6 @@ async function startServer() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        ws: { server: httpServer },
         hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
         allowedHosts: true,
       },

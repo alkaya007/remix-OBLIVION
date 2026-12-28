@@ -68,7 +68,7 @@ import {
   loadAutoRadarOnStartupEnabled,
   saveAutoRadarOnStartupEnabled
 } from '../services/updateRadar';
-import { apiFetch, buildApiHeaders } from '../utils/apiAuth';
+import { apiFetch } from '../utils/apiAuth';
 import { triggerJsonDownload } from '../utils/chapterEditorUtils';
 import { exportQuickProgressBackupBlob, isNativeGzipSupported } from '../services/libraryBackup';
 import {
@@ -320,9 +320,7 @@ export function SettingsModal({
 
   const fetchPoolStatus = useCallback(async () => {
     try {
-      const res = await fetch('/api/pool/status', {
-        headers: buildApiHeaders()
-      });
+      const res = await apiFetch('/api/pool/status');
       if (!res.ok) return;
       const raw = (await res.json()) as unknown;
       setPoolSnapshot(normalizeServerPoolSnapshot(raw));

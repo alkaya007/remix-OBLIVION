@@ -46,6 +46,7 @@ export interface StagedImportChapter {
 
 export interface StagedImportPackage {
   sourceLabel: 'bookmarklet' | 'package_file' | 'html_paste';
+  format?: 'epub' | 'txt';
   bookTitle: string;
   author: string;
   sourceUrl: string | null;
@@ -91,8 +92,44 @@ const ALLOWED_TAGS = new Set([
   'ol',
   'li',
   'span',
-  'div'
+  'div',
+  'img'
 ]);
+
+const SAFE_CLIENT_RASTER_DATA_IMAGE_RE =
+  /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[a-zA-Z0-9+/=\s]+$/i;
+const SAFE_CLIENT_INTERNAL_IMAGE_RE = /^oblivion-img:\/\/[a-zA-Z0-9_-]+$/i;
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function sanitizeChapterImgSrc(rawSrc: string | null): string | null {
+  if (typeof rawSrc !== 'string') return null;
+  const trimmed = rawSrc.trim();
+  if (!trimmed) return null;
+  if (SAFE_CLIENT_INTERNAL_IMAGE_RE.test(trimmed)) {
+    return trimmed;
+  }
+  if (SAFE_CLIENT_RASTER_DATA_IMAGE_RE.test(trimmed)) {
+    return trimmed.replace(/\s+/g, '');
+  }
+  if (trimmed.length > 4096) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    // Reject invalid or unsafe URIs (e.g. javascript:, data:image/svg+xml, relative paths)
+  }
+  return null;
+}
 
 const MAX_IMPORT_CHAPTERS = 5000;
 
@@ -138,17 +175,41 @@ export function sanitizeChapterHtmlClient(rawHtml: string): string {
       tag === 'embed' ||
       tag === 'noscript' ||
       tag === 'svg' ||
+      tag === 'math' ||
       tag === 'form' ||
       tag === 'input' ||
       tag === 'button' ||
+      tag === 'textarea' ||
+      tag === 'select' ||
+      tag === 'option' ||
       tag === 'link' ||
-      tag === 'meta'
+      tag === 'meta' ||
+      tag === 'base' ||
+      tag === 'template' ||
+      tag === 'audio' ||
+      tag === 'video' ||
+      tag === 'source' ||
+      tag === 'track' ||
+      tag === 'picture' ||
+      tag === 'canvas'
     ) {
       return '';
     }
 
     if (tag === 'br') return '<br />';
     if (tag === 'hr') return '<hr />';
+    if (tag === 'img') {
+      const safeSrc = sanitizeChapterImgSrc(el.getAttribute('src'));
+      if (!safeSrc) return '';
+      const rawAlt = el.getAttribute('alt');
+      const safeAlt =
+        typeof rawAlt === 'string'
+          ? rawAlt.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300)
+          : '';
+      return safeAlt
+        ? `<img src="${escapeHtmlAttr(safeSrc)}" alt="${escapeHtmlAttr(safeAlt)}" />`
+        : `<img src="${escapeHtmlAttr(safeSrc)}" />`;
+    }
 
     const inner = Array.from(el.childNodes).map(sanitizeNode).join('');
     if (!ALLOWED_TAGS.has(tag)) {
@@ -510,6 +571,7 @@ export async function parseFileToStagedImport(file: File): Promise<StagedImportP
     }
     return {
       sourceLabel: 'package_file',
+      format: parsed.book.format,
       bookTitle: parsed.book.title,
       author: parsed.book.author || 'Web Kaynağı',
       sourceUrl: parsed.book.sourceUrl || null,
@@ -589,7 +651,7 @@ export async function commitStagedImportToLibrary(params: {
       id: bookId,
       title: cleanBookTitle,
       author: staged.author || 'Web Kaynağı',
-      format: 'epub',
+      format: staged.format || 'epub',
       cover: staged.coverUrl,
       rating: 0,
       notes: staged.sourceUrl ? `Kaynak: ${staged.sourceUrl}` : '',

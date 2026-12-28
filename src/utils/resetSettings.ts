@@ -36,7 +36,10 @@ const SETTINGS_STORAGE_KEYS = [
   'fenrir_pronunciation_roman_v1',
   'oblivion_instant_translate_enabled',
   'oblivion_translation_selected_model_v2',
-  'oblivion_translation_available_models_v2'
+  'oblivion_translation_available_models_v2',
+  'oblivion_library_view_mode',
+  'oblivion_parallel_translate_view',
+  'oblivion_auto_glossary_v1'
 ] as const;
 
 const LOCAL_KEYS_STORAGE_KEY = 'oblivion_local_gemini_keys_v1';

@@ -422,12 +422,15 @@ self.addEventListener('fetch', (event) => {
           return networkRes;
         } catch {
           const isCss = request.destination === 'style' || url.pathname.endsWith('.css');
-          return new Response('', {
-            status: 200,
-            headers: {
-              'Content-Type': isCss ? 'text/css; charset=utf-8' : 'text/plain; charset=utf-8'
-            }
-          });
+          if (isCss) {
+            return new Response('', {
+              status: 200,
+              headers: {
+                'Content-Type': 'text/css; charset=utf-8'
+              }
+            });
+          }
+          return new Response('', { status: 503, statusText: 'Offline' });
         }
       })()
     );

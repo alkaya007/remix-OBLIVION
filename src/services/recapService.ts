@@ -1,7 +1,7 @@
 import * as FenrirDB from './db';
 import { extractParagraphPlainTexts } from './bookSearch';
 import { hasConfiguredLocalKeys } from './localKeyPool';
-import { apiFetch, buildApiHeaders } from '../utils/apiAuth';
+import { apiFetch } from '../utils/apiAuth';
 import type { Book } from '../types';
 
 const RECAP_ENABLED_KEY = 'oblivion_recap_enabled';
@@ -26,9 +26,7 @@ export async function checkRecapAvailability(): Promise<boolean> {
   if (hasConfiguredLocalKeys()) return true;
   if (cachedServerAvailability === true) return true;
   try {
-    const res = await fetch('/api/summary/status', {
-      headers: buildApiHeaders(undefined, '/api/summary/status')
-    });
+    const res = await apiFetch('/api/summary/status');
     if (res.status === 401) return false;
     if (!res.ok) return false;
     const data = (await res.json()) as { enabled?: boolean };

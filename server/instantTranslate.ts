@@ -3,6 +3,7 @@ export type InstantTranslateProvider = 'google-post' | 'google-mobile' | 'mymemo
 export interface InstantTranslateInput {
   title?: string;
   paragraphs: string[];
+  sourceLang?: string;
   targetLang?: string;
 }
 
@@ -265,7 +266,13 @@ async function translateViaGoogleMobileHtml(text: string, targetLang: string): P
 /**
  * Tier 3: MyMemory fallback strictly split into <= 450-char sentence chunks (never hits 500-char cap).
  */
-async function translateViaMyMemory(text: string, targetLang: string): Promise<string> {
+async function translateViaMyMemory(
+  text: string,
+  targetLang: string,
+  sourceLang?: string
+): Promise<string> {
+  const effectiveSourceLang =
+    sourceLang && SAFE_LANG_RE.test(sourceLang) ? encodeURIComponent(sourceLang) : 'autodetect';
   const lines = text.split('\n');
   const translatedLines: string[] = [];
 
@@ -282,7 +289,7 @@ async function translateViaMyMemory(text: string, targetLang: string): Promise<s
     for (const piece of pieces) {
       const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(
         piece
-      )}&langpair=en|${encodeURIComponent(targetLang)}`;
+      )}&langpair=${effectiveSourceLang}|${encodeURIComponent(targetLang)}`;
 
       const res = await fetchWithTimeout(url, {
         method: 'GET',
@@ -332,7 +339,8 @@ async function translateViaMyMemory(text: string, targetLang: string): Promise<s
 
 async function translateRawBlockWith3TierChain(
   text: string,
-  targetLang: string
+  targetLang: string,
+  sourceLang?: string
 ): Promise<{ translated: string; provider: InstantTranslateProvider }> {
   const errors: string[] = [];
 
@@ -354,7 +362,7 @@ async function translateRawBlockWith3TierChain(
 
   // Tier 3: MyMemory (<= 450-char chunks)
   try {
-    const translated = await translateViaMyMemory(text, targetLang);
+    const translated = await translateViaMyMemory(text, targetLang, sourceLang);
     return { translated, provider: 'mymemory' };
   } catch (err) {
     errors.push(`MyMemory: ${shortReason(err)}`);
@@ -374,7 +382,8 @@ async function translateRawBlockWith3TierChain(
 
 async function translateParagraphGroup(
   group: string[],
-  targetLang: string
+  targetLang: string,
+  sourceLang?: string
 ): Promise<{ paragraphs: string[]; provider: InstantTranslateProvider }> {
   if (group.length === 0) {
     return { paragraphs: [], provider: 'google-post' };
@@ -390,7 +399,7 @@ async function translateParagraphGroup(
       const translatedPieces: string[] = [];
       let lastProvider: InstantTranslateProvider = 'google-post';
       for (const piece of pieces) {
-        const res = await translateRawBlockWith3TierChain(piece, targetLang);
+        const res = await translateRawBlockWith3TierChain(piece, targetLang, sourceLang);
         lastProvider = res.provider;
         const clean = sanitizePlainTranslatedText(res.translated);
         if (clean) translatedPieces.push(clean);
@@ -401,7 +410,7 @@ async function translateParagraphGroup(
       };
     }
 
-    const res = await translateRawBlockWith3TierChain(single, targetLang);
+    const res = await translateRawBlockWith3TierChain(single, targetLang, sourceLang);
     return {
       paragraphs: [sanitizePlainTranslatedText(res.translated) || sanitizePlainTranslatedText(single)],
       provider: res.provider
@@ -410,7 +419,7 @@ async function translateParagraphGroup(
 
   // Join paragraphs with '\n' within the 1,400-char block cap
   const joined = group.join('\n');
-  const res = await translateRawBlockWith3TierChain(joined, targetLang);
+  const res = await translateRawBlockWith3TierChain(joined, targetLang, sourceLang);
 
   const splitLines = res.translated
     .replace(/\r\n?/g, '\n')
@@ -424,8 +433,8 @@ async function translateParagraphGroup(
 
   // If a provider merged or inserted a newline, bisect the group to guarantee 1:1 paragraph alignment
   const mid = Math.ceil(group.length / 2);
-  const left = await translateParagraphGroup(group.slice(0, mid), targetLang);
-  const right = await translateParagraphGroup(group.slice(mid), targetLang);
+  const left = await translateParagraphGroup(group.slice(0, mid), targetLang, sourceLang);
+  const right = await translateParagraphGroup(group.slice(mid), targetLang, sourceLang);
   return {
     paragraphs: [...left.paragraphs, ...right.paragraphs],
     provider: right.provider || left.provider
@@ -481,6 +490,8 @@ export async function instantTranslateBatch(
 ): Promise<InstantTranslateResult> {
   const rawLang = typeof input.targetLang === 'string' ? input.targetLang.trim() : 'tr';
   const targetLang = SAFE_LANG_RE.test(rawLang) ? rawLang : 'tr';
+  const rawSourceLang = typeof input.sourceLang === 'string' ? input.sourceLang.trim() : '';
+  const sourceLang = SAFE_LANG_RE.test(rawSourceLang) ? rawSourceLang : undefined;
 
   if (!Array.isArray(input.paragraphs)) {
     throw new InstantTranslateError('Çevrilecek paragraf listesi geçersiz.', 400, 'BAD_REQUEST');
@@ -532,7 +543,7 @@ export async function instantTranslateBatch(
       const myIdx = nextBatchIdx++;
       if (myIdx >= batches.length) return;
       const batch = batches[myIdx];
-      const res = await translateParagraphGroup(batch.texts, targetLang);
+      const res = await translateParagraphGroup(batch.texts, targetLang, sourceLang);
       // Record fallback tier if any batch used a fallback provider
       if (res.provider === 'mymemory') {
         chosenProvider = 'mymemory';

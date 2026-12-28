@@ -712,11 +712,13 @@ export function openOblivionDownloaderOverlay(options: BookmarkletOptions = {}):
         chapters: out
       };
       const blob = new Blob([JSON.stringify(pkg)], { type: 'application/json;charset=utf-8' });
+      const blobUrl = URL.createObjectURL(blob);
       const anchor = makeEl('a', '', document.body || document.documentElement);
-      anchor.href = URL.createObjectURL(blob);
+      anchor.href = blobUrl;
       anchor.download = `${(normWs(effectiveBookTitle).toLowerCase().replace(/[^a-z0-9\u00c0-\u024f]+/gi, '-').replace(/^-|-$/g, '') || 'novel').slice(0, 48)}.fenrir.json`;
       anchor.click();
       anchor.parentNode?.removeChild(anchor);
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
       statusEl.textContent = `${out.length} bölüm indirildi${skippedShort ? ` (${skippedShort} boş/kısa atlandı)` : ''}${failed ? ` (${failed} hata)` : ''}.`;
     } else {
       statusEl.textContent = 'Geçerli bölüm metni çekilemedi.';

@@ -748,7 +748,7 @@ setInterval(() => {
   if (freedAny) {
     scheduleQueue();
   }
-}, WATCHDOG_INTERVAL_MS).unref();
+}, WATCHDOG_INTERVAL_MS)?.unref?.();
 
 setInterval(() => {
   const now = Date.now();
@@ -772,4 +772,4 @@ setInterval(() => {
   if (removedAny) {
     scheduleQueue();
   }
-}, 10 * 60_000).unref();
+}, 10 * 60_000)?.unref?.();

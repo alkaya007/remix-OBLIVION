@@ -382,8 +382,20 @@ export function getWakeCheckWavUrl(durationSec = 20, includeChime = true): strin
     view.setInt16(44 + i * 2, sample, true);
   }
 
+  const MAX_WAKE_CHECK_WAV_CACHE = 12;
   const blob = new Blob([buffer], { type: 'audio/wav' });
   const url = URL.createObjectURL(blob);
+  while (cachedWakeCheckWavUrls.size >= MAX_WAKE_CHECK_WAV_CACHE) {
+    const oldestEntry = cachedWakeCheckWavUrls.entries().next().value;
+    if (!oldestEntry) break;
+    const [oldestKey, oldestUrl] = oldestEntry;
+    cachedWakeCheckWavUrls.delete(oldestKey);
+    try {
+      URL.revokeObjectURL(oldestUrl);
+    } catch {
+      // Ignore revoke errors
+    }
+  }
   cachedWakeCheckWavUrls.set(cacheKey, url);
   return url;
 }

@@ -46,7 +46,7 @@ import type {
   ReadingShelfStatus,
   TranslationStyleId
 } from '../types';
-import { buildApiHeaders, getSessionAccessPin, setSessionAccessPin } from '../utils/apiAuth';
+import { apiFetch, getSessionAccessPin, setSessionAccessPin } from '../utils/apiAuth';
 import {
   decryptApiKeysVault,
   encryptApiKeysVault,
@@ -906,7 +906,7 @@ async function buildEncryptedCredentialsIfRequested(
 
   let serverPoolLabels: string[] = [];
   try {
-    const poolRes = await fetch('/api/pool/status', { headers: buildApiHeaders() });
+    const poolRes = await apiFetch('/api/pool/status');
     if (poolRes.ok) {
       const poolData = (await poolRes.json()) as {
         keys?: Array<{ label?: string }>;

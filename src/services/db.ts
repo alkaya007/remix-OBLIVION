@@ -899,7 +899,8 @@ function openDB(): Promise<IDBDatabase> {
         db.createObjectStore('progressHistory', { keyPath: 'bookId' });
       }
 
-      if (tx && event.oldVersion > 0 && event.oldVersion < 5) {
+      const runProgressMigrationToV5 = () => {
+        if (!tx) return;
         const bookStore = tx.objectStore('books');
         const progressStore = tx.objectStore('readingProgress');
         const historyStore = tx.objectStore('progressHistory');
@@ -957,7 +958,7 @@ function openDB(): Promise<IDBDatabase> {
           }
           cursor.continue();
         };
-      }
+      };
 
       if (tx && event.oldVersion > 0 && event.oldVersion < 2) {
         const bookStore = tx.objectStore('books');
@@ -965,11 +966,15 @@ function openDB(): Promise<IDBDatabase> {
         const bodyStore = tx.objectStore('chapterBodies');
         const imgStore = tx.objectStore('images');
 
-        // 1. Deduplicate Book covers (cover / coverImage Base64 -> Blob in images store)
+        // 1. Deduplicate Book covers (cover / coverImage Base64 -> Blob in images store),
+        // then sequentially run the v5 readingProgress migration after this cursor finishes.
         const bookCursorReq = bookStore.openCursor();
         bookCursorReq.onsuccess = (ev) => {
           const cursor = (ev.target as IDBRequest<IDBCursorWithValue | null>).result;
-          if (!cursor) return;
+          if (!cursor) {
+            runProgressMigrationToV5();
+            return;
+          }
 
           const rawBook = cursor.value as Book & { coverImage?: string | null };
           const rawCover = rawBook.coverImage || rawBook.cover || null;
@@ -1073,6 +1078,8 @@ function openDB(): Promise<IDBDatabase> {
             }
           };
         }
+      } else if (tx && event.oldVersion >= 2 && event.oldVersion < 5) {
+        runProgressMigrationToV5();
       }
     };
 
